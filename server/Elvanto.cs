@@ -10,6 +10,7 @@ namespace GSBC.ElvantoDisplay.Server;
 public record Span(string Text, bool Bold);
 
 public record RunItem(
+    string Id,                // Elvanto's item id: what the display's progress points at
     bool Heading,
     string When,              // before | during | after
     string Title,
@@ -20,6 +21,7 @@ public record RunItem(
     DateTimeOffset Start);
 
 public record RunSheet(
+    string Id,                // Elvanto's service id
     string Name,
     DateTimeOffset Start,
     List<RunItem> Items,
@@ -84,6 +86,7 @@ public class ElvantoClient(HttpClient http, IConfiguration config)
         var items = new List<RunItem>();
         foreach (var it in raw)
         {
+            var id = Str(it, "id") is { Length: > 0 } iid ? iid : $"#{items.Count}";
             var when = Str(it, "when") is { Length: > 0 } w ? w : "during";
             int dur = Duration(Str(it, "duration"));
             DateTimeOffset at;
@@ -105,12 +108,12 @@ public class ElvantoClient(HttpClient http, IConfiguration config)
                 if (key.Length > 0) songLine += (songLine.Length > 0 ? "  -  Key " : "Key ") + key;
             }
             var title = Regex.Replace(Str(it, "title"), @"[\s\u00a0]+", " ").Trim();
-            items.Add(new RunItem(Int(it, "heading") == 1, when, title, arrangement, songLine, notes, dur, at));
+            items.Add(new RunItem(id, Int(it, "heading") == 1, when, title, arrangement, songLine, notes, dur, at));
         }
 
         var roles = Roles(s);
         return new RunSheet(
-            Str(s, "name"), start, items,
+            Str(s, "id"), Str(s, "name"), start, items,
             roles.GetValueOrDefault("Song Leader", ""), roles.GetValueOrDefault("Director", ""), now);
     }
 
