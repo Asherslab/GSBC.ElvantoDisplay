@@ -49,7 +49,7 @@ static int contentCur = 0, headerCur = 0;
 
 static const int W = 480, H = 800, HEADER_H = 136;
 static const int VIEW_H = H - HEADER_H;
-static const int TEXT_X = 20;  // left edge of item text (clear of the live-item bar)
+static const int TEXT_X = 20;  // left edge of item text (clear of the current-item bar)
 
 // Sprites are 4-bit palette images: these are palette indices, expanded to RGB565 by onBounce().
 enum : uint8_t { C_BG, C_HEADER, C_TEXT, C_DIM, C_FAINT, C_ACCENT, C_SONG, C_RULE, C_HEADING, C_LIVE, C_ERR };
@@ -61,6 +61,7 @@ static const uint8_t PALETTE[][3] = {
 // ---------- model ----------
 
 struct Item {
+  String id;     // Elvanto's item id (what progress points at)
   bool heading;
   String when;   // before | during | after
   String title;
@@ -71,6 +72,7 @@ struct Item {
 };
 
 struct Plan {
+  String service;  // Elvanto's service id
   String name;
   time_t start = 0;
   int totalSec = 0;
@@ -111,12 +113,14 @@ static bool serverRequest(WiFiClient &c, const char *method, const char *path, c
 // The server's /display JSON, which is also the saved copy's format.
 static bool planFromJson(JsonDocument &d, Plan &p, time_t &fetched) {
   p = Plan();
+  p.service = d["service"] | "";
   p.name = d["name"] | "";
   p.start = d["start"] | 0L;
   p.totalSec = d["total"] | 0;
   fetched = d["fetched"] | 0L;
   for (JsonObject o : d["items"].as<JsonArray>()) {
     Item x;
+    x.id = o["id"] | "";
     x.heading = o["h"] | false;
     x.when = o["when"] | "during";
     x.title = o["title"] | "";
@@ -126,8 +130,8 @@ static bool planFromJson(JsonDocument &d, Plan &p, time_t &fetched) {
     x.start = o["start"] | 0L;
     p.items.push_back(x);
   }
-  for (auto &x : p.items) p.sig += x.title + "|" + x.desc + "|" + x.song + "|" + x.durSec + "|" + x.when + "\n";
-  p.sig += p.name + String((long)p.start);
+  for (auto &x : p.items) p.sig += x.id + "|" + x.title + "|" + x.desc + "|" + x.song + "|" + x.durSec + "|" + x.when + "\n";
+  p.sig += p.service + p.name + String((long)p.start);
   return !p.items.empty();
 }
 
@@ -239,6 +243,7 @@ static bool loadConfig() {
 
 static void savePlan(const Plan &p, time_t fetched) {
   JsonDocument doc;
+  doc["service"] = p.service;
   doc["name"] = p.name;
   doc["start"] = (long)p.start;
   doc["total"] = p.totalSec;
@@ -246,6 +251,7 @@ static void savePlan(const Plan &p, time_t fetched) {
   JsonArray items = doc["items"].to<JsonArray>();
   for (auto &x : p.items) {
     JsonObject o = items.add<JsonObject>();
+    o["id"] = x.id;
     o["h"] = x.heading;
     o["when"] = x.when;
     o["title"] = x.title;
@@ -394,6 +400,60 @@ static void fetchTask(void *) {
   }
 }
 
+// ---------- progress ----------
+// How far through the service we are is shared by every display through the server: the last item
+// swiped done (everything above it counts as done; the next item is the current one). A swipe shows
+// at once and is posted straight away; otherwise the server is polled every PROGRESS_MS, so a swipe on
+// one display reaches the others within a couple of seconds.
+
+static const uint32_t PROGRESS_MS = 2000;
+static TaskHandle_t progressTaskHandle = nullptr;
+// Shared with the progress task (under `lock`).
+static String postService, postDone;  // a local swipe still to send
+static bool postPending = false;
+static uint32_t localSeq = 0;         // bumped by each swipe; older poll results are dropped
+static String serverService, serverDone;
+static bool hasServerProgress = false;
+
+static void progressTask(void *) {
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(PROGRESS_MS)); continue; }
+    String body;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool post = postPending;
+    uint32_t seq = localSeq;
+    if (post) {
+      JsonDocument r;
+      r["service"] = postService;
+      r["done"] = postDone;
+      serializeJson(r, body);
+      postPending = false;
+    }
+    xSemaphoreGive(lock);
+
+    WiFiClient c;
+    int code;
+    JsonDocument d;
+    // 409: the server's service has moved on; its reply is still the current state.
+    bool ok = serverRequest(c, post ? "POST" : "GET", "/progress", body, code) && (code == 200 || code == 409) &&
+              !deserializeJson(d, c);
+    c.stop();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (seq == localSeq && !postPending) {
+      if (ok) {
+        serverService = d["service"] | "";
+        serverDone = d["done"] | "";
+        hasServerProgress = true;
+      } else if (post) {
+        postPending = true;  // try again
+      }
+    }
+    xSemaphoreGive(lock);
+    if (post) Serial.printf("progress: post %s (%d)\n", ok ? "ok" : "FAIL", code);
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(postPending ? 1000 : PROGRESS_MS));  // a swipe wakes it early
+  }
+}
+
 // ---------- layout ----------
 
 static std::vector<String> wrap(const String &text, const lgfx::IFont *font, int maxW) {
@@ -431,14 +491,23 @@ static String fmtTime(time_t t, bool ampm = false) {
 
 static std::vector<int> itemY;   // top of each item in content
 static int contentH = 0;
-static int liveIdx = -1;
+static int itemsEnd = 0;         // bottom of the last item in content
+// Progress as this display shows it (UI loop only). It only counts for the service it belongs to.
+static String doneService, doneId;
+static int doneIdx = -1, liveIdx = -1;
 
-static int currentIndex(time_t now) {
-  for (int i = (int)plan.items.size() - 1; i >= 0; i--) {
-    const Item &x = plan.items[i];
-    if (x.heading) continue;
-    if (now >= x.start && now < x.start + max(x.durSec, 60)) return i;
-  }
+static int doneIndex() {
+  if (!doneId.length() || doneService != plan.service) return -1;
+  for (size_t i = 0; i < plan.items.size(); i++)
+    if (!plan.items[i].heading && plan.items[i].id == doneId) return i;
+  return -1;
+}
+
+// The item after the last done one is current; with nothing done, nothing is.
+static int liveIndex(int done) {
+  if (done < 0) return -1;
+  for (size_t i = done + 1; i < plan.items.size(); i++)
+    if (!plan.items[i].heading) return i;
   return -1;
 }
 
@@ -469,25 +538,26 @@ static int layout(LGFX_Sprite *s, time_t now) {
     auto songLines = x.song.length() ? wrap(x.song, fSmall, textW) : std::vector<String>();
     int h = 14 + titleLines.size() * 30 + songLines.size() * 22 + descLines.size() * 22 + 14;
     if (s) {
-      bool live = ((int)i == liveIdx);
-      bool past = liveIdx >= 0 && (int)i < liveIdx && x.when != "after";
+      bool live = (int)i == liveIdx;
+      bool done = (int)i <= doneIdx;
       if (live) {
         s->fillRect(0, y, W, h, C_LIVE);
         s->fillRect(0, y, 7, h, C_ACCENT);
       }
       int ty = y + 14;
       s->setFont(fTitle);
-      s->setTextColor(past ? C_FAINT : (live ? C_ACCENT : C_TEXT));
+      s->setTextColor(done ? C_FAINT : (live ? C_ACCENT : C_TEXT));
       for (auto &l : titleLines) { s->drawString(l, TEXT_X, ty); ty += 30; }
       s->setFont(fSmall);
-      s->setTextColor(past ? C_FAINT : C_SONG);
+      s->setTextColor(done ? C_FAINT : C_SONG);
       for (auto &l : songLines) { s->drawString(l, TEXT_X, ty); ty += 22; }
-      s->setTextColor(past ? C_FAINT : C_DIM);
+      s->setTextColor(done ? C_FAINT : C_DIM);
       for (auto &l : descLines) { s->drawString(l, TEXT_X, ty); ty += 22; }
       s->drawFastHLine(16, y + h - 1, W - 32, C_RULE);
     }
     y += h;
   }
+  itemsEnd = y;
   // Running firmware version, centred under the last item.
   if (s) {
     s->setFont(&fonts::FreeSans9pt7b);
@@ -525,7 +595,8 @@ static LGFX_Sprite &newContent(int h) {
 }
 
 static void rebuildContent(time_t now) {
-  liveIdx = currentIndex(now);
+  doneIdx = doneIndex();
+  liveIdx = liveIndex(doneIdx);
   int h = max(layout(nullptr, now), VIEW_H);
   LGFX_Sprite &s = newContent(h);
   layout(&s, now);
@@ -817,8 +888,11 @@ static void touchTask(void *) {
 // ---------- scrolling ----------
 
 static float scrollY = 0, velocity = 0;
-static bool dragging = false;
 static int dragLastY = 0;
+
+// Portrait x from the touch panel's native y. If taps land mirrored left-to-right, use (W - 1 - y).
+// (A swipe works in either direction, so it doesn't depend on this.)
+static inline int touchPortraitX(int y) { return y; }
 
 static int maxScroll() { return max(0, contentH - VIEW_H); }
 
@@ -861,17 +935,34 @@ static void publishScroll() {
   portEXIT_CRITICAL(&frameMux);
 }
 
-static void updateScroll(float dt) {
+// A touch becomes a scroll (mostly vertical) or a swipe (mostly sideways) once it has moved a
+// little. A swipe of SWIPE_PX or more, let go, is reported as the content y it started at.
+static const int SWIPE_PX = 80;
+
+static int updateScroll(float dt) {
+  enum Gesture { NONE, UNDECIDED, SCROLL, SWIPE };
+  static Gesture g = NONE;
+  static int sx, sy, lastX;
   bool touched = touchDown;
-  int py = H - 1 - touchX;  // portrait y
+  int px = touchPortraitX(touchY), py = H - 1 - touchX;  // portrait
+  int swipe = -1;
   if (touched) {
-    if (!dragging) { dragging = true; dragLastY = py; velocity = 0; }
-    int dy = py - dragLastY;
-    scrollY -= dy;
-    if (dt > 0) velocity = 0.5f * velocity + 0.5f * (-dy / dt);  // smoothed for flings
-    dragLastY = py;
-  } else if (dragging) {
-    dragging = false;
+    if (g == NONE) { g = UNDECIDED; sx = lastX = px; sy = dragLastY = py; velocity = 0; }
+    if (g == UNDECIDED) {
+      int dx = abs(px - sx), dy = abs(py - sy);
+      if (dy > 12 && dy >= dx) g = SCROLL;              // picks up the movement so far
+      else if (dx > 20 && dx > 2 * dy) g = SWIPE;
+    }
+    if (g == SCROLL) {
+      int dy = py - dragLastY;
+      scrollY -= dy;
+      if (dt > 0) velocity = 0.5f * velocity + 0.5f * (-dy / dt);  // smoothed for flings
+      dragLastY = py;
+    }
+    lastX = px;
+  } else if (g != NONE) {
+    if (g == SWIPE && abs(lastX - sx) >= SWIPE_PX && sy >= HEADER_H) swipe = (int)scrollY + sy - HEADER_H;
+    g = NONE;
   } else if (fabsf(velocity) > 5) {
     scrollY += velocity * dt;
     velocity *= powf(0.05f, dt);  // fling decay
@@ -879,14 +970,38 @@ static void updateScroll(float dt) {
     velocity = 0;
   }
   scrollY = constrain(scrollY, 0.0f, (float)maxScroll());
+  return swipe;
+}
+
+// A swipe on an item that isn't done marks it (and everything above) done; on a done item it brings
+// that item (and everything below) back.
+static void swipeItem(int cy, time_t now) {
+  if (cy < 0 || cy >= itemsEnd || !plan.service.length()) return;
+  int i = (int)itemY.size() - 1;
+  while (i > 0 && itemY[i] > cy) i--;
+  if (i < 0 || plan.items[i].heading) return;
+  int nd = i;
+  if (i <= doneIdx) {
+    nd = -1;
+    for (int j = i - 1; j >= 0; j--)
+      if (!plan.items[j].heading) { nd = j; break; }
+  }
+  doneService = plan.service;
+  doneId = nd >= 0 ? plan.items[nd].id : String();
+  xSemaphoreTake(lock, portMAX_DELAY);
+  postService = doneService;
+  postDone = doneId;
+  postPending = true;
+  localSeq++;
+  xSemaphoreGive(lock);
+  if (progressTaskHandle) xTaskNotifyGive(progressTaskHandle);
+  Serial.printf("swipe: %s item %d\n", nd == i ? "done" : "undone", i);
+  rebuildContent(now);
 }
 
 // ---------- print ----------
 // Tap the printer icon in the header for the print screen: copies, a 4-6 digit code on a keypad,
 // then Print. The server checks the code (with a lockout) and sends the PDF to the printer.
-
-// Portrait x from the touch panel's native y. If taps land mirrored left-to-right, use (W - 1 - y).
-static inline int touchPortraitX(int y) { return y; }
 
 // A tap: short press that barely moved. Reports where it started, in portrait screen coordinates.
 static bool pollTap(int &tx, int &ty) {
@@ -1101,11 +1216,11 @@ void setup() {
 
   lock = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(fetchTask, "fetch", 16384, nullptr, 1, nullptr, 0);
+  xTaskCreatePinnedToCore(progressTask, "progress", 8192, nullptr, 1, &progressTaskHandle, 0);
 }
 
 void loop() {
   static uint32_t lastMs = millis(), lastHeaderMs = 0;
-  static time_t lastMinute = 0;
   static bool haveContent = false;
   uint32_t ms = millis();
   float dt = (ms - lastMs) / 1000.0f;
@@ -1119,8 +1234,14 @@ void loop() {
     hasIncoming = false;
     if (incoming.sig != plan.sig) { plan = incoming; rebuild = true; savePlan(plan, lastOk); }
   }
+  if (hasServerProgress) {
+    hasServerProgress = false;
+    doneService = serverService;
+    doneId = serverDone;
+  }
   st = status;
   xSemaphoreGive(lock);
+  if (haveContent && doneIndex() != doneIdx) rebuild = true;
 
   if (!haveContent && plan.items.empty()) {
     if (ms - lastHeaderMs > 1000) { lastHeaderMs = ms; if (st.length()) message("Waiting for server", st); }
@@ -1128,11 +1249,6 @@ void loop() {
     return;
   }
 
-  // Re-evaluate the live item once a minute.
-  if (now / 60 != lastMinute) {
-    lastMinute = now / 60;
-    if (haveContent && currentIndex(now) != liveIdx) rebuild = true;
-  }
   // While the print screen is up, list changes wait until it closes (closePrint redraws).
   static bool rebuildLater = false;
   if (printMode && rebuild) { rebuildLater = true; rebuild = false; }
@@ -1166,7 +1282,7 @@ void loop() {
     }
   } else {
     if (tap && ty < HEADER_H && tx >= W - 80) openPrint();
-    else updateScroll(dt);
+    else swipeItem(updateScroll(dt), now);
   }
   publishScroll();
 

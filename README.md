@@ -11,6 +11,17 @@ The next service with a non-empty plan. A service stays up until **2 hours befor
 or **midnight at the end of its own day**, whichever comes first (only start times are reliable,
 so item durations are ignored for this).
 
+## Keeping track of where the service is up to
+
+Swipe an item sideways to mark it done: it and everything above it go grey, and the next item is
+highlighted as the current one. Swipe a done item to bring it back (with everything below it). With
+nothing marked done, nothing is highlighted; Elvanto's item times are not used for this.
+
+Every display shows the same progress. The server holds it (in memory, so a server restart clears
+it, as does the run sheet moving on to the next service); a display posts a swipe straight away and
+polls `/progress` every 2 seconds, so a swipe on one display reaches the others within a couple of
+seconds.
+
 ## Configuration
 
 Released firmware contains no credentials. The device reads `/config.json` from the microSD card,
