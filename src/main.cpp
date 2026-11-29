@@ -691,6 +691,10 @@ struct Frame {
   const uint8_t *header = nullptr;   // 4-bit native rows, `hstride` bytes each
   int hstride = 0;
   int bar0 = -1, bar1 = -1;          // scrollbar span, native columns
+  // An item being swiped: view columns sh0..sh1 (even) come from `shift` rows over, so it moves
+  // sideways; what it uncovers is filled with palette colour `fill`.
+  int sh0 = 0, sh1 = 0, shift = 0;
+  uint8_t fill = 0;
 };
 static Frame pending, active;
 static portMUX_TYPE frameMux = portMUX_INITIALIZER_UNLOCKED;
@@ -759,8 +763,20 @@ static bool IRAM_ATTR onBounceImpl(void *buf, int pos_px, int len_bytes) {
   uint16_t *dst = (uint16_t *)buf;
   int row = pos_px / H, rows = len_bytes / (H * 2);
   for (int r = 0; r < rows; r++, row++, dst += H) {
-    if (active.content) expand4(dst, active.content + row * active.stride, active.srcX, VIEW_H);
-    else memset(dst, 0, VIEW_H * 2);
+    if (!active.content) memset(dst, 0, VIEW_H * 2);
+    else if (!active.shift) expand4(dst, active.content + row * active.stride, active.srcX, VIEW_H);
+    else {
+      // Same number of pixels as the plain case, just three runs, so it costs the same.
+      const uint8_t *src = active.content + row * active.stride;
+      int a = active.sh0, b = active.sh1, sr = row - active.shift;
+      expand4(dst, src, active.srcX, a);
+      if (sr >= 0 && sr < W) expand4(dst + a, active.content + sr * active.stride, active.srcX + a, b - a);
+      else {
+        uint32_t f = lut2[active.fill * 17], *d = (uint32_t *)(dst + a);
+        for (int i = 0; i < (b - a) / 2; i++) d[i] = f;
+      }
+      expand4(dst + b, src, active.srcX + b, VIEW_H - b);
+    }
     if (row >= W - 5 && row < W - 2)
       for (int x = active.bar0; x >= 0 && x < active.bar1; x++) dst[x] = barColor;
     if (active.header) expand4(dst + VIEW_H, active.header + row * active.hstride, 0, HEADER_H);
@@ -896,6 +912,30 @@ static inline int touchPortraitX(int y) { return y; }
 
 static int maxScroll() { return max(0, contentH - VIEW_H); }
 
+// The item following a swipe (-1: none) and how far it has moved (portrait px, + is right).
+static int dragItem = -1;
+static float dragOffset = 0;
+static uint8_t dragFill = C_BG;
+
+// Sets the frame's swipe fields for the current content, scroll offset `s` (even) and drag.
+// Called with frameMux held.
+static void setShift(Frame &f, int s) {
+  f.shift = 0;
+  int off = (int)dragOffset;
+  if (dragItem < 0 || dragItem >= (int)itemY.size() || !off) return;
+  int top = itemY[dragItem];
+  int bot = dragItem + 1 < (int)itemY.size() ? itemY[dragItem + 1] : itemsEnd;
+  // Content y is view column VIEW_H + s - 1 - y (see publishScroll), so the item's rows [top, bot)
+  // are view columns [VIEW_H + s - bot, VIEW_H + s - top), clipped to the view.
+  int a = constrain(VIEW_H + s - bot, 0, VIEW_H) & ~1;
+  int b = constrain(VIEW_H + s - top, 0, VIEW_H) & ~1;
+  if (b <= a) return;
+  f.sh0 = a;
+  f.sh1 = b;
+  f.shift = constrain(off, -W, W);
+  f.fill = dragFill;
+}
+
 static void publishContent(int next, int h) {
   contentCur = next;
   contentH = h;
@@ -905,6 +945,7 @@ static void publishContent(int next, int h) {
   pending.stride = contentSpr[next].bufferLength() / W;
   pending.srcX = contentH - VIEW_H - ((int)scrollY & ~1);  // must match the new stride in the same frame
   pending.bar0 = pending.bar1 = -1;
+  setShift(pending, (int)scrollY & ~1);
   portEXIT_CRITICAL(&frameMux);
   waitFrame();  // the old sprite may be reused after this
 }
@@ -932,7 +973,16 @@ static void publishScroll() {
   pending.srcX = contentH - VIEW_H - s;
   pending.bar0 = bar0;
   pending.bar1 = bar1;
+  setShift(pending, s);
   portEXIT_CRITICAL(&frameMux);
+}
+
+// The (index of the) item at content y, or -1 below the last one.
+static int itemAt(int cy) {
+  if (cy < 0 || cy >= itemsEnd) return -1;
+  int i = (int)itemY.size() - 1;
+  while (i > 0 && itemY[i] > cy) i--;
+  return i;
 }
 
 // A touch becomes a scroll (mostly vertical) or a swipe (mostly sideways) once it has moved a
@@ -951,7 +1001,11 @@ static int updateScroll(float dt) {
     if (g == UNDECIDED) {
       int dx = abs(px - sx), dy = abs(py - sy);
       if (dy > 12 && dy >= dx) g = SCROLL;              // picks up the movement so far
-      else if (dx > 20 && dx > 2 * dy) g = SWIPE;
+      else if (dx > 20 && dx > 2 * dy) {
+        g = SWIPE;
+        int i = itemAt((int)scrollY + sy - HEADER_H);
+        dragItem = sy >= HEADER_H && i >= 0 && !plan.items[i].heading ? i : -1;
+      }
     }
     if (g == SCROLL) {
       int dy = py - dragLastY;
@@ -960,6 +1014,10 @@ static int updateScroll(float dt) {
       dragLastY = py;
     }
     lastX = px;
+    if (g == SWIPE && dragItem >= 0) {
+      dragOffset = lastX - sx;
+      dragFill = abs(lastX - sx) >= SWIPE_PX ? C_LIVE : C_BG;  // tinted: letting go will act
+    }
   } else if (g != NONE) {
     if (g == SWIPE && abs(lastX - sx) >= SWIPE_PX && sy >= HEADER_H) swipe = (int)scrollY + sy - HEADER_H;
     g = NONE;
@@ -969,6 +1027,11 @@ static int updateScroll(float dt) {
   } else {
     velocity = 0;
   }
+  // Let go: the item slides back into place (after any redraw, so it returns in its new colours).
+  if (g == NONE && dragItem >= 0) {
+    dragOffset *= powf(0.0001f, dt);  // ~0.4 s
+    if (fabsf(dragOffset) < 2) { dragOffset = 0; dragItem = -1; }
+  }
   scrollY = constrain(scrollY, 0.0f, (float)maxScroll());
   return swipe;
 }
@@ -976,10 +1039,8 @@ static int updateScroll(float dt) {
 // A swipe on an item that isn't done marks it (and everything above) done; on a done item it brings
 // that item (and everything below) back.
 static void swipeItem(int cy, time_t now) {
-  if (cy < 0 || cy >= itemsEnd || !plan.service.length()) return;
-  int i = (int)itemY.size() - 1;
-  while (i > 0 && itemY[i] > cy) i--;
-  if (i < 0 || plan.items[i].heading) return;
+  int i = itemAt(cy);
+  if (i < 0 || plan.items[i].heading || !plan.service.length()) return;
   int nd = i;
   if (i <= doneIdx) {
     nd = -1;
