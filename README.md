@@ -22,6 +22,10 @@ it, as does the run sheet moving on to the next service); a display posts a swip
 polls `/progress` every 2 seconds, so a swipe on one display reaches the others within a couple of
 seconds.
 
+When the current item changes, each display scrolls to it (with up to two done items above it),
+unless someone has touched that display in the last 8 seconds. A display left alone for 30 seconds
+goes back to the current item too.
+
 ## Configuration
 
 Released firmware contains no credentials. The device reads `/config.json` from the microSD card,

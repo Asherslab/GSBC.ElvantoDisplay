@@ -594,9 +594,13 @@ static LGFX_Sprite &newContent(int h) {
   return s;
 }
 
+static bool followWanted = false;  // the current item changed: bring it into view when idle
+
 static void rebuildContent(time_t now) {
   doneIdx = doneIndex();
+  int was = liveIdx;
   liveIdx = liveIndex(doneIdx);
+  if (liveIdx != was && liveIdx >= 0) followWanted = true;
   int h = max(layout(nullptr, now), VIEW_H);
   LGFX_Sprite &s = newContent(h);
   layout(&s, now);
@@ -1036,6 +1040,41 @@ static int updateScroll(float dt) {
   return swipe;
 }
 
+// ---------- following the current item ----------
+// When the current item changes, every display scrolls to it, with up to two done items above it
+// for context, unless someone has touched that display in the last FOLLOW_IDLE_MS (it waits for
+// them). A display left alone for RETURN_IDLE_MS goes back to the current item as well.
+
+static const uint32_t FOLLOW_IDLE_MS = 8000, RETURN_IDLE_MS = 30000;
+static uint32_t lastTouchMs = 0;
+static bool following = false;  // easing towards the current item
+
+// Where the view should start for the current item, or -1 with nothing current.
+static int followTarget() {
+  if (liveIdx < 0 || liveIdx >= (int)itemY.size()) return -1;
+  int top = liveIdx, above = 0;
+  for (int i = liveIdx - 1; i >= 0 && above < 2; i--)
+    if (!plan.items[i].heading) { top = i; above++; }
+  return constrain(itemY[top], 0, maxScroll());
+}
+
+static void updateFollow(uint32_t ms, float dt) {
+  if (touchDown || velocity != 0) { lastTouchMs = ms; following = false; return; }
+  int target = followTarget();
+  if (target < 0) { following = false; return; }
+  uint32_t idle = ms - lastTouchMs;
+  if (!following && ((followWanted && idle >= FOLLOW_IDLE_MS) || (idle >= RETURN_IDLE_MS && fabsf(scrollY - target) >= 2))) {
+    following = true;
+    followWanted = false;
+  }
+  if (!following) return;
+  float d = target - scrollY;
+  if (fabsf(d) < 2) { scrollY = target; following = false; return; }
+  float step = d * (1 - powf(0.002f, dt));  // eases in over about half a second
+  if (fabsf(step) < 1) step = d > 0 ? 1 : -1;
+  scrollY += step;
+}
+
 // A swipe on an item that isn't done marks it (and everything above) done; on a done item it brings
 // that item (and everything below) back.
 static void swipeItem(int cy, time_t now) {
@@ -1345,6 +1384,8 @@ void loop() {
     if (tap && ty < HEADER_H && tx >= W - 80) openPrint();
     else swipeItem(updateScroll(dt), now);
   }
+  if (printMode) lastTouchMs = ms;  // counts as in use; don't move the list under it
+  else updateFollow(ms, dt);
   publishScroll();
 
   static uint32_t statMs = 0, statFrames = 0;
