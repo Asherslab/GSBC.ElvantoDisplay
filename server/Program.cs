@@ -6,6 +6,8 @@
 //   GET  /print.pdf  the printable 3-up run sheet, for checking in a browser
 //                    (both GETs take ?at=2026-11-22T17:00+10:00 to show what was current then)
 //   POST /print      {"pin": "1234", "copies": 2, "dryRun": false}  prints it (needs PRINT_PIN)
+//   GET  /roster     who is rostered on the service on show and those of the next three weeks (with a
+//                    plan), for the display's roster screen; also takes ?at=
 //   GET  /progress   {"service": "<id>", "done": "<item id>"}: the last item marked done on a display
 //                    ("" for none), shared by every display; reset when the service changes
 //   POST /progress   the same body, from a swipe; 409 (with the current state) if the service has moved on
@@ -36,6 +38,11 @@ app.MapGet("/healthz", () => "ok");
 app.MapGet("/display", async (DateTimeOffset? at, RunSheetCache cache, ElvantoClient elvanto, IConfiguration config, CancellationToken ct) =>
     (at is { } t ? await elvanto.FetchCurrentAsync(t, ct) : cache.Current) is { } s
         ? Results.Json(DisplayJson(s, config["PRINT_PIN"]?.Length ?? 0))
+        : Results.Json(new { error = cache.Error ?? "loading" }, statusCode: 503));
+
+app.MapGet("/roster", async (DateTimeOffset? at, RunSheetCache cache, ElvantoClient elvanto, CancellationToken ct) =>
+    (at is { } t ? (await elvanto.FetchAsync(t, ct)).Roster : cache.Current != null ? cache.Roster : null) is { } r
+        ? Results.Json(RosterJson(r))
         : Results.Json(new { error = cache.Error ?? "loading" }, statusCode: 503));
 
 app.MapGet("/print.pdf", async (DateTimeOffset? at, RunSheetCache cache, ElvantoClient elvanto, CancellationToken ct) =>
@@ -100,6 +107,23 @@ static object DisplayJson(RunSheet s, int pinLength) => new
     }),
 };
 
+// One position per entry, in Elvanto's order; the display starts a heading wherever g changes.
+// Names are one per line.
+static object RosterJson(List<RosterService> roster) => new
+{
+    services = roster.Select(s => new
+    {
+        name = Html.Ascii(s.Name),
+        start = s.Start.ToUnixTimeSeconds(),
+        positions = s.Positions.Select(p => new
+        {
+            g = Html.Ascii(p.Group),
+            p = Html.Ascii(p.Position),
+            n = Html.Ascii(string.Join("\n", p.Names)),
+        }),
+    }),
+};
+
 record ProgressState(string Service, string? Done);
 record PrintRequest(string Pin, int Copies = 1, bool DryRun = false);
 record PrintResult(bool Ok, string Message);
@@ -107,6 +131,7 @@ record PrintResult(bool Ok, string Message);
 class RunSheetCache
 {
     public volatile RunSheet? Current;
+    public volatile List<RosterService> Roster = [];
     public volatile string? Error;
 }
 
@@ -145,7 +170,9 @@ class Refresher(ElvantoClient elvanto, RunSheetCache cache, ILogger<Refresher> l
         {
             try
             {
-                cache.Current = await elvanto.FetchCurrentAsync(DateTimeOffset.UtcNow, ct);
+                var sched = await elvanto.FetchAsync(DateTimeOffset.UtcNow, ct);
+                cache.Roster = sched.Roster;
+                cache.Current = sched.Current;
                 cache.Error = cache.Current == null ? "No upcoming service with a plan" : null;
             }
             catch (Exception e) when (e is not OperationCanceledException)

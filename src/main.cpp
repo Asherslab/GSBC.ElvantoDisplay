@@ -86,6 +86,7 @@ static volatile bool hasIncoming = false;
 static String status = "Connecting...";
 static time_t lastOk = 0;
 static SemaphoreHandle_t lock;
+static bool rosterMode = false;  // the roster screen is up (see openRoster)
 
 // ---------- server ----------
 // The run sheet comes from the on-site server (server/ in this repo), which does the Elvanto work.
@@ -663,6 +664,15 @@ static void drawHeader(time_t now, const String &st) {
   header.fillCircle(wx, wy, 2, bars ? C_TEXT : C_FAINT);
   for (int i = 1; i <= 3; i++)
     header.fillArc(wx, wy, 4 * i + 2, 4 * i, 225, 315, i <= bars ? C_TEXT : C_FAINT);
+  // People icon (tap for the roster), left of the printer; lit while the roster is up.
+  int ix = W - 112;
+  uint8_t back = rosterMode ? C_ACCENT : C_DIM, front = rosterMode ? C_ACCENT : C_TEXT;
+  header.fillCircle(ix + 24, 69, 6, back);
+  header.fillRoundRect(ix + 14, 78, 20, 16, 7, back);
+  header.fillCircle(ix + 12, 73, 9, C_HEADER);  // gap around the one in front
+  header.fillRoundRect(ix - 1, 81, 26, 20, 9, C_HEADER);
+  header.fillCircle(ix + 12, 73, 7, front);
+  header.fillRoundRect(ix + 1, 83, 22, 16, 7, front);
   // Printer icon (tap for the print screen), under the clock.
   int pxl = W - 54, pyt = 62;
   header.drawRect(pxl + 8, pyt, 22, 10, C_DIM);            // paper in
@@ -992,6 +1002,7 @@ static int itemAt(int cy) {
 // A touch becomes a scroll (mostly vertical) or a swipe (mostly sideways) once it has moved a
 // little. A swipe of SWIPE_PX or more, let go, is reported as the content y it started at.
 static const int SWIPE_PX = 80;
+static int swipeDx = 0;  // the last swipe's sideways travel (+ is right)
 
 static int updateScroll(float dt) {
   enum Gesture { NONE, UNDECIDED, SCROLL, SWIPE };
@@ -1008,7 +1019,7 @@ static int updateScroll(float dt) {
       else if (dx > 20 && dx > 2 * dy) {
         g = SWIPE;
         int i = itemAt((int)scrollY + sy - HEADER_H);
-        dragItem = sy >= HEADER_H && i >= 0 && !plan.items[i].heading ? i : -1;
+        dragItem = !rosterMode && sy >= HEADER_H && i >= 0 && !plan.items[i].heading ? i : -1;
       }
     }
     if (g == SCROLL) {
@@ -1023,7 +1034,7 @@ static int updateScroll(float dt) {
       dragFill = abs(lastX - sx) >= SWIPE_PX ? C_LIVE : C_BG;  // tinted: letting go will act
     }
   } else if (g != NONE) {
-    if (g == SWIPE && abs(lastX - sx) >= SWIPE_PX && sy >= HEADER_H) swipe = (int)scrollY + sy - HEADER_H;
+    if (g == SWIPE && abs(lastX - sx) >= SWIPE_PX && sy >= HEADER_H) { swipe = (int)scrollY + sy - HEADER_H; swipeDx = lastX - sx; }
     g = NONE;
   } else if (fabsf(velocity) > 5) {
     scrollY += velocity * dt;
@@ -1259,6 +1270,171 @@ static bool printTap(int px, int py) {
   return false;
 }
 
+// ---------- roster ----------
+// Tap the people icon in the header for who is rostered: the service on show first, then those of
+// the next three weeks, paged with the arrows or a sideways swipe. Fetched from the server on opening.
+
+struct RosterPos { String group, pos, names; };
+struct RosterSvc { String name; time_t start = 0; std::vector<RosterPos> pos; };
+static std::vector<RosterSvc> roster;
+static int rosterIdx = 0;
+static String rosterErr;
+static uint32_t rosterIdleMs = 0;
+static const uint32_t ROSTER_IDLE_MS = 120000;
+static const Btn B_PREV{12, 16, 64, 56}, B_NEXT{W - 76, 16, 64, 56};
+static Btn rosterClose{20, 0, W - 40, 62};  // placed under the list
+
+static bool fetchRoster(String &err) {
+  roster.clear();
+  WiFiClient c;
+  int status;
+  if (!serverRequest(c, "GET", "/roster", "", status)) { err = "Server unreachable"; return false; }
+  JsonDocument d;
+  DeserializationError e = deserializeJson(d, c);
+  c.stop();
+  if (status != 200) { err = String("Server: ") + (d["error"] | "error"); return false; }
+  if (e) { err = String("JSON ") + e.c_str(); return false; }
+  for (JsonObject o : d["services"].as<JsonArray>()) {
+    RosterSvc svc;
+    svc.name = o["name"] | "";
+    svc.start = o["start"] | 0L;
+    for (JsonObject p : o["positions"].as<JsonArray>())
+      svc.pos.push_back({p["g"] | "", p["p"] | "", p["n"] | ""});
+    roster.push_back(svc);
+  }
+  if (roster.empty()) { err = "No services in the next three weeks"; return false; }
+  return true;
+}
+
+static void arrow(LGFX_Sprite &s, const Btn &b, bool left, bool on) {
+  s.fillRoundRect(b.x, b.y, b.w, b.h, 10, C_HEADING);
+  int cx = b.x + b.w / 2, cy = b.y + b.h / 2, d = left ? -1 : 1;
+  s.fillTriangle(cx + 9 * d, cy, cx - 7 * d, cy - 14, cx - 7 * d, cy + 14, on ? C_TEXT : C_FAINT);
+}
+
+// One pass to measure (s == nullptr), another to draw.
+static int rosterLayout(LGFX_Sprite *s) {
+  const auto *fName = &fonts::FreeSans12pt7b;
+  const auto *fSmall = &fonts::FreeSans9pt7b;
+  const int posX = TEXT_X, posW = 150, nameX = posX + posW + 14, nameW = W - nameX - 16;
+  int y = 0;
+  if (rosterErr.length()) {
+    if (s) {
+      s->setFont(&fonts::FreeSansBold12pt7b);
+      s->setTextColor(C_TEXT);
+      s->drawString("Roster", 20, 22);
+      s->setFont(fSmall);
+      s->setTextColor(C_ERR);
+      s->drawString(rosterErr, 20, 56);
+    }
+    y = 100;
+  } else {
+    const RosterSvc &svc = roster[rosterIdx];
+    if (s) {
+      arrow(*s, B_PREV, true, rosterIdx > 0);
+      arrow(*s, B_NEXT, false, rosterIdx + 1 < (int)roster.size());
+      int mid = W / 2, maxW = B_NEXT.x - (B_PREV.x + B_PREV.w) - 20;
+      String name = svc.name;
+      meas.setFont(&fonts::FreeSansBold12pt7b);
+      while (name.length() > 3 && meas.textWidth(name) > maxW) name = name.substring(0, name.length() - 1);
+      if (name != svc.name) name += ".";
+      s->setTextDatum(textdatum_t::top_center);
+      s->setFont(&fonts::FreeSansBold12pt7b);
+      s->setTextColor(C_TEXT);
+      s->drawString(name, mid, 18);
+      struct tm l;
+      localtime_r(&svc.start, &l);
+      char b[40];
+      strftime(b, sizeof b, "%a %e %b", &l);
+      s->setFont(fSmall);
+      s->setTextColor(C_ACCENT);
+      s->drawString(String(b) + "   " + fmtTime(svc.start, true), mid, 50);
+      s->setTextDatum(textdatum_t::top_left);
+    }
+    y = 88;
+    if (svc.pos.empty()) {
+      if (s) {
+        s->setFont(fSmall);
+        s->setTextColor(C_DIM);
+        s->drawString("Nobody rostered", TEXT_X, y + 20);
+      }
+      y += 60;
+    }
+    String group = "\x01";  // not a real group, so the first position starts one
+    for (auto &p : svc.pos) {
+      if (p.group != group) {
+        group = p.group;
+        if (group.length()) {
+          if (s) {
+            s->fillRect(0, y, W, 46, C_HEADING);
+            s->setFont(fSmall);
+            s->setTextColor(C_ACCENT);
+            String t = group; t.toUpperCase();
+            s->drawString(t, 16, y + 15);
+          }
+          y += 46;
+        }
+      }
+      auto posLines = wrap(p.pos, fSmall, posW);
+      auto nameLines = wrap(p.names, fName, nameW);
+      int h = 12 + max((int)posLines.size() * 22 + 4, (int)nameLines.size() * 30) + 10;
+      if (s) {
+        int ty = y + 16;
+        s->setFont(fSmall);
+        s->setTextColor(C_DIM);
+        for (auto &l : posLines) { s->drawString(l, posX, ty); ty += 22; }
+        ty = y + 12;
+        s->setFont(fName);
+        s->setTextColor(C_TEXT);
+        for (auto &l : nameLines) { s->drawString(l, nameX, ty); ty += 30; }
+        s->drawFastHLine(16, y + h - 1, W - 32, C_RULE);
+      }
+      y += h;
+    }
+  }
+  rosterClose.y = y + 24;
+  if (s) button(*s, rosterClose, "Close", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+  return rosterClose.y + rosterClose.h + 24;
+}
+
+static void drawRoster() {
+  int h = max(rosterLayout(nullptr), VIEW_H);
+  LGFX_Sprite &s = newContent(h);
+  rosterLayout(&s);
+  s.setTextDatum(textdatum_t::top_left);
+  publishContent(contentCur ^ 1, s.height());
+}
+
+static void openRoster() {
+  rosterMode = true;
+  rosterIdleMs = millis();
+  savedScroll = scrollY;
+  scrollY = 0;
+  velocity = 0;
+  message("Loading roster", "");
+  rosterIdx = 0;
+  rosterErr = "";
+  if (!fetchRoster(rosterErr)) Serial.printf("roster: %s\n", rosterErr.c_str());
+  else Serial.printf("roster: %d services\n", (int)roster.size());
+  drawRoster();
+}
+
+static void closeRoster(time_t now) {
+  rosterMode = false;
+  roster.clear();
+  scrollY = savedScroll;
+  rebuildContent(now);
+}
+
+static void pageRoster(int d) {
+  int to = constrain(rosterIdx + d, 0, (int)roster.size() - 1);
+  if (rosterErr.length() || to == rosterIdx) return;
+  rosterIdx = to;
+  scrollY = 0;
+  velocity = 0;
+  drawRoster();
+}
+
 // ---------- main ----------
 
 void setup() {
@@ -1349,17 +1525,23 @@ void loop() {
     return;
   }
 
-  // While the print screen is up, list changes wait until it closes (closePrint redraws).
+  // While the print or roster screen is up, list changes wait until it closes (each redraws on closing).
   static bool rebuildLater = false;
-  if (printMode && rebuild) { rebuildLater = true; rebuild = false; }
-  if (!printMode && (rebuild || rebuildLater || !haveContent)) {
+  bool overlay = printMode || rosterMode;
+  if (overlay && rebuild) { rebuildLater = true; rebuild = false; }
+  if (!overlay && (rebuild || rebuildLater || !haveContent)) {
     rebuildContent(now);
     haveContent = true;
     rebuildLater = false;
     lastHeaderMs = 0;
   }
 
-  if (ms - lastHeaderMs > 1000) { lastHeaderMs = ms; drawHeader(now, st); }
+  static bool headerRoster = false;  // the people icon is lit while the roster is up
+  if (ms - lastHeaderMs > 1000 || headerRoster != rosterMode) {
+    lastHeaderMs = ms;
+    headerRoster = rosterMode;
+    drawHeader(now, st);
+  }
 
   if (otaMessage) {
     otaMessage = false;
@@ -1380,11 +1562,24 @@ void loop() {
       closePrint(now);
       rebuildLater = false;
     }
+  } else if (rosterMode) {
+    // Taps in content coordinates (the roster scrolls); a sideways swipe pages.
+    int cy = ty - HEADER_H + (int)scrollY;
+    int swiped = updateScroll(dt);  // every pass, so it sees each touch end
+    if (touchDown) rosterIdleMs = ms;
+    bool close = tap && ((ty < HEADER_H && tx >= W - 134 && tx < W - 74) || (ty >= HEADER_H && rosterClose.hit(tx, cy)));
+    if (close || ms - rosterIdleMs > ROSTER_IDLE_MS) {
+      closeRoster(now);
+      rebuildLater = false;
+    } else if (tap && ty >= HEADER_H && B_PREV.hit(tx, cy)) pageRoster(-1);
+    else if (tap && ty >= HEADER_H && B_NEXT.hit(tx, cy)) pageRoster(1);
+    else if (swiped >= 0) pageRoster(swipeDx < 0 ? 1 : -1);
   } else {
-    if (tap && ty < HEADER_H && tx >= W - 80) openPrint();
+    if (tap && ty < HEADER_H && tx >= W - 74) openPrint();
+    else if (tap && ty < HEADER_H && tx >= W - 134) openRoster();
     else swipeItem(updateScroll(dt), now);
   }
-  if (printMode) lastTouchMs = ms;  // counts as in use; don't move the list under it
+  if (printMode || rosterMode) lastTouchMs = ms;  // counts as in use; don't move the list under it
   else updateFollow(ms, dt);
   publishScroll();
 

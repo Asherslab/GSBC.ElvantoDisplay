@@ -29,19 +29,34 @@ public record RunSheet(
     string Director,
     DateTimeOffset Fetched);
 
+/// <summary>One position on a service's roster; Group is its sub-department (else department).</summary>
+public record RosterPosition(string Group, string Position, List<string> Names);
+
+public record RosterService(string Id, string Name, DateTimeOffset Start, List<RosterPosition> Positions);
+
+/// <summary>What one Elvanto fetch gives: the run sheet on show, and the roster from it onwards.</summary>
+public record Schedule(RunSheet? Current, List<RosterService> Roster);
+
 public class ElvantoClient(HttpClient http, IConfiguration config)
 {
     // Brisbane has no daylight saving, so a fixed offset is exact and needs no tz database.
     public static readonly TimeSpan Local = TimeSpan.FromHours(10);
 
-    public async Task<RunSheet?> FetchCurrentAsync(DateTimeOffset now, CancellationToken ct)
+    // How far ahead the roster screen can page.
+    public static readonly TimeSpan RosterAhead = TimeSpan.FromDays(21);
+
+    public async Task<RunSheet?> FetchCurrentAsync(DateTimeOffset now, CancellationToken ct) =>
+        (await FetchAsync(now, ct)).Current;
+
+    public async Task<Schedule> FetchAsync(DateTimeOffset now, CancellationToken ct)
     {
         var key = config["ELVANTO_KEY"] ?? throw new InvalidOperationException("ELVANTO_KEY is not set");
         var body = JsonSerializer.Serialize(new
         {
             page = 1,
-            page_size = 10,
+            page_size = 100,
             start = now.UtcDateTime.AddDays(-1).ToString("yyyy-MM-dd"),
+            end = (now + RosterAhead).UtcDateTime.AddDays(1).ToString("yyyy-MM-dd"),
             fields = new[] { "plans", "volunteers" },
         });
         using var req = new HttpRequestMessage(HttpMethod.Post, "https://api.elvanto.com/v1/services/getAll.json")
@@ -71,10 +86,30 @@ public class ElvantoClient(HttpClient http, IConfiguration config)
             var retire = new DateTimeOffset(localDay.AddDays(1), Local);
             if (i + 1 < cands.Count && cands[i + 1].start.AddHours(-2) < retire) retire = cands[i + 1].start.AddHours(-2);
             if (now >= retire) continue;
-            return Build(cands[i].s, start, now);
+            // The roster pages from the service on show through the next three weeks.
+            var roster = cands.Skip(i)
+                .Where((c, k) => k == 0 || c.start < now + RosterAhead)
+                .Select(c => new RosterService(Str(c.s, "id"), Str(c.s, "name"), c.start, Roster(c.s)))
+                .ToList();
+            return new Schedule(Build(cands[i].s, start, now), roster);
         }
-        return null;
+        return new Schedule(null, []);
     }
+
+    /// <summary>Everyone rostered on the service (first service time), whatever their reply, in Elvanto's order.</summary>
+    static List<RosterPosition> Roster(JsonElement s) =>
+        Wrapped(FirstPlan(s, "volunteers"), "positions", "position")
+            .Select(pos => new RosterPosition(
+                Str(pos, "sub_department_name") is { Length: > 0 } sub ? sub : Str(pos, "department_name"),
+                Str(pos, "position_name"),
+                Wrapped(pos.TryGetProperty("volunteers", out var v) ? v : default, "volunteer")
+                    .Select(x => x.GetProperty("person"))
+                    .Select(p => $"{(Str(p, "preferred_name") is { Length: > 0 } pn ? pn : Str(p, "firstname"))} {Str(p, "lastname")}".Trim())
+                    .Where(n => n.Length > 0)
+                    .Distinct()
+                    .ToList()))
+            .Where(p => p.Names.Count > 0)
+            .ToList();
 
     static RunSheet Build(JsonElement s, DateTimeOffset start, DateTimeOffset now)
     {

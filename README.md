@@ -26,6 +26,15 @@ When the current item changes, each display scrolls to it (with up to two done i
 unless someone has touched that display in the last 8 seconds. A display left alone for 30 seconds
 goes back to the current item too.
 
+## Roster
+
+Tap the people icon in the header (left of the printer) to see who is rostered: the service on show
+first, then every service with a plan in the next three weeks. Page between them with the arrows or
+a sideways swipe; tap the icon or Close to go back (it also closes itself after 2 minutes untouched).
+Everyone Elvanto has on the service is listed whatever their reply, grouped by sub-department. It is
+fetched from the server (`GET /roster`) each time it opens, and the server refreshes it with the run
+sheet every minute.
+
 ## Configuration
 
 Released firmware contains no credentials. The device reads `/config.json` from the microSD card,
