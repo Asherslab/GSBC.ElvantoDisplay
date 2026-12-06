@@ -108,7 +108,8 @@ restarts, and **changes the WiFi**: it scans, you pick a network and type its pa
 screen saves it (to the card and internal flash) only once it has joined the network **and**
 reached the server through it. Until then nothing is written; after 30 s without both, it goes
 back to the network it was on, so a wrong password or a network that can't see the server never
-sticks. Hidden and enterprise (username) networks need
+sticks. For a hidden network, tap **Hidden network...** at the bottom of the list and type its
+name (exactly), then its password (empty if it's open). Enterprise (username) networks need
 `config.json`.
 
 ## Building locally

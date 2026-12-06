@@ -1832,7 +1832,7 @@ void setup() {
 // network) is never saved. Until then nothing is written; after 30 s without both, the screen goes
 // back to the network it was on. The menu stays unlocked throughout.
 
-enum DevPage : uint8_t { DEV_MAIN, DEV_WIFI, DEV_PASS };
+enum DevPage : uint8_t { DEV_MAIN, DEV_WIFI, DEV_NAME, DEV_PASS };
 static void drawDevScreen();
 static bool devMode = false, devUnlocked = false;
 static DevPage devPage = DEV_MAIN;
@@ -1883,12 +1883,16 @@ static void rememberDevCode(const String &pin) {
 }
 
 // ----- WiFi scan and switch -----
+// The list ends with a "Hidden network..." row (ssid empty), which asks for the name: hidden
+// networks don't broadcast it. Its signal is the strongest hidden one heard, if any.
 struct Net { String ssid; int rssi; wifi_auth_mode_t auth; };
+static const int NO_RSSI = -999;
+static bool netHidden = false;  // the network being picked was typed in (so may be open)
 static std::vector<Net> nets;
 static bool scanning = false;
 static String netSsid, netPass;  // the network being picked, and its password as typed
 static bool kbShift = false, kbSym = false;
-static bool switching = false, switchJoined = false;
+static bool switching = false, switchJoined = false, switchSawDown = false;
 static uint32_t switchStart = 0;
 static const uint32_t SWITCH_MS = 30000;
 static String prevSsid, prevPass;
@@ -1900,21 +1904,23 @@ static void startScan() {
   scanning = true;
   nets.clear();
   WiFi.scanDelete();
-  WiFi.scanNetworks(true);  // async: devPoll collects the result
+  WiFi.scanNetworks(true, true);  // async, hidden networks included: devPoll collects the result
 }
 
 static void collectScan(int n) {
   nets.clear();
+  int hiddenRssi = NO_RSSI;
   for (int i = 0; i < n; i++) {
     String ssid = WiFi.SSID(i);
-    if (!ssid.length()) continue;  // hidden networks
     int rssi = WiFi.RSSI(i);
+    if (!ssid.length()) { hiddenRssi = max(hiddenRssi, rssi); continue; }
     bool dup = false;
     for (auto &x : nets) if (x.ssid == ssid) { dup = true; if (rssi > x.rssi) x.rssi = rssi; }
     if (!dup) nets.push_back({ssid, rssi, WiFi.encryptionType(i)});
   }
   std::sort(nets.begin(), nets.end(), [](const Net &a, const Net &b) { return a.rssi > b.rssi; });
-  if ((int)nets.size() > MAX_NETS) nets.resize(MAX_NETS);
+  if ((int)nets.size() > MAX_NETS - 1) nets.resize(MAX_NETS - 1);
+  nets.push_back({"", hiddenRssi, WIFI_AUTH_WPA2_PSK});
   WiFi.scanDelete();
   scanning = false;
   if (!switching) wifiHold = false;
@@ -1927,6 +1933,7 @@ static void startSwitch(const String &ssid, const String &pass) {
   nets.clear();  // the page shows the attempt, then its outcome; Rescan lists them again
   switching = true;
   switchJoined = false;
+  switchSawDown = false;
   switchStart = millis();
   wifiHold = true;
   devPage = DEV_WIFI;
@@ -1950,7 +1957,12 @@ static bool serverAnswers() {
 
 static void pollSwitch() {
   static uint32_t lastTry = 0;
-  bool joined = WiFi.status() == WL_CONNECTED && WiFi.SSID() == netSsid;
+  // Joined only after the old connection was seen to drop (disconnect is asynchronous, so the old
+  // network could otherwise pass the server check). A hidden network may report a blank SSID.
+  bool connected = WiFi.status() == WL_CONNECTED;
+  if (!connected) switchSawDown = true;
+  String now = connected ? WiFi.SSID() : String("");
+  bool joined = connected && switchSawDown && (now == netSsid || !now.length());
   if (joined && !switchJoined) {
     switchJoined = true;
     devMsg = "Joined " + netSsid + ", checking the server...";
@@ -2113,12 +2125,12 @@ static void drawDevWifi(LGFX_Sprite &s) {
     for (int i = 0; i < (int)nets.size(); i++) {
       Btn b = netRow(i);
       const Net &n = nets[i];
-      bool current = up && n.ssid == WiFi.SSID();
+      bool current = up && n.ssid.length() && n.ssid == WiFi.SSID();
       bool enterprise = n.auth == WIFI_AUTH_WPA2_ENTERPRISE || n.auth == WIFI_AUTH_WPA3_ENTERPRISE ||
                         n.auth == WIFI_AUTH_WPA2_WPA3_ENTERPRISE;
       s.fillRoundRect(b.x, b.y, b.w, b.h, 10, C_HEADING);
       if (current) s.drawRoundRect(b.x, b.y, b.w, b.h, 10, C_ACCENT);
-      String right = String(n.rssi) + " dBm" + (enterprise ? "  (enterprise)" : n.auth == WIFI_AUTH_OPEN ? "  open" : "");
+      String right = n.rssi == NO_RSSI ? String("") : String(n.rssi) + " dBm" + (enterprise ? "  (enterprise)" : n.auth == WIFI_AUTH_OPEN ? "  open" : "");
       s.setFont(&fonts::FreeSans9pt7b);
       s.setTextColor(C_DIM);
       s.setTextDatum(textdatum_t::middle_right);
@@ -2127,7 +2139,8 @@ static void drawDevWifi(LGFX_Sprite &s) {
       int rw = meas.textWidth(right);
       s.setTextDatum(textdatum_t::middle_left);
       s.setTextColor(enterprise ? C_FAINT : current ? C_ACCENT : C_TEXT);
-      s.drawString(fitHead(n.ssid, &fonts::FreeSansBold12pt7b, b.w - rw - 44), b.x + 14, b.y + b.h / 2);
+      String label = n.ssid.length() ? n.ssid : String("Hidden network...");
+      s.drawString(fitHead(label, &fonts::FreeSansBold12pt7b, b.w - rw - 44), b.x + 14, b.y + b.h / 2);
       s.setFont(&fonts::FreeSansBold12pt7b);
     }
   }
@@ -2136,15 +2149,23 @@ static void drawDevWifi(LGFX_Sprite &s) {
   button(s, B_DEV_ACTION, "Rescan", C_HEADING, scanning || switching ? C_FAINT : C_TEXT, &fonts::FreeSansBold12pt7b);
 }
 
+// A hidden network may be open: then the password is left empty.
+static bool passReady() { return netPass.length() >= 8 || (netHidden && netPass.length() == 0); }
+
+// The keyboard page, for a hidden network's name (DEV_NAME) or a password (DEV_PASS).
 static void drawDevPass(LGFX_Sprite &s) {
+  bool name = devPage == DEV_NAME;
+  const String &text = name ? netSsid : netPass;
   s.setFont(&fonts::FreeSans9pt7b);
   s.setTextColor(C_DIM);
-  s.drawString(fitHead("Password for " + netSsid, &fonts::FreeSans9pt7b, W - 40), 20, 56);
+  s.drawString(fitHead(name ? String("The hidden network's name, exactly (capitals and spaces count)")
+                            : "Password for " + netSsid + (netHidden ? " (empty if open)" : ""),
+                       &fonts::FreeSans9pt7b, W - 40), 20, 56);
   s.drawRoundRect(20, 90, W - 40, 56, 8, C_ACCENT);
   s.setFont(&fonts::FreeSans12pt7b);
   s.setTextColor(C_TEXT);
   s.setTextDatum(textdatum_t::middle_left);
-  s.drawString(fitTail(netPass + "_", &fonts::FreeSans12pt7b, W - 72), 36, 118);
+  s.drawString(fitTail(text + "_", &fonts::FreeSans12pt7b, W - 72), 36, 118);
   Key keys[48];
   int n = kbKeys(keys);
   for (int i = 0; i < n; i++) {
@@ -2156,9 +2177,9 @@ static void drawDevPass(LGFX_Sprite &s) {
            c < ' ' || c == ' ' ? &fonts::FreeSans9pt7b : &fonts::FreeSansBold12pt7b);
   }
   s.setTextDatum(textdatum_t::top_left);
-  bool ready = netPass.length() >= 8;  // WPA needs 8 to 63
-  button(s, B_DEV_BACK, "Cancel", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
-  button(s, B_DEV_ACTION, "Connect", ready ? C_ACCENT : C_HEADING, ready ? C_BG : C_FAINT, &fonts::FreeSansBold12pt7b);
+  bool ready = name ? netSsid.length() > 0 : passReady();  // WPA needs 8 to 63
+  button(s, B_DEV_BACK, name ? "Back" : "Cancel", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+  button(s, B_DEV_ACTION, name ? "Next" : "Connect", ready ? C_ACCENT : C_HEADING, ready ? C_BG : C_FAINT, &fonts::FreeSansBold12pt7b);
 }
 
 static void drawDevScreen() {
@@ -2167,7 +2188,7 @@ static void drawDevScreen() {
   s.setTextDatum(textdatum_t::top_left);
   s.setFont(&fonts::FreeSansBold12pt7b);
   s.setTextColor(C_TEXT);
-  s.drawString(!devUnlocked || devPage == DEV_MAIN ? "Developer" : devPage == DEV_WIFI ? "WiFi networks" : "WiFi password", 20, 22);
+  s.drawString(!devUnlocked || devPage == DEV_MAIN ? "Developer" : devPage == DEV_WIFI ? "WiFi networks" : devPage == DEV_NAME ? "Hidden network" : "WiFi password", 20, 22);
   if (!devUnlocked) {
     // A dot per digit entered (the code's length isn't known here: 4-8).
     int n = devPin.length();
@@ -2188,7 +2209,7 @@ static void drawDevScreen() {
   } else {
     if (devPage == DEV_MAIN) drawDevMain(s);
     else if (devPage == DEV_WIFI) drawDevWifi(s);
-    else drawDevPass(s);
+    else drawDevPass(s);  // DEV_NAME or DEV_PASS
     // The message line: under the buttons on the main page, above the bottom row elsewhere.
     s.setFont(&fonts::FreeSans9pt7b);
     s.setTextColor(devMsgColor);
@@ -2313,7 +2334,7 @@ static bool devTap(int px, int py) {
     drawDevScreen();
     return false;
   }
-  if (switching) return false;  // wait for the attempt to finish (20 s at most)
+  if (switching) return false;  // wait for the attempt to finish (30 s at most)
 
   if (devPage == DEV_WIFI) {
     if (B_DEV_BACK.hit(px, py)) { devPage = DEV_MAIN; devMsg = ""; if (scanning) { WiFi.scanDelete(); scanning = false; } wifiHold = false; }
@@ -2322,7 +2343,14 @@ static bool devTap(int px, int py) {
       for (int i = 0; i < (int)nets.size(); i++) {
         if (!netRow(i).hit(px, py)) continue;
         const Net &n = nets[i];
-        if (n.auth == WIFI_AUTH_WPA2_ENTERPRISE || n.auth == WIFI_AUTH_WPA3_ENTERPRISE || n.auth == WIFI_AUTH_WPA2_WPA3_ENTERPRISE) {
+        netHidden = !n.ssid.length();
+        if (netHidden) {
+          netSsid = "";
+          netPass = "";
+          kbShift = kbSym = false;
+          devMsg = "";
+          devPage = DEV_NAME;
+        } else if (n.auth == WIFI_AUTH_WPA2_ENTERPRISE || n.auth == WIFI_AUTH_WPA3_ENTERPRISE || n.auth == WIFI_AUTH_WPA2_WPA3_ENTERPRISE) {
           devMsg = "Enterprise (username) networks aren't supported";
           devMsgColor = C_ERR;
         } else if (n.auth == WIFI_AUTH_OPEN) {
@@ -2342,10 +2370,17 @@ static bool devTap(int px, int py) {
     return false;
   }
 
-  if (devPage == DEV_PASS) {
-    if (B_DEV_BACK.hit(px, py)) { netPass = ""; devMsg = ""; devPage = DEV_WIFI; }
-    else if (B_DEV_ACTION.hit(px, py)) {
-      if (netPass.length() >= 8) startSwitch(netSsid, netPass);
+  if (devPage == DEV_NAME || devPage == DEV_PASS) {
+    bool name = devPage == DEV_NAME;
+    String &text = name ? netSsid : netPass;
+    if (B_DEV_BACK.hit(px, py)) {
+      netPass = "";
+      devMsg = "";
+      devPage = name || !netHidden ? DEV_WIFI : DEV_NAME;
+    } else if (B_DEV_ACTION.hit(px, py)) {
+      if (name) {
+        if (netSsid.length()) { netPass = ""; kbShift = kbSym = false; devMsg = ""; devPage = DEV_PASS; }
+      } else if (passReady()) startSwitch(netSsid, netPass);
       else { devMsg = "WiFi passwords are 8 to 63 characters"; devMsgColor = C_ERR; }
     } else {
       Key keys[48];
@@ -2355,8 +2390,8 @@ static bool devTap(int px, int py) {
         char c = keys[i].c;
         if (c == K_SHIFT) { kbShift = !kbShift; kbSym = false; }
         else if (c == K_SYM) kbSym = !kbSym;
-        else if (c == K_DEL) { if (netPass.length()) netPass.remove(netPass.length() - 1); }
-        else if (netPass.length() < 63) netPass += c;
+        else if (c == K_DEL) { if (text.length()) text.remove(text.length() - 1); }
+        else if ((int)text.length() < (name ? 32 : 63)) text += c;
         devMsg = "";
         devMsgColor = C_DIM;
       }
