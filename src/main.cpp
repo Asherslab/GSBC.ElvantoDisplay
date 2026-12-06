@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <HTTPUpdate.h>
 #include <esp_ota_ops.h>
+#include <mbedtls/sha256.h>
 #if __has_include("secrets.h")
 #include "secrets.h"  // local builds only: the config for a screen that has none (see loadConfig)
 #endif
@@ -304,14 +305,18 @@ static bool loadConfig() {
   return true;
 }
 
-// Saves a changed update channel to every config copy (the card and internal flash).
-static void saveChannel(const String &channel) {
-  conf.channel = channel;
+// Saves the config (as changed by the developer menu) to every copy: the card and internal flash.
+static void saveConfig() {
   if (storeIsSd) writeConfig(SD);
   if (haveFlashFs) {
     writeConfig(LittleFS);
     afterFlashWrite();
   }
+}
+
+static void saveChannel(const String &channel) {
+  conf.channel = channel;
+  saveConfig();
   Serial.printf("config: channel %s\n", channel.c_str());
 }
 
@@ -581,12 +586,16 @@ static TaskHandle_t fetchTaskHandle = nullptr;
 static String sheetLoaded;  // the version of the last plan fetched (under `lock`)
 enum Link : uint8_t { LINK_DOWN, LINK_TRYING, LINK_UP };
 static volatile Link linkState = LINK_DOWN;  // the events stream, for the header's link icon
+// Set while the developer menu scans for networks or tries a new one: the fetch task then leaves
+// WiFi alone rather than reconnecting (which would cut the scan or the attempt short).
+static volatile bool wifiHold = false;
 
 static void fetchTask(void *) {
   uint32_t lastUpdateCheck = 0;
   bool updateChecked = false;
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
+      if (wifiHold) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
       xSemaphoreTake(lock, portMAX_DELAY);
       status = "WiFi reconnecting...";
       xSemaphoreGive(lock);
@@ -1809,27 +1818,356 @@ void setup() {
 }
 
 // ---------- developer menu ----------
-// Hold the clock for 3 s: a keypad asks for the developer code (checked by the server, which locks
-// out repeated wrong guesses), then a menu shows the firmware and storage, and sets the update
-// channel (Stable, Beta, Off) or checks for an update now.
+// Hold the clock for 3 s: a keypad asks for the developer code, then a menu shows the firmware,
+// network, server, storage and memory, sets the update channel (Stable, Beta, Off), checks for an
+// update now, restarts, and changes the WiFi network (scan, pick, type the password).
+//
+// The server checks the code (and locks out repeated wrong guesses). A screen that can't reach the
+// server (the case where changing the WiFi matters most) checks it against the last code the server
+// accepted on this screen, kept as a hash in internal flash, with its own lockout. So a screen must
+// have been unlocked once while online before it can be unlocked offline.
+//
+// A new network is saved only once the screen has joined it AND reached the server through it
+// (GET /healthz), so a network that connects but can't see the server (another VLAN, a guest
+// network) is never saved. Until then nothing is written; after 30 s without both, the screen goes
+// back to the network it was on. The menu stays unlocked throughout.
 
+enum DevPage : uint8_t { DEV_MAIN, DEV_WIFI, DEV_PASS };
+static void drawDevScreen();
 static bool devMode = false, devUnlocked = false;
+static DevPage devPage = DEV_MAIN;
 static String devPin, devMsg;
 static uint8_t devMsgColor = C_DIM;
-static uint32_t devIdleMs = 0;
-static String devShownUpdateMsg;
+static uint32_t devIdleMs = 0, devDrawnMs = 0;
+static String devShownUpdateMsg, devStorage;
 static const Btn B_DEV_UNLOCK{250, 590, 210, 62};
-static const Btn B_CH[3] = {{20, 250, 140, 62}, {170, 250, 140, 62}, {320, 250, 140, 62}};
+static const Btn B_CH[3] = {{20, 326, 140, 56}, {170, 326, 140, 56}, {320, 326, 140, 56}};
 static const char *CH_NAME[3] = {"stable", "beta", "off"};
 static const char *CH_LABEL[3] = {"Stable", "Beta", "Off"};
-static const Btn B_DEV_CHECK{20, 380, 440, 62}, B_DEV_CLOSE{20, 590, 440, 62};
+static const Btn B_DEV_WIFI{20, 420, 210, 56}, B_DEV_CHECK{250, 420, 210, 56};
+static const Btn B_DEV_RESTART{20, 590, 210, 62}, B_DEV_CLOSE{250, 590, 210, 62};
+// The WiFi list and the password keyboard share the bottom row: Back/Cancel, Rescan/Connect.
+static const Btn B_DEV_BACK{20, 590, 210, 62}, B_DEV_ACTION{250, 590, 210, 62};
+
+// Offline unlock: a hash of the last accepted code (salted with the MAC), in internal flash only.
+static const char *DEV_CODE_FILE = "/devcode";
+static int devFails = 0;
+static uint32_t devLockedUntil = 0;
+
+static String devHash(const String &pin) {
+  String in = "gsbc-dev:" + WiFi.macAddress() + ":" + pin;
+  uint8_t out[32];
+  mbedtls_sha256((const unsigned char *)in.c_str(), in.length(), out, 0);
+  char hex[65];
+  for (int i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", out[i]);
+  return String(hex);
+}
+
+static String readDevHash() {
+  if (!haveFlashFs) return "";
+  File f = LittleFS.open(DEV_CODE_FILE, "r");
+  if (!f) return "";
+  String h = f.readString();
+  f.close();
+  h.trim();
+  return h;
+}
+
+static void rememberDevCode(const String &pin) {
+  if (!haveFlashFs) return;
+  String h = devHash(pin);
+  if (h == readDevHash()) return;  // flash writes upset the panel: only when it changed
+  File f = LittleFS.open(DEV_CODE_FILE, "w");
+  if (f) { f.print(h); f.close(); }
+  afterFlashWrite();
+}
+
+// ----- WiFi scan and switch -----
+struct Net { String ssid; int rssi; wifi_auth_mode_t auth; };
+static std::vector<Net> nets;
+static bool scanning = false;
+static String netSsid, netPass;  // the network being picked, and its password as typed
+static bool kbShift = false, kbSym = false;
+static bool switching = false, switchJoined = false;
+static uint32_t switchStart = 0;
+static const uint32_t SWITCH_MS = 30000;
+static String prevSsid, prevPass;
+static const int MAX_NETS = 7;
+static Btn netRow(int i) { return {20, 96 + i * 64, 440, 58}; }
+
+static void startScan() {
+  wifiHold = true;
+  scanning = true;
+  nets.clear();
+  WiFi.scanDelete();
+  WiFi.scanNetworks(true);  // async: devPoll collects the result
+}
+
+static void collectScan(int n) {
+  nets.clear();
+  for (int i = 0; i < n; i++) {
+    String ssid = WiFi.SSID(i);
+    if (!ssid.length()) continue;  // hidden networks
+    int rssi = WiFi.RSSI(i);
+    bool dup = false;
+    for (auto &x : nets) if (x.ssid == ssid) { dup = true; if (rssi > x.rssi) x.rssi = rssi; }
+    if (!dup) nets.push_back({ssid, rssi, WiFi.encryptionType(i)});
+  }
+  std::sort(nets.begin(), nets.end(), [](const Net &a, const Net &b) { return a.rssi > b.rssi; });
+  if ((int)nets.size() > MAX_NETS) nets.resize(MAX_NETS);
+  WiFi.scanDelete();
+  scanning = false;
+  if (!switching) wifiHold = false;
+}
+
+static void startSwitch(const String &ssid, const String &pass) {
+  prevSsid = conf.ssid;
+  prevPass = conf.pass;
+  netSsid = ssid;
+  nets.clear();  // the page shows the attempt, then its outcome; Rescan lists them again
+  switching = true;
+  switchJoined = false;
+  switchStart = millis();
+  wifiHold = true;
+  devPage = DEV_WIFI;
+  devMsg = "Connecting to " + ssid + "...";
+  devMsgColor = C_DIM;
+  Serial.printf("wifi: trying %s\n", ssid.c_str());
+  WiFi.disconnect();
+  delay(100);
+  WiFi.begin(ssid.c_str(), pass.c_str());
+}
+
+// Called from devPoll while switching: saves the new network once the server answers through it,
+// else goes back to the previous one.
+static bool serverAnswers() {
+  WiFiClient c;
+  int status = 0;
+  bool ok = serverRequest(c, "GET", "/healthz", "", status) && status == 200;
+  c.stop();
+  return ok;
+}
+
+static void pollSwitch() {
+  static uint32_t lastTry = 0;
+  bool joined = WiFi.status() == WL_CONNECTED && WiFi.SSID() == netSsid;
+  if (joined && !switchJoined) {
+    switchJoined = true;
+    devMsg = "Joined " + netSsid + ", checking the server...";
+    devMsgColor = C_DIM;
+    drawDevScreen();
+    lastTry = 0;
+  }
+  if (joined && millis() - lastTry > 3000) {
+    lastTry = millis();
+    if (serverAnswers()) {
+      conf.ssid = netSsid;
+      conf.pass = netPass;
+      saveConfig();
+      switching = false;
+      wifiHold = false;
+      netPass = "";
+      devPage = DEV_MAIN;
+      devMsg = "Connected to " + conf.ssid + " (" + WiFi.localIP().toString() + "), server OK, saved";
+      devMsgColor = C_ACCENT;
+      Serial.printf("wifi: switched to %s, server reachable, saved\n", conf.ssid.c_str());
+      if (eventsTaskHandle) xTaskNotifyGive(eventsTaskHandle);
+      devIdleMs = millis();
+      drawDevScreen();
+      return;
+    }
+  }
+  if (millis() - switchStart < SWITCH_MS) return;
+  Serial.printf("wifi: %s %s, back to %s\n", netSsid.c_str(), switchJoined ? "has no route to the server" : "failed", prevSsid.c_str());
+  WiFi.disconnect();
+  delay(100);
+  WiFi.begin(prevSsid.c_str(), prevPass.c_str());
+  switching = false;
+  wifiHold = false;
+  netPass = "";
+  devMsg = switchJoined ? "Joined " + netSsid + " but the server didn't answer. Not saved, back on " + prevSsid
+                        : "Couldn't join " + netSsid + " (wrong password?). Not saved, back on " + prevSsid;
+  devMsgColor = C_ERR;
+  devIdleMs = millis();
+  drawDevScreen();
+}
+
+// ----- the password keyboard -----
+// Four rows of ten, then Shift, symbols, space and delete. Codes below ' ' are the special keys.
+enum : char { K_SHIFT = 1, K_SYM = 2, K_DEL = 3 };
+struct Key { Btn b; char c; };
+static const char *KB_LOWER[4] = {"1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm_.@"};
+static const char *KB_UPPER[4] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM_.@"};
+static const char *KB_SYM[4] = {"1234567890", "!@#$%^&*()", "-_=+[]{}\\|", ";:'\",.<>/?"};
+static const int KB_Y = 196, KB_PITCH = 64, KB_H = 56;
+
+static int kbKeys(Key *out) {
+  const char **rows = kbSym ? KB_SYM : kbShift ? KB_UPPER : KB_LOWER;
+  int n = 0;
+  for (int r = 0; r < 4; r++)
+    for (int i = 0; i < 10; i++) out[n++] = {{7 + i * 47, KB_Y + r * KB_PITCH, 43, KB_H}, rows[r][i]};
+  int y = KB_Y + 4 * KB_PITCH;
+  out[n++] = {{7, y, 90, KB_H}, K_SHIFT};
+  out[n++] = {{101, y, 90, KB_H}, K_SYM};
+  if (kbSym) {
+    out[n++] = {{195, y, 43, KB_H}, '`'};
+    out[n++] = {{242, y, 43, KB_H}, '~'};
+    out[n++] = {{289, y, 90, KB_H}, ' '};
+  } else {
+    out[n++] = {{195, y, 184, KB_H}, ' '};
+  }
+  out[n++] = {{383, y, 90, KB_H}, K_DEL};
+  return n;
+}
+
+// The longest tail of `s` that fits in maxW (so the end of a long password stays in view).
+static String fitTail(const String &s, const lgfx::IFont *font, int maxW) {
+  meas.setFont(font);
+  int i = 0;
+  while (i < (int)s.length() && meas.textWidth(s.substring(i)) > maxW) i++;
+  return s.substring(i);
+}
+
+static String fitHead(const String &s, const lgfx::IFont *font, int maxW) {
+  meas.setFont(font);
+  if (meas.textWidth(s) <= maxW) return s;
+  String t = s;
+  while (t.length() > 1 && meas.textWidth(t + "...") > maxW) t.remove(t.length() - 1);
+  return t + "...";
+}
+
+static const char *resetReason() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_SW: return "restart (update or menu)";
+    case ESP_RST_PANIC: return "CRASH";
+    case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "WATCHDOG (hung)";
+    case ESP_RST_BROWNOUT: return "BROWNOUT (power dip)";
+    case ESP_RST_EXT: return "reset button";
+    default: return "other";
+  }
+}
+
+static String fmtUptime(uint32_t s) {
+  char b[32];
+  if (s >= 86400) snprintf(b, sizeof b, "%ud %uh %um", s / 86400, s / 3600 % 24, s / 60 % 60);
+  else snprintf(b, sizeof b, "%uh %um", s / 3600, s / 60 % 60);
+  return b;
+}
+
+static void drawDevMain(LGFX_Sprite &s) {
+  s.setFont(&fonts::FreeSans9pt7b);
+  s.setTextColor(C_DIM);
+  bool up = WiFi.status() == WL_CONNECTED;
+  Link lk = linkState;
+  std::vector<String> lines = {
+    (*FW_VERSION ? String("Firmware v") + FW_VERSION : String("Firmware: local build")) + "    up " + fmtUptime(millis() / 1000),
+    String("Last restart: ") + resetReason(),
+    up ? "WiFi " + WiFi.SSID() + "    " + WiFi.RSSI() + " dBm    channel " + WiFi.channel()
+       : "WiFi " + conf.ssid + ": NOT CONNECTED",
+    up ? "Access point " + WiFi.BSSIDstr() : String(""),
+    up ? "IP " + WiFi.localIP().toString() + "    gateway " + WiFi.gatewayIP().toString() : String(""),
+    "MAC " + WiFi.macAddress(),
+    "Server " + conf.server + "    link " + (lk == LINK_UP ? "up" : lk == LINK_TRYING ? "connecting" : "DOWN"),
+    "Run sheet from the server at " + (lastOk ? fmtTime(lastOk, true) : String("never")),
+    devStorage,
+    "Memory free: " + String(ESP.getFreeHeap() / 1024) + " KB (lowest " + String(ESP.getMinFreeHeap() / 1024) +
+      " KB), PSRAM " + String(ESP.getFreePsram() / 1024) + " KB",
+  };
+  int y = 56;
+  for (auto &l : lines) {
+    if (l.length()) s.drawString(fitHead(l, &fonts::FreeSans9pt7b, W - 40), 20, y);
+    y += 23;
+  }
+  s.setFont(&fonts::FreeSansBold12pt7b);
+  s.setTextColor(C_TEXT);
+  s.drawString("Update channel", 20, 294);
+  for (int i = 0; i < 3; i++) {
+    bool on = conf.channel == CH_NAME[i];
+    button(s, B_CH[i], CH_LABEL[i], on ? C_ACCENT : C_HEADING, on ? C_BG : C_TEXT, &fonts::FreeSansBold12pt7b);
+  }
+  s.setFont(&fonts::FreeSans9pt7b);
+  s.setTextColor(C_DIM);
+  s.setTextDatum(textdatum_t::top_left);
+  s.drawString("Beta: newest build from any branch. Off: never update.", 20, 390);
+  button(s, B_DEV_WIFI, "Change WiFi", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+  button(s, B_DEV_CHECK, "Check update", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+  button(s, B_DEV_RESTART, "Restart", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+  button(s, B_DEV_CLOSE, "Close", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+}
+
+static void drawDevWifi(LGFX_Sprite &s) {
+  s.setFont(&fonts::FreeSans9pt7b);
+  s.setTextColor(C_DIM);
+  bool up = WiFi.status() == WL_CONNECTED;
+  s.drawString(fitHead(switching ? String("Trying ") + netSsid : up ? "On " + WiFi.SSID() : String("Not connected"),
+                       &fonts::FreeSans9pt7b, W - 40), 20, 56);
+  if (scanning) {
+    s.setTextDatum(textdatum_t::middle_center);
+    s.drawString("Scanning...", W / 2, 200);
+  } else if (nets.empty() && !switching && !devMsg.length()) {
+    s.setTextDatum(textdatum_t::middle_center);
+    s.drawString("No networks found", W / 2, 200);
+  }
+  if (!scanning && !switching) {
+    for (int i = 0; i < (int)nets.size(); i++) {
+      Btn b = netRow(i);
+      const Net &n = nets[i];
+      bool current = up && n.ssid == WiFi.SSID();
+      bool enterprise = n.auth == WIFI_AUTH_WPA2_ENTERPRISE || n.auth == WIFI_AUTH_WPA3_ENTERPRISE ||
+                        n.auth == WIFI_AUTH_WPA2_WPA3_ENTERPRISE;
+      s.fillRoundRect(b.x, b.y, b.w, b.h, 10, C_HEADING);
+      if (current) s.drawRoundRect(b.x, b.y, b.w, b.h, 10, C_ACCENT);
+      String right = String(n.rssi) + " dBm" + (enterprise ? "  (enterprise)" : n.auth == WIFI_AUTH_OPEN ? "  open" : "");
+      s.setFont(&fonts::FreeSans9pt7b);
+      s.setTextColor(C_DIM);
+      s.setTextDatum(textdatum_t::middle_right);
+      s.drawString(right, b.x + b.w - 14, b.y + b.h / 2);
+      meas.setFont(&fonts::FreeSans9pt7b);
+      int rw = meas.textWidth(right);
+      s.setTextDatum(textdatum_t::middle_left);
+      s.setTextColor(enterprise ? C_FAINT : current ? C_ACCENT : C_TEXT);
+      s.drawString(fitHead(n.ssid, &fonts::FreeSansBold12pt7b, b.w - rw - 44), b.x + 14, b.y + b.h / 2);
+      s.setFont(&fonts::FreeSansBold12pt7b);
+    }
+  }
+  s.setTextDatum(textdatum_t::top_left);
+  button(s, B_DEV_BACK, "Back", C_HEADING, switching ? C_FAINT : C_TEXT, &fonts::FreeSansBold12pt7b);
+  button(s, B_DEV_ACTION, "Rescan", C_HEADING, scanning || switching ? C_FAINT : C_TEXT, &fonts::FreeSansBold12pt7b);
+}
+
+static void drawDevPass(LGFX_Sprite &s) {
+  s.setFont(&fonts::FreeSans9pt7b);
+  s.setTextColor(C_DIM);
+  s.drawString(fitHead("Password for " + netSsid, &fonts::FreeSans9pt7b, W - 40), 20, 56);
+  s.drawRoundRect(20, 90, W - 40, 56, 8, C_ACCENT);
+  s.setFont(&fonts::FreeSans12pt7b);
+  s.setTextColor(C_TEXT);
+  s.setTextDatum(textdatum_t::middle_left);
+  s.drawString(fitTail(netPass + "_", &fonts::FreeSans12pt7b, W - 72), 36, 118);
+  Key keys[48];
+  int n = kbKeys(keys);
+  for (int i = 0; i < n; i++) {
+    char c = keys[i].c;
+    char d[2] = {c, 0};
+    const char *label = c == K_SHIFT ? "Shift" : c == K_SYM ? (kbSym ? "abc" : "#+=") : c == K_DEL ? "Del" : c == ' ' ? "space" : d;
+    bool lit = (c == K_SHIFT && kbShift && !kbSym) || (c == K_SYM && kbSym);
+    button(s, keys[i].b, label, lit ? C_ACCENT : C_HEADING, lit ? C_BG : C_TEXT,
+           c < ' ' || c == ' ' ? &fonts::FreeSans9pt7b : &fonts::FreeSansBold12pt7b);
+  }
+  s.setTextDatum(textdatum_t::top_left);
+  bool ready = netPass.length() >= 8;  // WPA needs 8 to 63
+  button(s, B_DEV_BACK, "Cancel", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+  button(s, B_DEV_ACTION, "Connect", ready ? C_ACCENT : C_HEADING, ready ? C_BG : C_FAINT, &fonts::FreeSansBold12pt7b);
+}
 
 static void drawDevScreen() {
+  devDrawnMs = millis();
   LGFX_Sprite &s = newContent(VIEW_H);
   s.setTextDatum(textdatum_t::top_left);
   s.setFont(&fonts::FreeSansBold12pt7b);
   s.setTextColor(C_TEXT);
-  s.drawString("Developer", 20, 22);
+  s.drawString(!devUnlocked || devPage == DEV_MAIN ? "Developer" : devPage == DEV_WIFI ? "WiFi networks" : "WiFi password", 20, 22);
   if (!devUnlocked) {
     // A dot per digit entered (the code's length isn't known here: 4-8).
     int n = devPin.length();
@@ -1848,40 +2186,39 @@ static void drawDevScreen() {
     bool ready = n >= 4;
     button(s, B_DEV_UNLOCK, "Unlock", ready ? C_ACCENT : C_HEADING, ready ? C_BG : C_FAINT, &fonts::FreeSansBold12pt7b);
   } else {
-    s.setFont(&fonts::FreeSans9pt7b);
-    s.setTextColor(C_DIM);
-    String lines[] = {
-      *FW_VERSION ? String("Firmware v") + FW_VERSION : String("Firmware: local build"),
-      "IP " + WiFi.localIP().toString() + "    MAC " + WiFi.macAddress(),
-      String("Storage: ") + (storeIsSd ? (sdBad ? "SD card (FAILING)" : "SD card") : store ? "internal flash" : "none"),
-    };
-    int y = 64;
-    for (auto &l : lines) { s.drawString(l, 20, y); y += 28; }
-    s.setFont(&fonts::FreeSansBold12pt7b);
-    s.setTextColor(C_TEXT);
-    s.drawString("Update channel", 20, 212);
-    for (int i = 0; i < 3; i++) {
-      bool on = conf.channel == CH_NAME[i];
-      button(s, B_CH[i], CH_LABEL[i], on ? C_ACCENT : C_HEADING, on ? C_BG : C_TEXT, &fonts::FreeSansBold12pt7b);
-    }
-    s.setFont(&fonts::FreeSans9pt7b);
-    s.setTextColor(C_DIM);
-    s.setTextDatum(textdatum_t::top_left);
-    s.drawString("Beta: newest build from any branch. Off: never update.", 20, 326);
-    button(s, B_DEV_CHECK, "Check for update now", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+    if (devPage == DEV_MAIN) drawDevMain(s);
+    else if (devPage == DEV_WIFI) drawDevWifi(s);
+    else drawDevPass(s);
+    // The message line: under the buttons on the main page, above the bottom row elsewhere.
     s.setFont(&fonts::FreeSans9pt7b);
     s.setTextColor(devMsgColor);
     s.setTextDatum(textdatum_t::middle_center);
-    s.drawString(devMsg, W / 2, 470);
-    button(s, B_DEV_CLOSE, "Close", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+    int y = devPage == DEV_MAIN ? 520 : devPage == DEV_WIFI ? 562 : 170;
+    if (devPage == DEV_WIFI && nets.empty() && !scanning) {
+      auto ls = wrap(devMsg, &fonts::FreeSans9pt7b, W - 40);  // long outcomes: wrapped, mid-page
+      for (int i = 0; i < (int)ls.size(); i++) s.drawString(ls[i], W / 2, 200 + i * 24);
+    }
+    else s.drawString(fitHead(devMsg, &fonts::FreeSans9pt7b, W - 40), W / 2, y);
   }
   s.setTextDatum(textdatum_t::top_left);
   publishContent(contentCur ^ 1, VIEW_H);
 }
 
+static void readStorageInfo() {
+  if (storeIsSd) {
+    char b[64];
+    snprintf(b, sizeof b, "Storage: SD card%s, %.1f of %.1f GB used", sdBad ? " (FAILING)" : "",
+             SD.usedBytes() / 1e9, SD.totalBytes() / 1e9);
+    devStorage = b;
+  } else {
+    devStorage = String("Storage: ") + (store ? "internal flash (no SD card)" : "none");
+  }
+}
+
 static void openDev() {
   devMode = true;
   devUnlocked = false;
+  devPage = DEV_MAIN;
   devPin = "";
   devMsg = "";
   devMsgColor = C_DIM;
@@ -1896,8 +2233,22 @@ static void closeDev(time_t now) {
   devMode = false;
   devUnlocked = false;
   devPin = "";
+  netPass = "";
+  if (scanning) { WiFi.scanDelete(); scanning = false; }
+  if (!switching) wifiHold = false;
   scrollY = savedScroll;
   rebuildContent(now);
+}
+
+static void markUnlocked() {
+  devUnlocked = true;
+  devFails = 0;
+  devMsg = "";
+  devMsgColor = C_DIM;
+  readStorageInfo();
+  xSemaphoreTake(lock, portMAX_DELAY);
+  devShownUpdateMsg = updateMsg;  // show only outcomes from now on
+  xSemaphoreGive(lock);
 }
 
 static void sendDevUnlock() {
@@ -1909,19 +2260,30 @@ static void sendDevUnlock() {
   String body;
   serializeJson(req, body);
   WiFiClient c;
-  int status;
+  int status = 0;
   JsonDocument res;
-  bool sent = serverRequest(c, "POST", "/dev/unlock", body, status);
+  bool sent = WiFi.status() == WL_CONNECTED && serverRequest(c, "POST", "/dev/unlock", body, status);
   if (sent) deserializeJson(res, c);
   c.stop();
+  if (sent) {
+    bool ok = status == 200 && (res["ok"] | false);
+    if (ok) { rememberDevCode(devPin); markUnlocked(); }
+    else { devMsg = String(res["message"] | "Wrong code"); devMsgColor = C_ERR; }
+    Serial.printf("dev: unlock %s\n", ok ? "ok" : devMsg.c_str());
+  } else {
+    // No server: check the code this screen last had accepted, with a lockout of its own.
+    String saved = readDevHash();
+    if (millis() < devLockedUntil) devMsg = "Too many wrong codes, try again later";
+    else if (!saved.length()) devMsg = "Server unreachable (and never unlocked online)";
+    else if (devHash(devPin) == saved) { markUnlocked(); devMsg = "Server unreachable: unlocked offline"; }
+    else {
+      devMsg = "Wrong code (offline check)";
+      if (++devFails >= 5) { devLockedUntil = millis() + 10 * 60 * 1000; devFails = 0; }
+    }
+    if (!devUnlocked) devMsgColor = C_ERR;
+    Serial.printf("dev: offline unlock %s\n", devUnlocked ? "ok" : devMsg.c_str());
+  }
   devPin = "";  // don't keep the code around
-  devUnlocked = sent && status == 200 && (res["ok"] | false);
-  devMsg = devUnlocked ? "" : sent ? String(res["message"] | "Wrong code") : String("Server unreachable");
-  devMsgColor = devUnlocked ? C_DIM : C_ERR;
-  xSemaphoreTake(lock, portMAX_DELAY);
-  devShownUpdateMsg = updateMsg;  // show only outcomes from now on
-  xSemaphoreGive(lock);
-  Serial.printf("dev: unlock %s\n", devUnlocked ? "ok" : devMsg.c_str());
   drawDevScreen();
 }
 
@@ -1951,7 +2313,65 @@ static bool devTap(int px, int py) {
     drawDevScreen();
     return false;
   }
+  if (switching) return false;  // wait for the attempt to finish (20 s at most)
+
+  if (devPage == DEV_WIFI) {
+    if (B_DEV_BACK.hit(px, py)) { devPage = DEV_MAIN; devMsg = ""; if (scanning) { WiFi.scanDelete(); scanning = false; } wifiHold = false; }
+    else if (B_DEV_ACTION.hit(px, py) && !scanning) { devMsg = ""; startScan(); }
+    else if (!scanning) {
+      for (int i = 0; i < (int)nets.size(); i++) {
+        if (!netRow(i).hit(px, py)) continue;
+        const Net &n = nets[i];
+        if (n.auth == WIFI_AUTH_WPA2_ENTERPRISE || n.auth == WIFI_AUTH_WPA3_ENTERPRISE || n.auth == WIFI_AUTH_WPA2_WPA3_ENTERPRISE) {
+          devMsg = "Enterprise (username) networks aren't supported";
+          devMsgColor = C_ERR;
+        } else if (n.auth == WIFI_AUTH_OPEN) {
+          netSsid = n.ssid;
+          netPass = "";
+          startSwitch(netSsid, "");
+        } else {
+          netSsid = n.ssid;
+          netPass = "";
+          kbShift = kbSym = false;
+          devMsg = "";
+          devPage = DEV_PASS;
+        }
+      }
+    }
+    drawDevScreen();
+    return false;
+  }
+
+  if (devPage == DEV_PASS) {
+    if (B_DEV_BACK.hit(px, py)) { netPass = ""; devMsg = ""; devPage = DEV_WIFI; }
+    else if (B_DEV_ACTION.hit(px, py)) {
+      if (netPass.length() >= 8) startSwitch(netSsid, netPass);
+      else { devMsg = "WiFi passwords are 8 to 63 characters"; devMsgColor = C_ERR; }
+    } else {
+      Key keys[48];
+      int n = kbKeys(keys);
+      for (int i = 0; i < n; i++) {
+        if (!keys[i].b.hit(px, py)) continue;
+        char c = keys[i].c;
+        if (c == K_SHIFT) { kbShift = !kbShift; kbSym = false; }
+        else if (c == K_SYM) kbSym = !kbSym;
+        else if (c == K_DEL) { if (netPass.length()) netPass.remove(netPass.length() - 1); }
+        else if (netPass.length() < 63) netPass += c;
+        devMsg = "";
+        devMsgColor = C_DIM;
+      }
+    }
+    drawDevScreen();
+    return false;
+  }
+
   if (B_DEV_CLOSE.hit(px, py)) return true;
+  if (B_DEV_RESTART.hit(px, py)) {
+    message("Restarting", "");
+    Serial.println("dev: restart");
+    delay(300);
+    ESP.restart();
+  }
   for (int i = 0; i < 3; i++) {
     if (!B_CH[i].hit(px, py) || conf.channel == CH_NAME[i]) continue;
     saveChannel(CH_NAME[i]);
@@ -1964,21 +2384,43 @@ static bool devTap(int px, int py) {
     devMsgColor = C_DIM;
     devCheckNow();
   }
+  if (B_DEV_WIFI.hit(px, py)) {
+    devPage = DEV_WIFI;
+    devMsg = "";
+    startScan();
+  }
   drawDevScreen();
   return false;
 }
 
-// While the developer menu is open, shows each new outcome of an update check.
+// While the developer menu is open: collects a scan, follows a network switch, shows each new
+// outcome of an update check, and refreshes the main page's figures every 2 s.
 static void devPoll() {
+  if (!devUnlocked) return;
+  if (scanning) {
+    int n = WiFi.scanComplete();
+    if (n >= 0) { collectScan(n); drawDevScreen(); }
+    else if (n == WIFI_SCAN_FAILED) {
+      scanning = false;
+      if (!switching) wifiHold = false;
+      devMsg = "Scan failed, try Rescan";
+      devMsgColor = C_ERR;
+      drawDevScreen();
+    }
+  }
+  if (switching) pollSwitch();
   xSemaphoreTake(lock, portMAX_DELAY);
   String m = updateMsg;
   xSemaphoreGive(lock);
-  if (devUnlocked && m != devShownUpdateMsg) {
+  if (m != devShownUpdateMsg) {
     devShownUpdateMsg = m;
-    devMsg = m;
-    devMsgColor = C_DIM;
-    drawDevScreen();
+    if (devPage == DEV_MAIN) {
+      devMsg = m;
+      devMsgColor = C_DIM;
+      drawDevScreen();
+    }
   }
+  if (devPage == DEV_MAIN && millis() - devDrawnMs > 2000) drawDevScreen();
 }
 
 void loop() {

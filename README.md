@@ -63,7 +63,7 @@ or from internal flash if there is no card:
 The card's `config.json` always wins. On boot the device copies the config it uses to internal flash
 (so it keeps working with the card removed), and gives a card with no `config.json` one. A
 `config.json` that can't be read (bad JSON, no `wifi_ssid`) is left untouched and the device falls
-back to flash. To change the WiFi, edit `config.json` on the card and reboot.
+back to flash. To change the WiFi, use the developer menu (below), or edit `config.json` on the card and reboot.
 
 To provision a blank device over USB, create `src/secrets.h` (git-ignored) and flash a local build.
 It is used only when neither the card nor internal flash has a config; it never overwrites one:
@@ -93,6 +93,23 @@ the clock for 3 s for the developer menu (its code is the server's `DEV_PIN`), w
 display's channel: **Stable** (releases from `main`; also leaves a beta build), **Beta** (the newest
 build of any kind) or **Off** (never update, for a build flashed over USB). The footer shows the
 channel when it isn't Stable.
+
+## Developer menu
+
+Hold the clock (top right) for 3 s and enter the developer code: the server's `DEV_PIN`. A
+screen that can't reach the server checks the code against the last one the server accepted on that
+screen (a hash in internal flash), so each screen must be unlocked once while online first. Wrong
+codes lock out for 10 minutes after 5 tries, on the server and offline alike.
+
+The menu shows the firmware, uptime and why it last restarted (crash, watchdog, brownout...), the
+WiFi network, signal, access point, IP and gateway, the MAC, the server link, when the run sheet
+last came from the server, storage and memory. It sets the update channel, checks for an update,
+restarts, and **changes the WiFi**: it scans, you pick a network and type its password, and the
+screen saves it (to the card and internal flash) only once it has joined the network **and**
+reached the server through it. Until then nothing is written; after 30 s without both, it goes
+back to the network it was on, so a wrong password or a network that can't see the server never
+sticks. Hidden and enterprise (username) networks need
+`config.json`.
 
 ## Building locally
 
