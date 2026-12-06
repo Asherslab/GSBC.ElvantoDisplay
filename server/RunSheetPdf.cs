@@ -10,6 +10,9 @@ namespace GSBC.ElvantoDisplay.Server;
 /// The printed run sheet: A4 landscape with three identical copies side by side, to be cut into
 /// strips. Measurements copy Elvanto's own print (FreeSans 9 pt there; Liberation Sans here, which
 /// has the same metrics). Long plans continue on page 2, which the printer puts on the back.
+/// The copies are centred across the page, so the back's columns land behind the front's however the
+/// printer turns the sheet over (Elvanto's own print sits 11.6 pt from the left and 52 pt from the
+/// right, which put the back's columns 14 mm off the front's).
 /// </summary>
 public static class RunSheetPdf
 {
@@ -19,7 +22,7 @@ public static class RunSheetPdf
     const float RuleWidth = 0.75f;
 
     // Points, measured from Elvanto's PDF.
-    const float Left = 11.6f, ColumnWidth = 237.5f, ColumnPitch = 270.4f, Top = 22.4f;
+    const float ColumnWidth = 237.5f, ColumnPitch = 270.4f, Top = 22.4f;
     const float TimeWidth = 60f, MinutesWidth = 36.4f;  // the content rule falls at 108 pt
 
     static RunSheetPdf()
@@ -31,11 +34,12 @@ public static class RunSheetPdf
     public static byte[] Render(RunSheet sheet) =>
         Document.Create(doc => doc.Page(page =>
         {
-            page.Size(PageSizes.A4.Landscape());
-            page.MarginLeft(Left);
+            var size = PageSizes.A4.Landscape();
+            float side = (size.Width - (2 * ColumnPitch + ColumnWidth)) / 2;
+            page.Size(size);
+            page.MarginHorizontal(side);
             page.MarginTop(Top);
             page.MarginBottom(18);
-            page.MarginRight(0);
             page.DefaultTextStyle(t => t.FontFamily(Font).FontSize(9).LineHeight(1.367f));
             page.Content().Row(row =>
             {
