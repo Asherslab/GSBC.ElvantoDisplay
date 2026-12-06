@@ -164,13 +164,14 @@ static bool fetchPlan(Plan &out, time_t &fetched, String &err) {
 // Prefer the microSD card: it is on its own SPI bus, so writing it doesn't disturb the display.
 // Without a card it goes to internal flash, whose writes stall PSRAM and need a panel resync.
 //
-// After boot, all SD card access runs in the storage task (below), on core 0. The panel's refill
-// interrupt runs on core 1 and takes about half of it once a schedule is drawn: an SD transfer it
-// interrupts at 20 MHz fails (the card's status reply after a multi-block write comes back as
-// garbage, 0x33), and the card then answers nothing until it is initialised again. A busy WiFi
-// link causes the same failure on either core. So every write is read back, and one that fails
-// re-initialises the card and is written again; only a card that keeps failing is marked bad.
-// Any card shows this (16 GB and 32 GB, different makes); it is not a sign of a bad card.
+// An interrupt during an SD transfer can make it fail: the card's status reply after a multi-block
+// write comes back as garbage (0x33), and the card then answers nothing until it is initialised
+// again. The panel's refill interrupt runs on core 1 and takes about half of it once a schedule is
+// drawn, so there failures are frequent (about 1 in 6 writes of 32 KB); on core 0 they are rare,
+// though a busy WiFi link brings them back. So after boot, all SD access runs in the storage task
+// (below) on core 0, and every write is read back: one that fails re-initialises the card and is
+// written again, and only a card that fails three times running is marked bad. Any card shows
+// this (16 GB and 32 GB, different makes); a single failure is not a sign of a bad card.
 
 static const char *PLAN_FILE = "/plan.json";
 static fs::FS *store = nullptr;
@@ -200,35 +201,6 @@ static RTC_NOINIT_ATTR uint32_t sdBadMark;
 static const uint32_t SD_BAD_MAGIC = 0x5DBAD5DB;
 static void markSdBad() { sdBad = true; sdBadMark = SD_BAD_MAGIC; }
 
-// Write for CARD_TEST_MS (a few MB), then read it all back and compare: ~3 s. Run by the storage
-// task at boot, before WiFi starts (see above).
-static const uint32_t CARD_TEST_MS = 2000;
-static bool testCard() {
-  static const char *TEST_FILE = "/cardtest.bin";
-  static uint8_t buf[4096], back[4096];
-  auto fill = [](int b) { for (int i = 0; i < (int)sizeof buf; i++) buf[i] = (uint8_t)(b * 31 + i * 7); };
-  uint32_t t0 = millis();
-  bool ok = true;
-  int blocks = 0;
-  File f = SD.open(TEST_FILE, "w");
-  if (!f) ok = false;
-  while (ok && millis() - t0 < CARD_TEST_MS && blocks < 4096) {  // at most 16 MB
-    fill(blocks);
-    ok = f.write(buf, sizeof buf) == sizeof buf;
-    if (ok) blocks++;
-  }
-  if (f) f.close();
-  if (ok) f = SD.open(TEST_FILE, "r");
-  for (int b = 0; ok && b < blocks; b++) {
-    fill(b);
-    ok = f && f.read(back, sizeof back) == (int)sizeof back && !memcmp(buf, back, sizeof buf);
-  }
-  if (f) f.close();
-  SD.remove(TEST_FILE);
-  Serial.printf("storage: card test %s (%d KB) in %lu ms\n", ok ? "passed" : "FAILED", blocks * 4, millis() - t0);
-  return ok;
-}
-
 static const uint32_t SD_HZ = 20000000;
 
 static void initStorage() {
@@ -256,6 +228,22 @@ static bool remountSd() {
 
 // Writes a whole file to the card and reads it back; on failure re-initialises the card and writes
 // it again (3 tries). Marks the card bad only if every try fails.
+static bool sdWriteFile(const char *path, const String &data);
+
+// At boot, before WiFi starts: one 64 KB file, under the same rules as every other write (a long
+// single pass would be failed by the odd interrupt, not by a bad card).
+static bool testCard() {
+  static const char *TEST_FILE = "/cardtest.bin";
+  String data;
+  data.reserve(65536);
+  for (int i = 0; i < 65536; i++) data += (char)('A' + (i * 7 + i / 512) % 26);
+  uint32_t t0 = millis();
+  bool ok = sdWriteFile(TEST_FILE, data);
+  SD.remove(TEST_FILE);
+  Serial.printf("storage: card test %s in %lu ms\n", ok ? "passed" : "FAILED", millis() - t0);
+  return ok;
+}
+
 static bool sdWriteFile(const char *path, const String &data) {
   for (int t = 0; t < 3; t++) {
     if (t && !remountSd()) continue;
@@ -415,8 +403,7 @@ static volatile bool cardChecked = false;  // the boot card test has finished (o
 static void storeTask(void *) {
   if (storeIsSd) {
     SD.remove("/update.bin");  // left by firmware that staged updates on the card
-    // A failure gets one re-initialisation and retry before the card counts as bad.
-    if (!testCard() && !(remountSd() && testCard())) markSdBad();
+    testCard();  // marks the card bad itself
   }
   cardChecked = true;
   for (;;) {
