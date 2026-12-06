@@ -11,11 +11,21 @@
 //   GET  /progress   {"service": "<id>", "done": "<item id>"}: the last item marked done on a display
 //                    ("" for none), shared by every display; reset when the service changes
 //   POST /progress   the same body, from a swipe; 409 (with the current state) if the service has moved on
+//   GET  /events     server-sent events, so the displays need not poll: a `data:` line of
+//                    {"service", "done", "sheet", "fetched"} on connecting and whenever any of it changes
+//                    (sheet is the run sheet's version: fetch /display when it differs), else a ping
+//                    comment every 15 s
+//
+// Elvanto is fetched every minute, and every FAST_REFRESH_SECONDS (default 5) from an hour before the
+// service until every item is marked done or two hours past its estimated end, whichever is first.
 //
 // Configuration (environment): ELVANTO_KEY, PRINT_PIN (4-6 digits), PRINTER_URI (default
-// ipps://192.168.2.254:443/ipp/print), PRINT_SIDES (default two-sided-short-edge).
+// ipps://192.168.2.254:443/ipp/print), PRINT_SIDES (default two-sided-short-edge), FAST_REFRESH_SECONDS.
 
+using System.Security.Cryptography;
+using System.Text.Json;
 using GSBC.ElvantoDisplay.Server;
+using Microsoft.AspNetCore.Http.Features;
 
 QuestPDF.Settings.License = QuestPDF.Infrastructure.LicenseType.Community;
 
@@ -30,6 +40,7 @@ builder.Services.AddHttpClient<IppPrinter>(c => c.Timeout = TimeSpan.FromSeconds
 builder.Services.AddSingleton<RunSheetCache>();
 builder.Services.AddSingleton<PinGuard>();
 builder.Services.AddSingleton<Progress>();
+builder.Services.AddSingleton<Changes>();
 builder.Services.AddHostedService<Refresher>();
 var app = builder.Build();
 
@@ -55,7 +66,7 @@ app.MapGet("/progress", (RunSheetCache cache, Progress progress) =>
         ? Results.Json(progress.Get(s))
         : Results.Json(new { error = cache.Error ?? "loading" }, statusCode: 503));
 
-app.MapPost("/progress", (ProgressState req, RunSheetCache cache, Progress progress, ILogger<Program> log) =>
+app.MapPost("/progress", (ProgressState req, RunSheetCache cache, Progress progress, Changes changes, ILogger<Program> log) =>
 {
     if (cache.Current is not { } s) return Results.Json(new { error = cache.Error ?? "loading" }, statusCode: 503);
     var done = req.Done ?? "";
@@ -63,7 +74,35 @@ app.MapPost("/progress", (ProgressState req, RunSheetCache cache, Progress progr
         return Results.Json(progress.Get(s), statusCode: 409);
     log.LogInformation("progress {Service}: done through {Item}", s.Name,
         done.Length > 0 ? s.Items.First(i => i.Id == done).Title : "(none)");
-    return Results.Json(progress.Set(s, done));
+    var state = progress.Set(s, done);
+    changes.Signal();
+    return Results.Json(state);
+});
+
+// Held open for as long as the display stays connected. Each wake (a change, or the ping interval) sends
+// the state if it differs from what this connection last sent, else a comment line as a keepalive.
+app.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress progress, Changes changes, IConfiguration config) =>
+{
+    var ct = http.RequestAborted;
+    http.Response.ContentType = "text/event-stream";
+    http.Response.Headers.CacheControl = "no-store";
+    http.Response.Headers["X-Accel-Buffering"] = "no";  // for any proxy that would otherwise hold it back
+    http.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+    int pinLength = config["PRINT_PIN"]?.Length ?? 0;
+    string? last = null;
+    while (!ct.IsCancellationRequested)
+    {
+        var next = changes.Next;  // before reading the state, so a change in between still wakes us
+        var json = JsonSerializer.Serialize(StateJson(cache.Current, progress, pinLength));
+        try
+        {
+            await http.Response.WriteAsync(json != last ? $"data: {json}\n\n" : ": ping\n\n", ct);
+            await http.Response.Body.FlushAsync(ct);
+        }
+        catch (Exception e) when (e is OperationCanceledException or IOException) { break; }
+        last = json;
+        await Task.WhenAny(next, Task.Delay(TimeSpan.FromSeconds(15), ct));
+    }
 });
 
 app.MapPost("/print", async (PrintRequest req, RunSheetCache cache, PinGuard guard, IppPrinter printer, ILogger<Program> log, CancellationToken ct) =>
@@ -85,6 +124,7 @@ app.Run();
 // pin_length tells the keypad how many digits to ask for (0: printing not set up).
 static object DisplayJson(RunSheet s, int pinLength) => new
 {
+    version = SheetVersion(s, pinLength),
     pin_length = pinLength,
     service = s.Id,
     name = Html.Ascii(s.Name),
@@ -106,6 +146,16 @@ static object DisplayJson(RunSheet s, int pinLength) => new
         start = i.Start.ToUnixTimeSeconds(),
     }),
 };
+
+// Changes whenever anything in the run sheet does (bar the fetch time), so a display can tell from
+// /events whether its copy is current.
+static string SheetVersion(RunSheet s, int pinLength) =>
+    Convert.ToHexString(SHA1.HashData(JsonSerializer.SerializeToUtf8Bytes(new { s = s with { Fetched = default }, pinLength })))[..16];
+
+// What /events reports. fetched: when the server last heard from Elvanto (the display's "updated" time).
+static object StateJson(RunSheet? s, Progress progress, int pinLength) => s != null
+    ? new { service = s.Id, done = progress.Get(s).Done ?? "", sheet = SheetVersion(s, pinLength), fetched = s.Fetched.ToUnixTimeSeconds() }
+    : new { service = "", done = "", sheet = "", fetched = 0L };
 
 // One position per entry, in Elvanto's order; the display starts a heading wherever g changes.
 // Names are one per line.
@@ -161,12 +211,27 @@ class Progress
     }
 }
 
-class Refresher(ElvantoClient elvanto, RunSheetCache cache, ILogger<Refresher> log) : BackgroundService
+/// <summary>Wakes the /events streams when anything they report may have changed.</summary>
+class Changes
 {
+    TaskCompletionSource _next = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public Task Next => Volatile.Read(ref _next).Task;
+
+    public void Signal() =>
+        Interlocked.Exchange(ref _next, new(TaskCreationOptions.RunContinuationsAsynchronously)).TrySetResult();
+}
+
+class Refresher(ElvantoClient elvanto, RunSheetCache cache, Progress progress, Changes changes, IConfiguration config,
+    ILogger<Refresher> log) : BackgroundService
+{
+    static readonly TimeSpan Slow = TimeSpan.FromMinutes(1);
+
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
-        do
+        var fast = TimeSpan.FromSeconds(Math.Max(5, config.GetValue("FAST_REFRESH_SECONDS", 5)));
+        bool wasFast = false;
+        for (;;)
         {
             try
             {
@@ -181,7 +246,26 @@ class Refresher(ElvantoClient elvanto, RunSheetCache cache, ILogger<Refresher> l
                 cache.Error = e.Message;
                 log.LogWarning(e, "Elvanto fetch failed");
             }
-        } while (await timer.WaitForNextTickAsync(ct));
+            changes.Signal();
+            bool isFast = Live(cache.Current, DateTimeOffset.UtcNow);
+            if (isFast != wasFast) log.LogInformation("refreshing every {Interval}", isFast ? fast : Slow);
+            wasFast = isFast;
+            await Task.Delay(isFast ? fast : Slow, ct);
+        }
+    }
+
+    /// <summary>
+    /// The service is on, or about to be: from an hour before its start until every item is marked done, or
+    /// two hours past Elvanto's estimate of its end (the start plus the items' durations, "before" items
+    /// aside: a rough guess), whichever comes first.
+    /// </summary>
+    bool Live(RunSheet? s, DateTimeOffset now)
+    {
+        if (s == null || now < s.Start.AddHours(-1)) return false;
+        var estEnd = s.Start.AddSeconds(s.Items.Where(i => i.When != "before").Sum(i => i.DurationSec));
+        if (now >= estEnd.AddHours(2)) return false;
+        var last = s.Items.LastOrDefault(i => !i.Heading);
+        return last == null || progress.Get(s).Done != last.Id;
     }
 }
 
