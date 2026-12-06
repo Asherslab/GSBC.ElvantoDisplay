@@ -33,7 +33,9 @@ static const uint32_t OTA_CHECK_MS = 6 * 3600 * 1000UL;
 // WiFi credentials and the server's address, read from /config.json (SD card, else internal flash).
 static const char *DEFAULT_SERVER = "192.168.3.150";        // the on-site k3s node
 static const char *DEFAULT_HOST = "elvanto-display.adp.au";  // its ingress host (LAN only)
-struct Config { String ssid, pass, server, host; };
+// channel: which GitHub releases to install. "stable" (the latest release), "beta" (the newest
+// release of any kind, pre-releases from other branches included) or "off" (never update).
+struct Config { String ssid, pass, server, host, channel = "stable"; };
 static Config conf;
 
 // ---------- display ----------
@@ -239,6 +241,7 @@ static bool readConfig(fs::FS &fs, bool &hasOldKey) {
   conf.pass = d["wifi_pass"] | "";
   conf.server = d["server"] | DEFAULT_SERVER;
   conf.host = d["host"] | DEFAULT_HOST;
+  conf.channel = d["channel"] | "stable";
   hasOldKey = d["elvanto_key"].is<const char *>();
   return conf.ssid.length() > 0;
 }
@@ -249,6 +252,7 @@ static void writeConfig(fs::FS &fs) {
   d["wifi_pass"] = conf.pass;
   d["server"] = conf.server;
   d["host"] = conf.host;
+  d["channel"] = conf.channel;
   File f = fs.open(CONFIG_FILE, "w");
   if (f) { serializeJson(d, f); f.close(); }
 }
@@ -264,7 +268,7 @@ static bool loadConfig() {
     bool ok = readConfig(fs, hasOldKey);
 #ifdef WIFI_SSID
     // Provision storage only where it differs, to avoid needless flash writes.
-    Config want{WIFI_SSID, WIFI_PASS, DEFAULT_SERVER, DEFAULT_HOST};
+    Config want{WIFI_SSID, WIFI_PASS, DEFAULT_SERVER, DEFAULT_HOST, ok ? conf.channel : String("stable")};
     if (!ok || hasOldKey || conf.ssid != want.ssid || conf.pass != want.pass || conf.server != want.server || conf.host != want.host) {
       conf = want;
       writeConfig(fs);
@@ -281,6 +285,17 @@ static bool loadConfig() {
   }
   conf = chosen;
   return found;
+}
+
+// Saves a changed update channel to every config copy (the card and internal flash).
+static void saveChannel(const String &channel) {
+  conf.channel = channel;
+  if (storeIsSd) writeConfig(SD);
+  if (haveFlashFs) {
+    writeConfig(LittleFS);
+    afterFlashWrite();
+  }
+  Serial.printf("config: channel %s\n", channel.c_str());
 }
 
 static void savePlan(const Plan &p, time_t fetched) {
@@ -448,36 +463,68 @@ static bool installFromSd() {
   return err == ESP_OK;
 }
 
+// Set by the developer menu to check now rather than wait for the next scheduled check.
+static volatile bool updateNow = false;
+static String updateMsg;  // the last check's outcome, for the developer menu (under `lock`)
+
+static void setUpdateMsg(const String &m) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  updateMsg = m;
+  xSemaphoreGive(lock);
+}
+
 static void checkForUpdate() {
+  String channel = conf.channel;
+  if (channel == "off") { setUpdateMsg("Updates are off"); Serial.println("update: channel off"); return; }
+  bool beta = channel == "beta";
   WiFiClientSecure client;
   client.setInsecure();
   HTTPClient http;
   http.useHTTP10(true);
   http.setTimeout(15000);
-  String api = String("https://api.github.com/repos/") + OTA_REPO + "/releases/latest";
+  // Stable: the latest release (GitHub's "latest" skips pre-releases). Beta: the newest release of
+  // any kind (the list is newest first).
+  String api = String("https://api.github.com/repos/") + OTA_REPO + (beta ? "/releases?per_page=5" : "/releases/latest");
   if (!http.begin(client, api)) return;
   http.addHeader("User-Agent", "GSBC.ElvantoDisplay");
   http.addHeader("Accept", "application/vnd.github+json");
   int code = http.GET();
-  if (code != 200) { Serial.printf("update: check HTTP %d\n", code); http.end(); return; }
+  if (code != 200) { setUpdateMsg("Check failed (HTTP " + String(code) + ")"); Serial.printf("update: check HTTP %d\n", code); http.end(); return; }
+  JsonDocument one;
+  one["tag_name"] = true;
+  one["draft"] = true;
+  one["assets"][0]["name"] = true;
+  one["assets"][0]["browser_download_url"] = true;
   JsonDocument filter;
-  filter["tag_name"] = true;
-  filter["assets"][0]["name"] = true;
-  filter["assets"][0]["browser_download_url"] = true;
+  if (beta) filter[0] = one;
+  else filter = one;
   JsonDocument d;
   DeserializationError e = deserializeJson(d, http.getStream(), DeserializationOption::Filter(filter));
   http.end();
-  if (e) { Serial.printf("update: %s\n", e.c_str()); return; }
+  if (e) { setUpdateMsg(String("Check failed (") + e.c_str() + ")"); Serial.printf("update: %s\n", e.c_str()); return; }
 
-  const char *tag = d["tag_name"] | "";
-  if (versionNumber(tag) <= versionNumber(FW_VERSION)) {
-    Serial.printf("update: up to date (%s, latest %s)\n", *FW_VERSION ? FW_VERSION : "local build", tag);
+  JsonObject rel;
+  if (beta) {
+    for (JsonObject r : d.as<JsonArray>()) if (!(r["draft"] | false)) { rel = r; break; }
+  } else rel = d.as<JsonObject>();
+  const char *tag = rel["tag_name"] | "";
+  const char *v = *tag == 'v' ? tag + 1 : tag;
+  // Beta installs whatever is newest, even an older version number (a stable release after the
+  // pre-releases it came from). Stable installs a higher version, and replaces a pre-release (to
+  // leave beta) or a local build. A local build flashed as 999.0.0 is never replaced on stable.
+  bool runningBeta = strchr(FW_VERSION, '-') != nullptr;
+  bool want = *tag && (beta ? strcmp(v, FW_VERSION) != 0
+                            : versionNumber(tag) > versionNumber(FW_VERSION) || runningBeta);
+  if (!want) {
+    setUpdateMsg(String("Up to date (latest ") + (*tag ? tag : "none") + ")");
+    Serial.printf("update: up to date on %s (%s, latest %s)\n", channel.c_str(), *FW_VERSION ? FW_VERSION : "local build", tag);
     return;
   }
   String url;
-  for (JsonObject a : d["assets"].as<JsonArray>())
+  for (JsonObject a : rel["assets"].as<JsonArray>())
     if (strcmp(a["name"] | "", "firmware.bin") == 0) url = a["browser_download_url"] | "";
-  if (!url.length()) { Serial.printf("update: %s has no firmware.bin\n", tag); return; }
+  if (!url.length()) { setUpdateMsg(String(tag) + " has no firmware"); Serial.printf("update: %s has no firmware.bin\n", tag); return; }
+  setUpdateMsg(String("Downloading ") + tag + "...");
 
   // With a card: download in the background (the card has its own bus, so the display is
   // undisturbed), then copy to flash in one short burst (~5 s) with the backlight off, so the
@@ -533,8 +580,9 @@ static void fetchTask(void *) {
     // On every boot (so a reboot updates) and every OTA_CHECK_MS after. A local (USB) build has no
     // version, so any release replaces it. To test a local build without that, flash it with a high
     // version: FW_VERSION=999.0.0 pio run -t upload
-    if (!updateChecked || millis() - lastUpdateCheck > OTA_CHECK_MS) {
+    if (!updateChecked || updateNow || millis() - lastUpdateCheck > OTA_CHECK_MS) {
       updateChecked = true;
+      updateNow = false;
       lastUpdateCheck = millis();
       checkForUpdate();
     }
@@ -795,7 +843,9 @@ static int layout(LGFX_Sprite *s, time_t now) {
     s->setFont(&fonts::FreeSans9pt7b);
     s->setTextColor(C_FAINT);
     s->setTextDatum(textdatum_t::top_center);
-    s->drawString(*FW_VERSION ? String("Firmware v") + FW_VERSION : String("Firmware: local build"), W / 2, y + 16);
+    String fw = *FW_VERSION ? String("Firmware v") + FW_VERSION : String("Firmware: local build");
+    if (conf.channel != "stable") fw += "  (updates: " + conf.channel + ")";
+    s->drawString(fw, W / 2, y + 16);
     s->setTextDatum(textdatum_t::top_left);
   }
   return y + 52;
@@ -1741,6 +1791,179 @@ void setup() {
   xTaskCreatePinnedToCore(eventsTask, "events", 8192, nullptr, 1, &eventsTaskHandle, 0);
 }
 
+// ---------- developer menu ----------
+// Hold the clock for 3 s: a keypad asks for the developer code (checked by the server, which locks
+// out repeated wrong guesses), then a menu shows the firmware and storage, and sets the update
+// channel (Stable, Beta, Off) or checks for an update now.
+
+static bool devMode = false, devUnlocked = false;
+static String devPin, devMsg;
+static uint8_t devMsgColor = C_DIM;
+static uint32_t devIdleMs = 0;
+static String devShownUpdateMsg;
+static const Btn B_DEV_UNLOCK{250, 590, 210, 62};
+static const Btn B_CH[3] = {{20, 250, 140, 62}, {170, 250, 140, 62}, {320, 250, 140, 62}};
+static const char *CH_NAME[3] = {"stable", "beta", "off"};
+static const char *CH_LABEL[3] = {"Stable", "Beta", "Off"};
+static const Btn B_DEV_CHECK{20, 380, 440, 62}, B_DEV_CLOSE{20, 590, 440, 62};
+
+static void drawDevScreen() {
+  LGFX_Sprite &s = newContent(VIEW_H);
+  s.setTextDatum(textdatum_t::top_left);
+  s.setFont(&fonts::FreeSansBold12pt7b);
+  s.setTextColor(C_TEXT);
+  s.drawString("Developer", 20, 22);
+  if (!devUnlocked) {
+    // A dot per digit entered (the code's length isn't known here: 4-8).
+    int n = devPin.length();
+    for (int i = 0; i < n; i++) s.fillCircle(W / 2 - (n - 1) * 15 + i * 30, 190, 8, C_TEXT);
+    s.setFont(&fonts::FreeSans9pt7b);
+    s.setTextColor(devMsgColor);
+    s.setTextDatum(textdatum_t::middle_center);
+    s.drawString(devMsg.length() ? devMsg : String("Enter the developer code"), W / 2, 236);
+    for (int i = 0; i < 12; i++) {
+      char k = KEYS[i];
+      const char *label = k == 'C' ? "Clear" : k == '<' ? "Del" : nullptr;
+      char d[2] = {k, 0};
+      button(s, keyBtn(i), label ? label : d, C_HEADING, C_TEXT, label ? &fonts::FreeSans12pt7b : &fonts::FreeSansBold18pt7b);
+    }
+    button(s, B_CANCEL, "Cancel", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+    bool ready = n >= 4;
+    button(s, B_DEV_UNLOCK, "Unlock", ready ? C_ACCENT : C_HEADING, ready ? C_BG : C_FAINT, &fonts::FreeSansBold12pt7b);
+  } else {
+    s.setFont(&fonts::FreeSans9pt7b);
+    s.setTextColor(C_DIM);
+    String lines[] = {
+      *FW_VERSION ? String("Firmware v") + FW_VERSION : String("Firmware: local build"),
+      "IP " + WiFi.localIP().toString() + "    MAC " + WiFi.macAddress(),
+      String("Storage: ") + (storeIsSd ? (sdBad ? "SD card (FAILING)" : "SD card") : store ? "internal flash" : "none"),
+    };
+    int y = 64;
+    for (auto &l : lines) { s.drawString(l, 20, y); y += 28; }
+    s.setFont(&fonts::FreeSansBold12pt7b);
+    s.setTextColor(C_TEXT);
+    s.drawString("Update channel", 20, 212);
+    for (int i = 0; i < 3; i++) {
+      bool on = conf.channel == CH_NAME[i];
+      button(s, B_CH[i], CH_LABEL[i], on ? C_ACCENT : C_HEADING, on ? C_BG : C_TEXT, &fonts::FreeSansBold12pt7b);
+    }
+    s.setFont(&fonts::FreeSans9pt7b);
+    s.setTextColor(C_DIM);
+    s.setTextDatum(textdatum_t::top_left);
+    s.drawString("Beta: newest build from any branch. Off: never update.", 20, 326);
+    button(s, B_DEV_CHECK, "Check for update now", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+    s.setFont(&fonts::FreeSans9pt7b);
+    s.setTextColor(devMsgColor);
+    s.setTextDatum(textdatum_t::middle_center);
+    s.drawString(devMsg, W / 2, 470);
+    button(s, B_DEV_CLOSE, "Close", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+  }
+  s.setTextDatum(textdatum_t::top_left);
+  publishContent(contentCur ^ 1, VIEW_H);
+}
+
+static void openDev() {
+  devMode = true;
+  devUnlocked = false;
+  devPin = "";
+  devMsg = "";
+  devMsgColor = C_DIM;
+  devIdleMs = millis();
+  savedScroll = scrollY;
+  scrollY = 0;
+  velocity = 0;
+  drawDevScreen();
+}
+
+static void closeDev(time_t now) {
+  devMode = false;
+  devUnlocked = false;
+  devPin = "";
+  scrollY = savedScroll;
+  rebuildContent(now);
+}
+
+static void sendDevUnlock() {
+  devMsg = "Checking...";
+  devMsgColor = C_DIM;
+  drawDevScreen();
+  JsonDocument req;
+  req["pin"] = devPin;
+  String body;
+  serializeJson(req, body);
+  WiFiClient c;
+  int status;
+  JsonDocument res;
+  bool sent = serverRequest(c, "POST", "/dev/unlock", body, status);
+  if (sent) deserializeJson(res, c);
+  c.stop();
+  devPin = "";  // don't keep the code around
+  devUnlocked = sent && status == 200 && (res["ok"] | false);
+  devMsg = devUnlocked ? "" : sent ? String(res["message"] | "Wrong code") : String("Server unreachable");
+  devMsgColor = devUnlocked ? C_DIM : C_ERR;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  devShownUpdateMsg = updateMsg;  // show only outcomes from now on
+  xSemaphoreGive(lock);
+  Serial.printf("dev: unlock %s\n", devUnlocked ? "ok" : devMsg.c_str());
+  drawDevScreen();
+}
+
+static void devCheckNow() {
+  updateNow = true;
+  if (fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
+}
+
+// Handles a tap on the developer screen (content coordinates). Returns true if it should close.
+static bool devTap(int px, int py) {
+  devIdleMs = millis();
+  if (!devUnlocked) {
+    if (B_CANCEL.hit(px, py)) return true;
+    if (B_DEV_UNLOCK.hit(px, py)) {
+      if (devPin.length() >= 4) sendDevUnlock();
+      return false;
+    }
+    for (int i = 0; i < 12; i++) {
+      if (!keyBtn(i).hit(px, py)) continue;
+      char k = KEYS[i];
+      if (k == 'C') devPin = "";
+      else if (k == '<') { if (devPin.length()) devPin.remove(devPin.length() - 1); }
+      else if (devPin.length() < 8) devPin += k;
+      devMsg = "";
+      devMsgColor = C_DIM;
+    }
+    drawDevScreen();
+    return false;
+  }
+  if (B_DEV_CLOSE.hit(px, py)) return true;
+  for (int i = 0; i < 3; i++) {
+    if (!B_CH[i].hit(px, py) || conf.channel == CH_NAME[i]) continue;
+    saveChannel(CH_NAME[i]);
+    devMsg = String("Channel set to ") + CH_LABEL[i] + (i < 2 ? ", checking..." : "");
+    devMsgColor = C_ACCENT;
+    if (i < 2) devCheckNow();
+  }
+  if (B_DEV_CHECK.hit(px, py)) {
+    devMsg = "Checking...";
+    devMsgColor = C_DIM;
+    devCheckNow();
+  }
+  drawDevScreen();
+  return false;
+}
+
+// While the developer menu is open, shows each new outcome of an update check.
+static void devPoll() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  String m = updateMsg;
+  xSemaphoreGive(lock);
+  if (devUnlocked && m != devShownUpdateMsg) {
+    devShownUpdateMsg = m;
+    devMsg = m;
+    devMsgColor = C_DIM;
+    drawDevScreen();
+  }
+}
+
 void loop() {
   static uint32_t lastMs = millis(), lastHeaderMs = 0;
   static bool haveContent = false;
@@ -1773,7 +1996,7 @@ void loop() {
 
   // While the print or roster screen is up, list changes wait until it closes (each redraws on closing).
   static bool rebuildLater = false;
-  bool overlay = printMode || rosterMode;
+  bool overlay = printMode || rosterMode || devMode;
   if (overlay && rebuild) { rebuildLater = true; rebuild = false; }
   if (!overlay && (rebuild || rebuildLater || !haveContent)) {
     rebuildContent(now);
@@ -1802,7 +2025,22 @@ void loop() {
 
   int tx, ty;
   bool tap = pollTap(tx, ty);
-  if (printMode) {
+  // Holding the clock for 3 s opens the developer menu.
+  static uint32_t holdStart = 0;
+  static bool holdFired = false;
+  bool onClock = touchDown && touchPortraitX(touchY) >= W - 130 && H - 1 - touchX < 60;
+  if (!onClock) { holdStart = 0; holdFired = false; }
+  else if (!holdStart) holdStart = ms | 1;
+  else if (!holdFired && ms - holdStart > 3000 && !devMode && !printMode && !rosterMode) { holdFired = true; openDev(); }
+
+  if (devMode) {
+    bool close = tap && ty >= HEADER_H && devTap(tx, ty - HEADER_H);
+    if (!close) devPoll();
+    if (close || millis() - devIdleMs > 120000) {
+      closeDev(now);
+      rebuildLater = false;
+    }
+  } else if (printMode) {
     bool close = tap && ty >= HEADER_H && printTap(tx, ty - HEADER_H);
     if (close || millis() - printIdleMs > 60000 || (printCloseAt && millis() > printCloseAt)) {
       closePrint(now);
@@ -1825,7 +2063,7 @@ void loop() {
     else if (tap && ty < HEADER_H && tx >= W - 134) openRoster();
     else swipeItem(updateScroll(dt), now);
   }
-  if (printMode || rosterMode) lastTouchMs = ms;  // counts as in use; don't move the list under it
+  if (printMode || rosterMode || devMode) lastTouchMs = ms;  // counts as in use; don't move the list under it
   else updateFollow(ms, dt);
   publishScroll();
 

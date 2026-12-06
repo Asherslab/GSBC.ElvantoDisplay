@@ -6,6 +6,8 @@
 //   GET  /print.pdf  the printable 3-up run sheet, for checking in a browser
 //                    (both GETs take ?at=2026-11-22T17:00+10:00 to show what was current then)
 //   POST /print      {"pin": "1234", "copies": 2, "dryRun": false}  prints it (needs PRINT_PIN)
+//   POST /dev/unlock {"pin": "12345678"}  checks the code for a display's hidden developer menu
+//                    (needs DEV_PIN); the display only shows the menu if this says ok
 //   GET  /roster     who is rostered on the service on show and those of the next three weeks (with a
 //                    plan), for the display's roster screen; also takes ?at=
 //   GET  /progress   {"service": "<id>", "done": "<item id>"}: the last item marked done on a display
@@ -19,7 +21,7 @@
 // Elvanto is fetched every minute, and every FAST_REFRESH_SECONDS (default 5) from an hour before the
 // service until every item is marked done or two hours past its estimated end, whichever is first.
 //
-// Configuration (environment): ELVANTO_KEY, PRINT_PIN (4-6 digits), PRINTER_URI (default
+// Configuration (environment): ELVANTO_KEY, PRINT_PIN (4-6 digits), DEV_PIN (4-8 digits), PRINTER_URI (default
 // ipps://192.168.2.254:443/ipp/print), PRINT_SIDES (default two-sided-short-edge), FAST_REFRESH_SECONDS.
 
 using System.Security.Cryptography;
@@ -38,7 +40,8 @@ builder.Services.AddHttpClient<IppPrinter>(c => c.Timeout = TimeSpan.FromSeconds
         ServerCertificateCustomValidationCallback = HttpClientHandler.DangerousAcceptAnyServerCertificateValidator,
     });
 builder.Services.AddSingleton<RunSheetCache>();
-builder.Services.AddSingleton<PinGuard>();
+builder.Services.AddSingleton<PrintPinGuard>();
+builder.Services.AddSingleton<DevPinGuard>();
 builder.Services.AddSingleton<Progress>();
 builder.Services.AddSingleton<Changes>();
 builder.Services.AddHostedService<Refresher>();
@@ -105,7 +108,7 @@ app.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress pro
     }
 });
 
-app.MapPost("/print", async (PrintRequest req, RunSheetCache cache, PinGuard guard, IppPrinter printer, ILogger<Program> log, CancellationToken ct) =>
+app.MapPost("/print", async (PrintRequest req, RunSheetCache cache, PrintPinGuard guard, IppPrinter printer, ILogger<Program> log, CancellationToken ct) =>
 {
     var check = guard.Check(req.Pin);
     if (check != null) return Results.Json(new PrintResult(false, check), statusCode: 403);
@@ -116,6 +119,15 @@ app.MapPost("/print", async (PrintRequest req, RunSheetCache cache, PinGuard gua
     return ok
         ? Results.Json(new PrintResult(true, req.DryRun ? "Printer accepted the job (dry run)" : $"Printing {copies} {(copies == 1 ? "sheet" : "sheets")}"))
         : Results.Json(new PrintResult(false, $"Printer error {status}"), statusCode: 502);
+});
+
+app.MapPost("/dev/unlock", (UnlockRequest req, DevPinGuard guard, ILogger<Program> log) =>
+{
+    var check = guard.Check(req.Pin);
+    log.LogInformation("dev unlock: {Result}", check ?? "ok");
+    return check == null
+        ? Results.Json(new PrintResult(true, "Unlocked"))
+        : Results.Json(new PrintResult(false, check), statusCode: 403);
 });
 
 app.Run();
@@ -177,6 +189,7 @@ static object RosterJson(List<RosterService> roster) => new
 record ProgressState(string Service, string? Done);
 record PrintRequest(string Pin, int Copies = 1, bool DryRun = false);
 record PrintResult(bool Ok, string Message);
+record UnlockRequest(string Pin);
 
 class RunSheetCache
 {
@@ -269,8 +282,11 @@ class Refresher(ElvantoClient elvanto, RunSheetCache cache, Progress progress, C
     }
 }
 
-/// <summary>Checks the print code, with a lockout after repeated wrong guesses.</summary>
-class PinGuard(IConfiguration config)
+class PrintPinGuard(IConfiguration config) : PinGuard(config, "PRINT_PIN", "Printing is not set up");
+class DevPinGuard(IConfiguration config) : PinGuard(config, "DEV_PIN", "Developer menu is not set up");
+
+/// <summary>Checks a code from the config key, with a lockout after repeated wrong guesses.</summary>
+abstract class PinGuard(IConfiguration config, string key, string notSetUp)
 {
     const int MaxFailures = 5;
     static readonly TimeSpan Lockout = TimeSpan.FromMinutes(10);
@@ -280,8 +296,8 @@ class PinGuard(IConfiguration config)
 
     public string? Check(string? pin)
     {
-        var expected = config["PRINT_PIN"];
-        if (string.IsNullOrEmpty(expected)) return "Printing is not set up";
+        var expected = config[key];
+        if (string.IsNullOrEmpty(expected)) return notSetUp;
         lock (_lock)
         {
             if (DateTimeOffset.UtcNow < _lockedUntil) return "Too many wrong codes, try again later";

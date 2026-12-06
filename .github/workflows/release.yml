@@ -1,12 +1,17 @@
 name: release
 
-# Every push to main that touches the firmware builds it and publishes a GitHub Release with
-# firmware.bin, which the display pulls on boot and every 6 hours. Version: MAJOR.MINOR from VERSION;
-# PATCH counts up from the last released v<MAJOR>.<MINOR>.N tag. Bump MAJOR/MINOR by editing VERSION.
+# Every push that touches the firmware builds it and publishes a GitHub Release with firmware.bin,
+# which the display pulls on boot and every 6 hours.
+#   main:         a release, v<MAJOR>.<MINOR>.<PATCH>. MAJOR.MINOR from VERSION; PATCH counts up from the
+#                 last such tag. Bump MAJOR/MINOR by editing VERSION. Every display on the Stable channel
+#                 installs it.
+#   other branch: a pre-release, v<MAJOR>.<MINOR>.<next PATCH>-beta.<run number>, installed only by
+#                 displays switched to the Beta channel (hold the clock for the developer menu). The
+#                 newest five pre-releases are kept.
 # (The server in server/ has its own workflow, server-publish.yml.)
 on:
   push:
-    branches: [main]
+    branches: ["**"]
     paths:
       - "src/**"
       - "platformio.ini"
@@ -35,8 +40,13 @@ jobs:
           [[ "$BASE" =~ ^[0-9]+\.[0-9]+$ ]] || { echo "VERSION must be MAJOR.MINOR, got '$BASE'"; exit 1; }
           LAST=$(git tag -l "v$BASE.*" | grep -E "^v${BASE//./\\.}\.[0-9]+$" | sort -V | tail -1 || true)
           if [ -z "$LAST" ]; then PATCH=0; else PATCH=$(( ${LAST##*.} + 1 )); fi
-          echo "version=$BASE.$PATCH" >> "$GITHUB_OUTPUT"
-          echo "Releasing $BASE.$PATCH (previous: ${LAST:-none})"
+          if [ "$GITHUB_REF_NAME" = main ]; then
+            VERSION="$BASE.$PATCH"; echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          else
+            VERSION="$BASE.$PATCH-beta.$GITHUB_RUN_NUMBER"; echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Releasing $VERSION from $GITHUB_REF_NAME (previous release: ${LAST:-none})"
       - uses: actions/cache@v4
         with:
           path: ~/.platformio
@@ -54,6 +64,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.v.outputs.version }}
+          PRERELEASE: ${{ steps.v.outputs.prerelease }}
         run: |
-          gh release create "v$VERSION" firmware.bin --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Elvanto Display $VERSION" --generate-notes --latest
+          if [ "$PRERELEASE" = true ]; then
+            gh release create "v$VERSION" firmware.bin --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Elvanto Display $VERSION ($GITHUB_REF_NAME)" --generate-notes --prerelease
+          else
+            gh release create "v$VERSION" firmware.bin --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --title "Elvanto Display $VERSION" --generate-notes --latest
+          fi
+      - name: Keep the newest five pre-releases
+        if: steps.v.outputs.prerelease == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,isPrerelease,createdAt \
+              -q '[.[] | select(.isPrerelease)] | sort_by(.createdAt) | reverse | .[5:] | .[].tagName' |
+            while read -r tag; do
+              gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+            done

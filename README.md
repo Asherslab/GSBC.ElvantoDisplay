@@ -73,10 +73,21 @@ boot it writes `config.json` to the card and to internal flash:
 ## Updates
 
 Every push to `main` builds the firmware in GitHub Actions and publishes a release (`VERSION` holds
-MAJOR.MINOR; the patch number counts up). The display checks the latest release **on every boot**
+MAJOR.MINOR; the patch number counts up). The display checks for a release **on every boot**
 and every 6 hours, and installs it if it is newer, so rebooting it is "update now". A new version
 only confirms itself after a successful Elvanto fetch; if it never gets that far, the next reset
 rolls back to the previous version.
+
+With an SD card, the update downloads to the card first, then copies to flash in about 5 s with
+the backlight off (flash writes upset the panel). A card that fails a write shows a red SD card
+icon in the header until the display is unplugged; each boot also tests the card for ~10 s.
+
+**Testing builds without releasing them:** push any other branch and the same workflow publishes a
+pre-release, `v<next version>-beta.<run>`. Only displays on the **Beta** channel install it. Hold
+the clock for 3 s for the developer menu (its code is the server's `DEV_PIN`), which sets a
+display's channel: **Stable** (releases from `main`; also leaves a beta build), **Beta** (the newest
+build of any kind) or **Off** (never update, for a build flashed over USB). The footer shows the
+channel when it isn't Stable.
 
 ## Building locally
 
