@@ -1,9 +1,14 @@
 # GSBC Elvanto Display
 
 A portrait run sheet for the next service, on a 7" ESP32-S3 display (Sunton ESP32-8048S070C,
-800x480 RGB, GT911 touch). It pulls the plan from Elvanto every minute and shows it as a
-touch-scrollable list: item titles, with the verses note (or the song's arrangement order) under
-each song.
+800x480 RGB, GT911 touch). It shows the plan as a touch-scrollable list: item titles, with the
+verses note (or the song's arrangement order) under each song.
+
+The on-site server (`server/`) fetches the plan from Elvanto every minute, and every 5 seconds
+(`FAST_REFRESH_SECONDS`) from an hour before the service until every item is marked done or two
+hours past Elvanto's estimated end (start plus item durations), whichever comes first. It pushes
+changes to the displays over server-sent events (`GET /events`), so an edit in Elvanto reaches the
+screens within one refresh.
 
 ## Which service it shows
 
@@ -19,8 +24,19 @@ nothing marked done, nothing is highlighted; Elvanto's item times are not used f
 
 Every display shows the same progress. The server holds it (in memory, so a server restart clears
 it, as does the run sheet moving on to the next service); a display posts a swipe straight away and
-polls `/progress` every 2 seconds, so a swipe on one display reaches the others within a couple of
-seconds.
+the server pushes it to every display over the events stream, so it shows on the others at once.
+
+## Connection to the server
+
+Each display holds one long-lived `GET /events` connection (server-sent events). The server sends
+`{"service", "done", "sheet", "fetched"}` on connecting and whenever any of it changes, and a ping
+comment every 15 seconds. `sheet` is the run sheet's version: when it differs from the display's
+copy, the display fetches `/display`. Nothing heard for 40 seconds counts as a dead connection and
+it reconnects (backing off to 30 seconds while the server is unreachable). Without the stream it
+falls back to fetching the run sheet every minute.
+
+The link icon right of the WiFi icon shows the stream: green connected, yellow connecting, red not
+connected.
 
 When the current item changes, each display scrolls to it (with up to two done items above it),
 unless someone has touched that display in the last 8 seconds. A display left alone for 30 seconds

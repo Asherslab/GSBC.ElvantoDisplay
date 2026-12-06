@@ -1,5 +1,6 @@
 // Elvanto run sheet on a Sunton ESP32-8048S070 (7" 800x480 RGB), shown in portrait.
-// Polls Elvanto every minute for the next service with a plan and shows it as a scrollable list.
+// Shows the next service with a plan, from the on-site server, as a scrollable list. The server pushes
+// changes (run sheet, shared progress) over server-sent events; see the events task.
 
 #include <Arduino.h>
 #include <WiFi.h>
@@ -52,10 +53,10 @@ static const int VIEW_H = H - HEADER_H;
 static const int TEXT_X = 20;  // left edge of item text (clear of the current-item bar)
 
 // Sprites are 4-bit palette images: these are palette indices, expanded to RGB565 by onBounce().
-enum : uint8_t { C_BG, C_HEADER, C_TEXT, C_DIM, C_FAINT, C_ACCENT, C_SONG, C_RULE, C_HEADING, C_LIVE, C_ERR };
+enum : uint8_t { C_BG, C_HEADER, C_TEXT, C_DIM, C_FAINT, C_ACCENT, C_SONG, C_RULE, C_HEADING, C_LIVE, C_ERR, C_OK, C_WARN };
 static const uint8_t PALETTE[][3] = {
   {14, 17, 22}, {22, 27, 34}, {236, 239, 244}, {150, 158, 170}, {80, 88, 100}, {255, 184, 64},
-  {120, 190, 255}, {38, 44, 54}, {30, 36, 46}, {48, 40, 22}, {255, 120, 100},
+  {120, 190, 255}, {38, 44, 54}, {30, 36, 46}, {48, 40, 22}, {255, 120, 100}, {90, 205, 120}, {240, 210, 70},
 };
 
 // ---------- model ----------
@@ -77,7 +78,8 @@ struct Plan {
   time_t start = 0;
   int totalSec = 0;
   std::vector<Item> items;
-  String sig;  // change detection
+  String sig;      // change detection
+  String version;  // the server's version of it (what /events compares against)
 };
 
 static Plan plan;               // owned by the UI loop
@@ -139,7 +141,7 @@ static bool planFromJson(JsonDocument &d, Plan &p, time_t &fetched) {
 // Digits in the print code, from the server (0 until known: then 4-6 are accepted).
 static volatile int pinLength = 0;
 
-static bool fetchPlan(Plan &out, String &err) {
+static bool fetchPlan(Plan &out, time_t &fetched, String &err) {
   WiFiClient c;
   int status;
   if (!serverRequest(c, "GET", "/display", "", status)) { err = "Server unreachable"; return false; }
@@ -149,8 +151,8 @@ static bool fetchPlan(Plan &out, String &err) {
   if (status != 200) { err = String("Server: ") + (d["error"] | "error"); return false; }
   if (e) { err = String("JSON ") + e.c_str(); return false; }
   pinLength = d["pin_length"] | 0;
-  time_t fetched;
   if (!planFromJson(d, out, fetched)) { err = "Empty run sheet"; return false; }
+  out.version = d["version"] | "";
   return true;
 }
 
@@ -356,6 +358,15 @@ static void checkForUpdate() {
   resyncWanted = true;  // the flash writes will have upset the panel
 }
 
+// The run sheet is fetched when the events stream says the server has a different version (it wakes
+// this task), and otherwise every PLAN_POLL_MS as a fallback: often while the stream is down, rarely
+// while it is up.
+static const uint32_t PLAN_POLL_MS = 60000, PLAN_POLL_LINKED_MS = 15 * 60000UL;
+static TaskHandle_t fetchTaskHandle = nullptr;
+static String sheetLoaded;  // the version of the last plan fetched (under `lock`)
+enum Link : uint8_t { LINK_DOWN, LINK_TRYING, LINK_UP };
+static volatile Link linkState = LINK_DOWN;  // the events stream, for the header's link icon
+
 static void fetchTask(void *) {
   uint32_t lastUpdateCheck = 0;
   bool updateChecked = false;
@@ -378,8 +389,9 @@ static void fetchTask(void *) {
       else checkForUpdate();
     }
     Plan p;
+    time_t fetched = 0;
     String err;
-    bool ok = fetchPlan(p, err);
+    bool ok = fetchPlan(p, fetched, err);
     xSemaphoreTake(lock, portMAX_DELAY);
     if (ok) {
       static bool first = true;
@@ -388,70 +400,133 @@ static void fetchTask(void *) {
         resyncWanted = true;                       // boot activity has settled
         esp_ota_mark_app_valid_cancel_rollback();  // this firmware works; keep it
       }
+      sheetLoaded = p.version;
       incoming = p;
       hasIncoming = true;
-      lastOk = time(nullptr);
+      lastOk = fetched ? fetched : time(nullptr);
       status = "";
     } else {
       status = err;
     }
     xSemaphoreGive(lock);
     Serial.printf("fetch: %s %s\n", ok ? "ok" : "FAIL", err.c_str());
-    vTaskDelay(pdMS_TO_TICKS(ok ? 60000 : 5000));  // failures (often a truncated response) retry soon
+    // Failures (often a truncated response) retry soon; a version change from the stream wakes it early.
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(!ok ? 5000 : linkState == LINK_UP ? PLAN_POLL_LINKED_MS : PLAN_POLL_MS));
   }
 }
 
-// ---------- progress ----------
-// How far through the service we are is shared by every display through the server: the last item
-// swiped done (everything above it counts as done; the next item is the current one). A swipe shows
-// at once and is posted straight away; otherwise the server is polled every PROGRESS_MS, so a swipe on
-// one display reaches the others within a couple of seconds.
+// ---------- events ----------
+// The server pushes over server-sent events (GET /events): a `data:` line of {"service", "done",
+// "sheet", "fetched"} on connecting and whenever any of it changes, and a ping comment every 15 s.
+// `done` is how far through the service we are, shared by every display: the last item swiped done
+// (everything above it counts as done; the next item is the current one). `sheet` is the run sheet's
+// version: when it differs from ours, the fetch task is woken to fetch it.
+//
+// A swipe shows at once and is posted (POST /progress, on its own connection) straight away by this
+// same task; the server then pushes it to every display. Nothing heard for STALE_MS means the
+// connection has quietly died: reconnect.
 
-static const uint32_t PROGRESS_MS = 2000;
-static TaskHandle_t progressTaskHandle = nullptr;
-// Shared with the progress task (under `lock`).
+static const uint32_t STALE_MS = 40000, RETRY_MAX_MS = 30000;
+static TaskHandle_t eventsTaskHandle = nullptr;
+// Shared with the events task (under `lock`).
 static String postService, postDone;  // a local swipe still to send
 static bool postPending = false;
-static uint32_t localSeq = 0;         // bumped by each swipe; older poll results are dropped
 static String serverService, serverDone;
 static bool hasServerProgress = false;
 
-static void progressTask(void *) {
-  for (;;) {
-    if (WiFi.status() != WL_CONNECTED) { ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(PROGRESS_MS)); continue; }
-    String body;
-    xSemaphoreTake(lock, portMAX_DELAY);
-    bool post = postPending;
-    uint32_t seq = localSeq;
-    if (post) {
-      JsonDocument r;
-      r["service"] = postService;
-      r["done"] = postDone;
-      serializeJson(r, body);
-      postPending = false;
-    }
-    xSemaphoreGive(lock);
+static void applyProgress(JsonDocument &d) {
+  if (postPending) return;  // a newer local swipe is still to go; the server will echo it back
+  serverService = d["service"] | "";
+  serverDone = d["done"] | "";
+  hasServerProgress = true;
+}
 
+// Posts a pending swipe, if any. Returns false if it failed (it stays pending).
+static bool postSwipe() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  bool post = postPending;
+  String body;
+  if (post) {
+    JsonDocument r;
+    r["service"] = postService;
+    r["done"] = postDone;
+    serializeJson(r, body);
+    postPending = false;
+  }
+  xSemaphoreGive(lock);
+  if (!post) return true;
+
+  WiFiClient c;
+  int code;
+  JsonDocument d;
+  // 409: the server's service has moved on; its reply is still the current state.
+  bool ok = serverRequest(c, "POST", "/progress", body, code) && (code == 200 || code == 409) && !deserializeJson(d, c);
+  c.stop();
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (ok) applyProgress(d);
+  else if (!postPending) postPending = true;  // try again (unless a newer swipe replaced it)
+  xSemaphoreGive(lock);
+  Serial.printf("progress: post %s (%d)\n", ok ? "ok" : "FAIL", code);
+  return ok;
+}
+
+static void handleEvent(const String &line) {
+  if (!line.startsWith("data:")) return;  // pings (": ping") and anything else
+  JsonDocument d;
+  if (deserializeJson(d, line.c_str() + 5)) return;
+  String sheet = d["sheet"] | "";
+  time_t fetched = d["fetched"] | 0L;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  applyProgress(d);
+  bool stale = sheet.length() && sheet != sheetLoaded;
+  if (!stale && fetched) lastOk = fetched;  // our copy is what the server last had from Elvanto
+  xSemaphoreGive(lock);
+  if (stale && fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
+}
+
+static void eventsTask(void *) {
+  uint32_t retryMs = 1000;
+  for (;;) {
+    if (WiFi.status() != WL_CONNECTED) {
+      linkState = LINK_DOWN;
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
+      continue;
+    }
+    postSwipe();
+    linkState = LINK_TRYING;
     WiFiClient c;
     int code;
-    JsonDocument d;
-    // 409: the server's service has moved on; its reply is still the current state.
-    bool ok = serverRequest(c, post ? "POST" : "GET", "/progress", body, code) && (code == 200 || code == 409) &&
-              !deserializeJson(d, c);
-    c.stop();
-    xSemaphoreTake(lock, portMAX_DELAY);
-    if (seq == localSeq && !postPending) {
-      if (ok) {
-        serverService = d["service"] | "";
-        serverDone = d["done"] | "";
-        hasServerProgress = true;
-      } else if (post) {
-        postPending = true;  // try again
-      }
+    if (!serverRequest(c, "GET", "/events", "", code) || code != 200) {
+      c.stop();
+      linkState = LINK_DOWN;
+      Serial.printf("events: connect failed (%d), retry in %u s\n", code, retryMs / 1000);
+      // A swipe wakes it early (it is posted at the top of the loop); otherwise back off.
+      uint32_t t0 = millis();
+      while (millis() - t0 < retryMs && !postPending) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(retryMs));
+      retryMs = min(retryMs * 2, RETRY_MAX_MS);
+      continue;
     }
-    xSemaphoreGive(lock);
-    if (post) Serial.printf("progress: post %s (%d)\n", ok ? "ok" : "FAIL", code);
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(postPending ? 1000 : PROGRESS_MS));  // a swipe wakes it early
+    linkState = LINK_UP;
+    retryMs = 1000;
+    Serial.println("events: connected");
+    uint32_t heard = millis(), postFailedMs = 0;
+    String line;
+    while (c.connected() || c.available()) {
+      if (postPending && (!postFailedMs || millis() - postFailedMs > 1000))
+        postFailedMs = postSwipe() ? 0 : (millis() | 1);
+      while (c.available()) {
+        int ch = c.read();
+        if (ch < 0) break;
+        heard = millis();
+        if (ch == '\n') { handleEvent(line); line = ""; }
+        else if (ch != '\r' && line.length() < 2048) line += (char)ch;
+      }
+      if (millis() - heard > STALE_MS) { Serial.println("events: nothing heard, reconnecting"); break; }
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));  // a swipe wakes it at once
+    }
+    c.stop();
+    linkState = LINK_TRYING;
+    Serial.println("events: disconnected");
   }
 }
 
@@ -664,6 +739,15 @@ static void drawHeader(time_t now, const String &st) {
   header.fillCircle(wx, wy, 2, bars ? C_TEXT : C_FAINT);
   for (int i = 1; i <= 3; i++)
     header.fillArc(wx, wy, 4 * i + 2, 4 * i, 225, 315, i <= bars ? C_TEXT : C_FAINT);
+  // Link to the server (the events stream): two chain links, green when connected, yellow while
+  // connecting, red when not.
+  Link lk = linkState;
+  uint8_t lc = lk == LINK_UP ? C_OK : lk == LINK_TRYING ? C_WARN : C_ERR;
+  int lx = wx + 20, ly = wy - 9;
+  for (int k = 0; k < 2; k++) {
+    header.drawRoundRect(lx + k, ly + k, 14 - 2 * k, 9 - 2 * k, 4 - k, lc);
+    header.drawRoundRect(lx + 9 + k, ly + k, 14 - 2 * k, 9 - 2 * k, 4 - k, lc);
+  }
   // People icon (tap for the roster), left of the printer; lit while the roster is up.
   int ix = W - 112;
   uint8_t back = rosterMode ? C_ACCENT : C_DIM, front = rosterMode ? C_ACCENT : C_TEXT;
@@ -1103,9 +1187,8 @@ static void swipeItem(int cy, time_t now) {
   postService = doneService;
   postDone = doneId;
   postPending = true;
-  localSeq++;
   xSemaphoreGive(lock);
-  if (progressTaskHandle) xTaskNotifyGive(progressTaskHandle);
+  if (eventsTaskHandle) xTaskNotifyGive(eventsTaskHandle);
   Serial.printf("swipe: %s item %d\n", nd == i ? "done" : "undone", i);
   rebuildContent(now);
 }
@@ -1491,8 +1574,8 @@ void setup() {
   if (!cached) message("Loading run sheet", "");
 
   lock = xSemaphoreCreateMutex();
-  xTaskCreatePinnedToCore(fetchTask, "fetch", 16384, nullptr, 1, nullptr, 0);
-  xTaskCreatePinnedToCore(progressTask, "progress", 8192, nullptr, 1, &progressTaskHandle, 0);
+  xTaskCreatePinnedToCore(fetchTask, "fetch", 16384, nullptr, 1, &fetchTaskHandle, 0);
+  xTaskCreatePinnedToCore(eventsTask, "events", 8192, nullptr, 1, &eventsTaskHandle, 0);
 }
 
 void loop() {
