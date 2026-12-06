@@ -83,9 +83,10 @@ and every 6 hours, and installs it if it is newer, so rebooting it is "update no
 only confirms itself after a successful Elvanto fetch; if it never gets that far, the next reset
 rolls back to the previous version.
 
-With an SD card, the update downloads to the card first, then copies to flash in about 5 s with
-the backlight off (flash writes upset the panel). A card that fails a write shows a red SD card
-icon in the header until the display is unplugged; each boot also tests the card for ~10 s.
+The update downloads into PSRAM first, then copies to flash in about 5 s with the backlight off
+(flash writes upset the panel). Each boot tests the SD card (one 64 KB write, under a second)
+before WiFi starts. A card that fails a write three times running, even after being
+re-initialised, shows a red SD card icon in the header until the display is unplugged.
 
 **Testing builds without releasing them:** push any other branch and the same workflow publishes a
 pre-release, `v<next version>-beta.<run>`. Only displays on the **Beta** channel install it. Hold
@@ -137,4 +138,9 @@ there is no tearing. Notes for anyone changing it:
   the panel driver is recreated after them. The saved schedule goes to the SD card for this
   reason; WiFi is set not to persist its settings.
 - Touch is polled on core 0 so its I2C interrupts never delay the refill on core 1.
+- An interrupt during an SD card transfer can break it (the card's status reply comes back as
+  `0x33`, then the card answers nothing until re-initialised). The refill interrupt makes this
+  frequent on core 1 and busy WiFi makes it happen on core 0 too, so all card access runs in a
+  storage task on core 0, and every write is read back and retried after re-initialising the card.
+  This happens with any card; one failure doesn't mean a bad card.
 - Below about 55 Hz the panel visibly flickers.
