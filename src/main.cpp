@@ -379,14 +379,13 @@ static void fetchTask(void *) {
       vTaskDelay(pdMS_TO_TICKS(5000));
       continue;
     }
-    // On every boot (so a reboot updates) and every OTA_CHECK_MS after. A local (USB) build skips
-    // the boot check, so testing one doesn't immediately replace it with the latest release.
+    // On every boot (so a reboot updates) and every OTA_CHECK_MS after. A local (USB) build has no
+    // version, so any release replaces it. To test a local build without that, flash it with a high
+    // version: FW_VERSION=999.0.0 pio run -t upload
     if (!updateChecked || millis() - lastUpdateCheck > OTA_CHECK_MS) {
-      bool boot = !updateChecked;
       updateChecked = true;
       lastUpdateCheck = millis();
-      if (boot && !*FW_VERSION) Serial.println("update: local build, skipping the boot check");
-      else checkForUpdate();
+      checkForUpdate();
     }
     Plan p;
     time_t fetched = 0;
