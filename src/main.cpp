@@ -163,24 +163,46 @@ static bool fetchPlan(Plan &out, time_t &fetched, String &err) {
 // The last schedule is kept so a reboot shows it straight away, written only when it changes.
 // Prefer the microSD card: it is on its own SPI bus, so writing it doesn't disturb the display.
 // Without a card it goes to internal flash, whose writes stall PSRAM and need a panel resync.
+//
+// After boot, all SD card access runs in the storage task (below), on core 0. The panel's refill
+// interrupt runs on core 1 and takes about half of it once a schedule is drawn: an SD transfer it
+// interrupts at 20 MHz fails (the card's status reply after a multi-block write comes back as
+// garbage, 0x33), and the card then answers nothing until it is initialised again. A busy WiFi
+// link causes the same failure on either core. So every write is read back, and one that fails
+// re-initialises the card and is written again; only a card that keeps failing is marked bad.
+// Any card shows this (16 GB and 32 GB, different makes); it is not a sign of a bad card.
 
 static const char *PLAN_FILE = "/plan.json";
 static fs::FS *store = nullptr;
 static bool storeIsSd = false;
-static void afterFlashWrite();
+
+static void initPanel();
+
+// Flash writes, WiFi start-up (radio calibration) and similar stalls can throw the panel stream
+// out of step, and the driver doesn't always recover, leaving the image shifted sideways.
+// Recreating it is a clean resync (one brief blink). Requested from any task; done in loop().
+static volatile bool resyncWanted = false;
+
+// The panel must be recreated on core 1, where its interrupt belongs (it is allocated on the core
+// that creates the panel). From core 0 (the storage task), ask loop() to do it.
+static void afterFlashWrite() {
+  if (xPortGetCoreID() != 1) { resyncWanted = true; return; }
+  initPanel();
+  Serial.println("panel recreated after flash write");
+}
 
 static bool haveFlashFs = false;
-// Set when the card fails a write or read (it stays failed until power-cycled); shown in the header.
-// Kept in RTC memory, which survives a restart (such as the update that a failing card falls back
-// to) but not a power cut, so the icon lasts until the screen is unplugged.
+// Set when the card keeps failing writes even after being re-initialised; shown in the header.
+// Kept in RTC memory, which survives a restart but not a power cut, so the icon lasts until the
+// screen is unplugged.
 static volatile bool sdBad = false;
 static RTC_NOINIT_ATTR uint32_t sdBadMark;
 static const uint32_t SD_BAD_MAGIC = 0x5DBAD5DB;
 static void markSdBad() { sdBad = true; sdBadMark = SD_BAD_MAGIC; }
 
-// A failing card can mount and read fine yet fail writes at a random point, sometimes only after
-// a while, so write for CARD_TEST_MS (several MB), then read it all back and compare: ~10 s.
-static const uint32_t CARD_TEST_MS = 7000;
+// Write for CARD_TEST_MS (a few MB), then read it all back and compare: ~3 s. Run by the storage
+// task at boot, before WiFi starts (see above).
+static const uint32_t CARD_TEST_MS = 2000;
 static bool testCard() {
   static const char *TEST_FILE = "/cardtest.bin";
   static uint8_t buf[4096], back[4096];
@@ -207,10 +229,12 @@ static bool testCard() {
   return ok;
 }
 
+static const uint32_t SD_HZ = 20000000;
+
 static void initStorage() {
   SPI.begin(12, 13, 11, 10);  // TF slot: SCK, MISO, MOSI, CS
   haveFlashFs = LittleFS.begin(true);
-  if (SD.begin(10, SPI, 20000000)) {
+  if (SD.begin(10, SPI, SD_HZ)) {
     store = &SD;
     storeIsSd = true;
   } else if (haveFlashFs) {
@@ -220,6 +244,37 @@ static void initStorage() {
   if (esp_reset_reason() == ESP_RST_POWERON) sdBadMark = 0;  // RTC memory holds junk at power-on
   sdBad = sdBadMark == SD_BAD_MAGIC;
   if (sdBad) Serial.println("storage: card failed since power-on");
+}
+
+// A card whose transfer failed answers nothing until it is initialised again.
+static bool remountSd() {
+  SD.end();
+  bool ok = SD.begin(10, SPI, SD_HZ);
+  Serial.printf("storage: card re-initialised %s\n", ok ? "ok" : "FAILED");
+  return ok;
+}
+
+// Writes a whole file to the card and reads it back; on failure re-initialises the card and writes
+// it again (3 tries). Marks the card bad only if every try fails.
+static bool sdWriteFile(const char *path, const String &data) {
+  for (int t = 0; t < 3; t++) {
+    if (t && !remountSd()) continue;
+    File f = SD.open(path, "w");
+    bool ok = f && f.print(data) == data.length();
+    if (f) f.close();
+    if (ok) {
+      f = SD.open(path, "r");
+      ok = f && f.readString() == data;
+      if (f) f.close();
+    }
+    if (ok) {
+      if (t) Serial.printf("storage: %s written after %d %s\n", path, t, t == 1 ? "retry" : "retries");
+      return true;
+    }
+    Serial.printf("storage: writing %s failed (try %d)\n", path, t + 1);
+  }
+  markSdBad();
+  return false;
 }
 
 // ---------- config ----------
@@ -253,21 +308,26 @@ static bool readConfig(fs::FS &fs, bool &hasOldKey) {
   return conf.ssid.length() > 0;
 }
 
-static void writeConfig(fs::FS &fs) {
+static void writeConfig(fs::FS &fs, const Config &c) {
   JsonDocument d;
-  d["wifi_ssid"] = conf.ssid;
-  d["wifi_pass"] = conf.pass;
-  d["server"] = conf.server;
-  d["host"] = conf.host;
-  d["channel"] = conf.channel;
+  d["wifi_ssid"] = c.ssid;
+  d["wifi_pass"] = c.pass;
+  d["server"] = c.server;
+  d["host"] = c.host;
+  d["channel"] = c.channel;
+  String s;
+  serializeJson(d, s);
+  if (&fs == &SD) { sdWriteFile(CONFIG_FILE, s); return; }
   File f = fs.open(CONFIG_FILE, "w");
-  if (f) { serializeJson(d, f); f.close(); }
+  if (f) { f.print(s); f.close(); }
+  afterFlashWrite();
 }
 
 static bool sameConfig(const Config &a, const Config &b) {
   return a.ssid == b.ssid && a.pass == b.pass && a.server == b.server && a.host == b.host && a.channel == b.channel;
 }
 
+// At boot, before anything is drawn (so the panel's interrupt is still light): see above.
 static bool loadConfig() {
   Config sdConf, flashConf;
   bool sdOld = false, flashOld = false;
@@ -293,34 +353,18 @@ static bool loadConfig() {
 
   // Give a card with no config.json one; strip an old Elvanto key from the card's own file.
   if (storeIsSd && (!sdHasFile || (sdOk && sdOld))) {
-    writeConfig(SD);
+    writeConfig(SD, conf);
     Serial.println("config: written to SD");
   }
   // Keep internal flash a copy of the config in use (only when it differs: flash writes wear it).
   if (haveFlashFs && (!flashOk || flashOld || !sameConfig(flashConf, conf))) {
-    writeConfig(LittleFS);
-    afterFlashWrite();
+    writeConfig(LittleFS, conf);
     Serial.println("config: copied to flash");
   }
   return true;
 }
 
-// Saves the config (as changed by the developer menu) to every copy: the card and internal flash.
-static void saveConfig() {
-  if (storeIsSd) writeConfig(SD);
-  if (haveFlashFs) {
-    writeConfig(LittleFS);
-    afterFlashWrite();
-  }
-}
-
-static void saveChannel(const String &channel) {
-  conf.channel = channel;
-  saveConfig();
-  Serial.printf("config: channel %s\n", channel.c_str());
-}
-
-static void savePlan(const Plan &p, time_t fetched) {
+static String planJson(const Plan &p, time_t fetched) {
   JsonDocument doc;
   doc["service"] = p.service;
   doc["name"] = p.name;
@@ -339,22 +383,9 @@ static void savePlan(const Plan &p, time_t fetched) {
     o["dur"] = x.durSec;
     o["start"] = (long)x.start;
   }
-  if (!store) return;
-  File f = store->open(PLAN_FILE, "w");
-  if (!f) {
-    Serial.println("save: open failed");
-    if (storeIsSd) markSdBad();
-    return;
-  }
-  size_t n = serializeJson(doc, f);
-  f.close();
-  if (n != measureJson(doc)) {
-    Serial.printf("save: wrote %u of %u bytes\n", (unsigned)n, (unsigned)measureJson(doc));
-    if (storeIsSd) markSdBad();
-    return;
-  }
-  Serial.println("save: ok");
-  if (!storeIsSd) afterFlashWrite();
+  String s;
+  serializeJson(doc, s);
+  return s;
 }
 
 static bool loadPlan(Plan &p, time_t &fetched) {
@@ -368,21 +399,119 @@ static bool loadPlan(Plan &p, time_t &fetched) {
   return planFromJson(doc, p, fetched);
 }
 
-static void initPanel();
+// ---------- storage task ----------
+// Everything the screen writes after boot (and the card's usage for the developer menu) is handed
+// to this task on core 0: see "saved copy" above for why. Requests are taken under `lock`.
 
-// Flash writes, WiFi start-up (radio calibration) and similar stalls can throw the panel stream
-// out of step, and the driver doesn't always recover, leaving the image shifted sideways.
-// Recreating it is a clean resync (one brief blink). Requested from any task; done in loop().
-static volatile bool resyncWanted = false;
+static TaskHandle_t storeTaskHandle = nullptr;
+static bool planSaveWanted = false, configSaveWanted = false, storageInfoWanted = false;
+static Plan planToSave;
+static time_t planToSaveFetched = 0;
+static Config configToSave;
+static String storageInfo = "Storage: ...";  // for the developer menu (under `lock`)
+static volatile bool storeBusy = false;
+static volatile bool cardChecked = false;  // the boot card test has finished (or there is no card)
 
-static void afterFlashWrite() {
-  initPanel();
-  Serial.println("panel recreated after flash write");
+static void storeTask(void *) {
+  if (storeIsSd) {
+    SD.remove("/update.bin");  // left by firmware that staged updates on the card
+    // A failure gets one re-initialisation and retry before the card counts as bad.
+    if (!testCard() && !(remountSd() && testCard())) markSdBad();
+  }
+  cardChecked = true;
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    for (;;) {
+      xSemaphoreTake(lock, portMAX_DELAY);
+      bool doPlan = planSaveWanted, doConfig = configSaveWanted, doInfo = storageInfoWanted;
+      Plan p;
+      time_t fetched = planToSaveFetched;
+      Config c = configToSave;
+      if (doPlan) p = planToSave;
+      planSaveWanted = configSaveWanted = storageInfoWanted = false;
+      storeBusy = doPlan || doConfig || doInfo;
+      xSemaphoreGive(lock);
+      if (!storeBusy) break;
+
+      if (doPlan && store) {
+        String s = planJson(p, fetched);
+        bool ok = true;
+        if (storeIsSd) ok = sdWriteFile(PLAN_FILE, s);
+        else {
+          File f = LittleFS.open(PLAN_FILE, "w");
+          ok = f && f.print(s) == s.length();
+          if (f) f.close();
+          afterFlashWrite();
+        }
+        Serial.printf("save: %s\n", ok ? "ok" : "FAILED");
+      }
+      if (doConfig) {
+        if (storeIsSd) writeConfig(SD, c);
+        if (haveFlashFs) writeConfig(LittleFS, c);
+      }
+      if (doInfo) {
+        String info;
+        if (storeIsSd) {
+          char b[64];
+          snprintf(b, sizeof b, "Storage: SD card%s, %.1f of %.1f GB used", sdBad ? " (FAILING)" : "",
+                   SD.usedBytes() / 1e9, SD.totalBytes() / 1e9);
+          info = b;
+        } else {
+          info = String("Storage: ") + (store ? "internal flash (no SD card)" : "none");
+        }
+        xSemaphoreTake(lock, portMAX_DELAY);
+        storageInfo = info;
+        xSemaphoreGive(lock);
+      }
+    }
+  }
+}
+
+// Call with `lock` held.
+static void queuePlanSave(const Plan &p, time_t fetched) {
+  planToSave = p;
+  planToSaveFetched = fetched;
+  planSaveWanted = true;
+  if (storeTaskHandle) xTaskNotifyGive(storeTaskHandle);
+}
+
+// Saves the config (as changed by the developer menu) to every copy: the card and internal flash.
+static void saveConfig() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  configToSave = conf;
+  configSaveWanted = true;
+  xSemaphoreGive(lock);
+  if (storeTaskHandle) xTaskNotifyGive(storeTaskHandle);
+}
+
+static void saveChannel(const String &channel) {
+  conf.channel = channel;
+  saveConfig();
+  Serial.printf("config: channel %s\n", channel.c_str());
+}
+
+static void requestStorageInfo() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  storageInfoWanted = true;
+  xSemaphoreGive(lock);
+  if (storeTaskHandle) xTaskNotifyGive(storeTaskHandle);
+}
+
+// Waits (up to ms) for queued writes to finish, before a restart.
+static void flushStorage(uint32_t ms) {
+  uint32_t t0 = millis();
+  for (;;) {
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool pending = planSaveWanted || configSaveWanted || storeBusy;
+    xSemaphoreGive(lock);
+    if (!pending || millis() - t0 > ms) return;
+    delay(20);
+  }
 }
 
 // ---------- updates ----------
-// Pulls the latest GitHub release and installs it if its version is newer: via the SD card when
-// there is one (download first, then a short copy to flash), else straight to flash. The new firmware
+// Pulls the latest GitHub release and installs it if its version is newer: downloaded into PSRAM
+// first, then copied to flash in one short burst; straight to flash if that fails. The new firmware
 // confirms itself (cancelling rollback) only after a successful Elvanto fetch; if it never gets
 // that far, the next reset boots the previous version.
 
@@ -398,16 +527,14 @@ static long versionNumber(const char *v) {
   return a * 1000000L + b * 1000L + c;
 }
 
-static const char *UPDATE_FILE = "/update.bin";
-
-// Downloads the release's firmware.bin to the SD card, resuming (HTTP Range) if the connection
-// drops part-way. True only if the whole file arrived.
-static bool downloadUpdate(const String &url) {
-  static uint8_t buf[4096];
-  int size = -1, got = 0;
-  bool sdFailed = false;
-  File f = SD.open(UPDATE_FILE, "w");
-  if (!f) { Serial.println("update: can't create the file on SD"); markSdBad(); return false; }
+// Downloads the release's firmware.bin into PSRAM (allocated here; the caller frees it), resuming
+// (HTTP Range) if the connection drops part-way. True only if the whole file arrived. Not to the SD
+// card: a busy WiFi link makes card writes fail (see "saved copy").
+static bool downloadUpdate(const String &url, uint8_t *&img, int &size) {
+  img = nullptr;
+  size = -1;
+  int got = 0;
+  const esp_partition_t *part = esp_ota_get_next_update_partition(nullptr);
   for (int attempt = 0; attempt < 4 && (size < 0 || got < size); attempt++) {
     WiFiClientSecure client;
     client.setInsecure();
@@ -426,7 +553,12 @@ static bool downloadUpdate(const String &url) {
       vTaskDelay(pdMS_TO_TICKS(2000));
       continue;
     }
-    if (size < 0) size = len;
+    if (size < 0) {
+      if (!part || (size_t)len > part->size) { Serial.printf("update: %d bytes won't fit\n", len); http.end(); return false; }
+      img = (uint8_t *)ps_malloc(len);
+      if (!img) { Serial.printf("update: no PSRAM for %d bytes\n", len); http.end(); return false; }
+      size = len;
+    }
     WiFiClient *s = http.getStreamPtr();
     // The stream pauses for seconds at a time, and connected() can read false mid-download, so
     // only a long silence ends it.
@@ -434,53 +566,44 @@ static bool downloadUpdate(const String &url) {
     while (got < size && millis() - lastData < 20000) {
       int avail = s->available();
       if (avail <= 0) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
-      int n = s->read(buf, std::min({(int)sizeof buf, avail, size - got}));
+      int n = s->read(img + got, std::min({4096, avail, size - got}));
       if (n <= 0) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
-      size_t w = f.write(buf, n);
-      if (w != (size_t)n) { Serial.printf("update: SD write failed at %d (errno %d)\n", got, errno); sdFailed = true; markSdBad(); break; }
       got += n;
       lastData = millis();
     }
     http.end();
     if (got < size) Serial.printf("update: download stopped at %d of %d bytes, resuming\n", got, size);
-    if (sdFailed) break;  // a card that has failed a write stays failed until power-cycled
   }
-  f.close();
   if (size < 0 || got != size) {
     Serial.printf("update: download failed (%d of %d bytes)\n", got, size);
-    SD.remove(UPDATE_FILE);
+    free(img);
+    img = nullptr;
     return false;
   }
-  Serial.printf("update: downloaded %d bytes to SD\n", size);
+  Serial.printf("update: downloaded %d bytes\n", size);
   return true;
 }
 
 // Copies the downloaded image to the spare app partition and makes it the boot partition.
 // esp_ota_end() checks the image (including its SHA-256), so a bad file is never booted.
-static bool installFromSd() {
-  File f = SD.open(UPDATE_FILE, "r");
-  if (!f) return false;
-  size_t size = f.size();
+static bool installUpdate(const uint8_t *img, int size) {
   const esp_partition_t *part = esp_ota_get_next_update_partition(nullptr);
   esp_ota_handle_t h = 0;
   uint32_t t0 = millis();
   // Given the size, esp_ota_begin erases the whole range up front, in large blocks (fastest).
   esp_err_t err = part ? esp_ota_begin(part, size, &h) : ESP_ERR_NOT_FOUND;
   if (err == ESP_OK) {
-    static uint8_t buf[4096];
-    size_t done = 0;
-    while (err == ESP_OK && done < size) {
-      int n = f.read(buf, sizeof buf);
-      if (n <= 0) { err = ESP_FAIL; markSdBad(); break; }
+    static uint8_t buf[4096];  // internal RAM: flash writes can't read PSRAM directly
+    for (int done = 0; err == ESP_OK && done < size;) {
+      int n = std::min(size - done, (int)sizeof buf);
+      memcpy(buf, img + done, n);
       err = esp_ota_write(h, buf, n);
       done += n;
     }
     if (err == ESP_OK) err = esp_ota_end(h);
     else esp_ota_abort(h);
   }
-  f.close();
   if (err == ESP_OK) err = esp_ota_set_boot_partition(part);
-  SD.remove(UPDATE_FILE);
   Serial.printf("update: install %s in %lu ms\n", esp_err_to_name(err), millis() - t0);
   return err == ESP_OK;
 }
@@ -548,19 +671,26 @@ static void checkForUpdate() {
   if (!url.length()) { setUpdateMsg(String(tag) + " has no firmware"); Serial.printf("update: %s has no firmware.bin\n", tag); return; }
   setUpdateMsg(String("Downloading ") + tag + "...");
 
-  // With a card: download in the background (the card has its own bus, so the display is
-  // undisturbed), then copy to flash in one short burst (~5 s) with the backlight off, so the
-  // glitching isn't seen. If the card lets us down, fall through to the direct update below.
-  if (storeIsSd && downloadUpdate(url)) {
-    Serial.printf("update: installing %s from SD\n", tag);
+  // Download into PSRAM in the background (the display is undisturbed), then copy to flash in one
+  // short burst (~5 s) with the backlight off, so the glitching isn't seen. If that fails, fall
+  // through to the direct update below.
+  uint8_t *img;
+  int size;
+  if (downloadUpdate(url, img, size)) {
+    Serial.printf("update: installing %s\n", tag);
     otaTag = tag;
     otaMessage = true;
     vTaskDelay(pdMS_TO_TICKS(500));  // let loop() show the message first
     digitalWrite(2, LOW);            // backlight off for the flash writes
-    if (installFromSd()) esp_restart();
+    bool ok = installUpdate(img, size);
+    free(img);
+    if (ok) {
+      flushStorage(3000);
+      esp_restart();
+    }
     digitalWrite(2, HIGH);
     resyncWanted = true;
-    Serial.println("update: install from SD failed, updating directly");
+    Serial.println("update: install from PSRAM failed, updating directly");
   }
 
   Serial.printf("update: installing %s\n", tag);
@@ -599,6 +729,7 @@ static void fetchTask(void *) {
       xSemaphoreTake(lock, portMAX_DELAY);
       status = "WiFi reconnecting...";
       xSemaphoreGive(lock);
+      WiFi.setAutoReconnect(true);  // a WiFi scan may have turned it off
       WiFi.reconnect();
       vTaskDelay(pdMS_TO_TICKS(5000));
       continue;
@@ -634,12 +765,6 @@ static void fetchTask(void *) {
     }
     xSemaphoreGive(lock);
     Serial.printf("fetch: %s %s\n", ok ? "ok" : "FAIL", err.c_str());
-    // Test the card once per boot, after the first fetch so the screen isn't kept waiting.
-    static bool cardTested = false;
-    if (!cardTested) {
-      cardTested = true;
-      if (storeIsSd && !testCard()) markSdBad();
-    }
     // Failures (often a truncated response) retry soon; a version change from the stream wakes it early.
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(!ok ? 5000 : linkState == LINK_UP ? PLAN_POLL_LINKED_MS : PLAN_POLL_MS));
   }
@@ -1761,6 +1886,7 @@ static void pageRoster(int d) {
 
 void setup() {
   Serial.begin(115200);
+  lock = xSemaphoreCreateMutex();
   Serial.printf("PSRAM %u free %u, heap free %u\n", ESP.getPsramSize(), ESP.getFreePsram(), ESP.getFreeHeap());
 
   buildLut();
@@ -1795,6 +1921,12 @@ void setup() {
   }
   drawHeader(time(nullptr), cached ? status : "");
 
+  // From here on the card is used only by the storage task (core 0). It tests the card first, and
+  // WiFi waits for that: a busy WiFi link makes card writes fail (see "saved copy").
+  if (storeIsSd && !cached) message("Checking SD card", "");
+  xTaskCreatePinnedToCore(storeTask, "store", 8192, nullptr, 1, &storeTaskHandle, 0);
+  for (uint32_t t = millis(); !cardChecked && millis() - t < 15000;) delay(50);
+
   if (!cached) message("Connecting to WiFi", conf.ssid);
   WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t) { resyncWanted = true; }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
   WiFi.persistent(false);  // credentials come from config.json; don't write them to flash (see afterFlashWrite)
@@ -1805,6 +1937,7 @@ void setup() {
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 30000) delay(200);
   if (WiFi.status() != WL_CONNECTED) { if (!cached) message("WiFi not connected", "Retrying in background..."); }
   else Serial.printf("WiFi ok %s\n", WiFi.localIP().toString().c_str());
+  resyncWanted = true;  // WiFi start-up can shift the panel; don't wait for a connection that may not come
 
   configTzTime("AEST-10", "pool.ntp.org", "time.google.com");
   if (!cached) message("Syncing clock", "");
@@ -1812,7 +1945,6 @@ void setup() {
   while (time(nullptr) < 1700000000 && millis() - t0 < 20000) delay(200);
   if (!cached) message("Loading run sheet", "");
 
-  lock = xSemaphoreCreateMutex();
   xTaskCreatePinnedToCore(fetchTask, "fetch", 16384, nullptr, 1, &fetchTaskHandle, 0);
   xTaskCreatePinnedToCore(eventsTask, "events", 8192, nullptr, 1, &eventsTaskHandle, 0);
 }
@@ -1839,7 +1971,7 @@ static DevPage devPage = DEV_MAIN;
 static String devPin, devMsg;
 static uint8_t devMsgColor = C_DIM;
 static uint32_t devIdleMs = 0, devDrawnMs = 0;
-static String devShownUpdateMsg, devStorage;
+static String devShownUpdateMsg;
 static const Btn B_DEV_UNLOCK{250, 590, 210, 62};
 static const Btn B_CH[3] = {{20, 326, 140, 56}, {170, 326, 140, 56}, {320, 326, 140, 56}};
 static const char *CH_NAME[3] = {"stable", "beta", "off"};
@@ -1899,12 +2031,30 @@ static String prevSsid, prevPass;
 static const int MAX_NETS = 7;
 static Btn netRow(int i) { return {20, 96 + i * 64, 440, 58}; }
 
+// ESP-IDF won't scan while the station is trying to join a network (the scan fails at once),
+// and it tries non-stop when the saved network is out of range (a screen moved to another site).
+// So stop trying for the scan (the fetch task turns auto-reconnect back on), and retry a scan
+// that fails anyway: the attempt can take a moment to stop.
+static int scanTries = 0;
+static const int SCAN_TRIES = 5;
+
+static void beginScan() {
+  if (WiFi.status() != WL_CONNECTED) {
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect();
+    delay(300);
+  }
+  WiFi.scanDelete();
+  int r = WiFi.scanNetworks(true, true);  // async, hidden networks included: devPoll collects the result
+  Serial.printf("wifi: scan started (try %d, %d)\n", scanTries + 1, r);
+}
+
 static void startScan() {
   wifiHold = true;
   scanning = true;
   nets.clear();
-  WiFi.scanDelete();
-  WiFi.scanNetworks(true, true);  // async, hidden networks included: devPoll collects the result
+  scanTries = 0;
+  beginScan();
 }
 
 static void collectScan(int n) {
@@ -2072,6 +2222,9 @@ static void drawDevMain(LGFX_Sprite &s) {
   s.setTextColor(C_DIM);
   bool up = WiFi.status() == WL_CONNECTED;
   Link lk = linkState;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  String storage = storageInfo;  // from the storage task
+  xSemaphoreGive(lock);
   std::vector<String> lines = {
     (*FW_VERSION ? String("Firmware v") + FW_VERSION : String("Firmware: local build")) + "    up " + fmtUptime(millis() / 1000),
     String("Last restart: ") + resetReason(),
@@ -2082,7 +2235,7 @@ static void drawDevMain(LGFX_Sprite &s) {
     "MAC " + WiFi.macAddress(),
     "Server " + conf.server + "    link " + (lk == LINK_UP ? "up" : lk == LINK_TRYING ? "connecting" : "DOWN"),
     "Run sheet from the server at " + (lastOk ? fmtTime(lastOk, true) : String("never")),
-    devStorage,
+    storage,
     "Memory free: " + String(ESP.getFreeHeap() / 1024) + " KB (lowest " + String(ESP.getMinFreeHeap() / 1024) +
       " KB), PSRAM " + String(ESP.getFreePsram() / 1024) + " KB",
   };
@@ -2225,17 +2378,6 @@ static void drawDevScreen() {
   publishContent(contentCur ^ 1, VIEW_H);
 }
 
-static void readStorageInfo() {
-  if (storeIsSd) {
-    char b[64];
-    snprintf(b, sizeof b, "Storage: SD card%s, %.1f of %.1f GB used", sdBad ? " (FAILING)" : "",
-             SD.usedBytes() / 1e9, SD.totalBytes() / 1e9);
-    devStorage = b;
-  } else {
-    devStorage = String("Storage: ") + (store ? "internal flash (no SD card)" : "none");
-  }
-}
-
 static void openDev() {
   devMode = true;
   devUnlocked = false;
@@ -2266,7 +2408,7 @@ static void markUnlocked() {
   devFails = 0;
   devMsg = "";
   devMsgColor = C_DIM;
-  readStorageInfo();
+  requestStorageInfo();
   xSemaphoreTake(lock, portMAX_DELAY);
   devShownUpdateMsg = updateMsg;  // show only outcomes from now on
   xSemaphoreGive(lock);
@@ -2404,6 +2546,7 @@ static bool devTap(int px, int py) {
   if (B_DEV_RESTART.hit(px, py)) {
     message("Restarting", "");
     Serial.println("dev: restart");
+    flushStorage(3000);  // let a channel or WiFi change finish saving
     delay(300);
     ESP.restart();
   }
@@ -2434,8 +2577,12 @@ static void devPoll() {
   if (!devUnlocked) return;
   if (scanning) {
     int n = WiFi.scanComplete();
-    if (n >= 0) { collectScan(n); drawDevScreen(); }
-    else if (n == WIFI_SCAN_FAILED) {
+    if (n >= 0) { Serial.printf("wifi: scan found %d\n", n); collectScan(n); drawDevScreen(); }
+    else if (n == WIFI_SCAN_FAILED && ++scanTries < SCAN_TRIES) {
+      Serial.println("wifi: scan failed, retrying");
+      beginScan();
+    } else if (n == WIFI_SCAN_FAILED) {
+      Serial.println("wifi: scan failed");
       scanning = false;
       if (!switching) wifiHold = false;
       devMsg = "Scan failed, try Rescan";
@@ -2471,7 +2618,7 @@ void loop() {
   xSemaphoreTake(lock, portMAX_DELAY);
   if (hasIncoming) {
     hasIncoming = false;
-    if (incoming.sig != plan.sig) { plan = incoming; rebuild = true; savePlan(plan, lastOk); }
+    if (incoming.sig != plan.sig) { plan = incoming; rebuild = true; queuePlanSave(plan, lastOk); }
   }
   if (hasServerProgress) {
     hasServerProgress = false;
