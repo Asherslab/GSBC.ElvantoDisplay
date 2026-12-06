@@ -167,6 +167,42 @@ static bool storeIsSd = false;
 static void afterFlashWrite();
 
 static bool haveFlashFs = false;
+// Set when the card fails a write or read (it stays failed until power-cycled); shown in the header.
+// Kept in RTC memory, which survives a restart (such as the update that a failing card falls back
+// to) but not a power cut, so the icon lasts until the screen is unplugged.
+static volatile bool sdBad = false;
+static RTC_NOINIT_ATTR uint32_t sdBadMark;
+static const uint32_t SD_BAD_MAGIC = 0x5DBAD5DB;
+static void markSdBad() { sdBad = true; sdBadMark = SD_BAD_MAGIC; }
+
+// A failing card can mount and read fine yet fail writes at a random point, sometimes only after
+// a while, so write for CARD_TEST_MS (several MB), then read it all back and compare: ~10 s.
+static const uint32_t CARD_TEST_MS = 7000;
+static bool testCard() {
+  static const char *TEST_FILE = "/cardtest.bin";
+  static uint8_t buf[4096], back[4096];
+  auto fill = [](int b) { for (int i = 0; i < (int)sizeof buf; i++) buf[i] = (uint8_t)(b * 31 + i * 7); };
+  uint32_t t0 = millis();
+  bool ok = true;
+  int blocks = 0;
+  File f = SD.open(TEST_FILE, "w");
+  if (!f) ok = false;
+  while (ok && millis() - t0 < CARD_TEST_MS && blocks < 4096) {  // at most 16 MB
+    fill(blocks);
+    ok = f.write(buf, sizeof buf) == sizeof buf;
+    if (ok) blocks++;
+  }
+  if (f) f.close();
+  if (ok) f = SD.open(TEST_FILE, "r");
+  for (int b = 0; ok && b < blocks; b++) {
+    fill(b);
+    ok = f && f.read(back, sizeof back) == (int)sizeof back && !memcmp(buf, back, sizeof buf);
+  }
+  if (f) f.close();
+  SD.remove(TEST_FILE);
+  Serial.printf("storage: card test %s (%d KB) in %lu ms\n", ok ? "passed" : "FAILED", blocks * 4, millis() - t0);
+  return ok;
+}
 
 static void initStorage() {
   SPI.begin(12, 13, 11, 10);  // TF slot: SCK, MISO, MOSI, CS
@@ -178,6 +214,9 @@ static void initStorage() {
     store = &LittleFS;
   }
   Serial.printf("storage: %s\n", storeIsSd ? "SD card" : store ? "internal flash" : "none");
+  if (esp_reset_reason() == ESP_RST_POWERON) sdBadMark = 0;  // RTC memory holds junk at power-on
+  sdBad = sdBadMark == SD_BAD_MAGIC;
+  if (sdBad) Serial.println("storage: card failed since power-on");
 }
 
 // ---------- config ----------
@@ -265,9 +304,18 @@ static void savePlan(const Plan &p, time_t fetched) {
   }
   if (!store) return;
   File f = store->open(PLAN_FILE, "w");
-  if (!f) { Serial.println("save: open failed"); return; }
-  serializeJson(doc, f);
+  if (!f) {
+    Serial.println("save: open failed");
+    if (storeIsSd) markSdBad();
+    return;
+  }
+  size_t n = serializeJson(doc, f);
   f.close();
+  if (n != measureJson(doc)) {
+    Serial.printf("save: wrote %u of %u bytes\n", (unsigned)n, (unsigned)measureJson(doc));
+    if (storeIsSd) markSdBad();
+    return;
+  }
   Serial.println("save: ok");
   if (!storeIsSd) afterFlashWrite();
 }
@@ -296,7 +344,8 @@ static void afterFlashWrite() {
 }
 
 // ---------- updates ----------
-// Pulls the latest GitHub release and installs it if its version is newer. The new firmware
+// Pulls the latest GitHub release and installs it if its version is newer: via the SD card when
+// there is one (download first, then a short copy to flash), else straight to flash. The new firmware
 // confirms itself (cancelling rollback) only after a successful Elvanto fetch; if it never gets
 // that far, the next reset boots the previous version.
 
@@ -310,6 +359,93 @@ static long versionNumber(const char *v) {
   int a = 0, b = 0, c = 0;
   if (sscanf(v, "%d.%d.%d", &a, &b, &c) < 1) return 0;
   return a * 1000000L + b * 1000L + c;
+}
+
+static const char *UPDATE_FILE = "/update.bin";
+
+// Downloads the release's firmware.bin to the SD card, resuming (HTTP Range) if the connection
+// drops part-way. True only if the whole file arrived.
+static bool downloadUpdate(const String &url) {
+  static uint8_t buf[4096];
+  int size = -1, got = 0;
+  bool sdFailed = false;
+  File f = SD.open(UPDATE_FILE, "w");
+  if (!f) { Serial.println("update: can't create the file on SD"); markSdBad(); return false; }
+  for (int attempt = 0; attempt < 4 && (size < 0 || got < size); attempt++) {
+    WiFiClientSecure client;
+    client.setInsecure();
+    HTTPClient http;
+    http.useHTTP10(true);
+    http.setTimeout(15000);
+    http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS);  // GitHub redirects to its CDN
+    if (!http.begin(client, url)) continue;
+    http.addHeader("User-Agent", "GSBC.ElvantoDisplay");
+    if (got) http.addHeader("Range", "bytes=" + String(got) + "-");
+    int code = http.GET();
+    int len = http.getSize();
+    if (code != (got ? 206 : 200) || len <= 0 || (size >= 0 && got + len != size)) {
+      Serial.printf("update: download HTTP %d, length %d (have %d)\n", code, len, got);
+      http.end();
+      vTaskDelay(pdMS_TO_TICKS(2000));
+      continue;
+    }
+    if (size < 0) size = len;
+    WiFiClient *s = http.getStreamPtr();
+    // The stream pauses for seconds at a time, and connected() can read false mid-download, so
+    // only a long silence ends it.
+    uint32_t lastData = millis();
+    while (got < size && millis() - lastData < 20000) {
+      int avail = s->available();
+      if (avail <= 0) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
+      int n = s->read(buf, std::min({(int)sizeof buf, avail, size - got}));
+      if (n <= 0) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
+      size_t w = f.write(buf, n);
+      if (w != (size_t)n) { Serial.printf("update: SD write failed at %d (errno %d)\n", got, errno); sdFailed = true; markSdBad(); break; }
+      got += n;
+      lastData = millis();
+    }
+    http.end();
+    if (got < size) Serial.printf("update: download stopped at %d of %d bytes, resuming\n", got, size);
+    if (sdFailed) break;  // a card that has failed a write stays failed until power-cycled
+  }
+  f.close();
+  if (size < 0 || got != size) {
+    Serial.printf("update: download failed (%d of %d bytes)\n", got, size);
+    SD.remove(UPDATE_FILE);
+    return false;
+  }
+  Serial.printf("update: downloaded %d bytes to SD\n", size);
+  return true;
+}
+
+// Copies the downloaded image to the spare app partition and makes it the boot partition.
+// esp_ota_end() checks the image (including its SHA-256), so a bad file is never booted.
+static bool installFromSd() {
+  File f = SD.open(UPDATE_FILE, "r");
+  if (!f) return false;
+  size_t size = f.size();
+  const esp_partition_t *part = esp_ota_get_next_update_partition(nullptr);
+  esp_ota_handle_t h = 0;
+  uint32_t t0 = millis();
+  // Given the size, esp_ota_begin erases the whole range up front, in large blocks (fastest).
+  esp_err_t err = part ? esp_ota_begin(part, size, &h) : ESP_ERR_NOT_FOUND;
+  if (err == ESP_OK) {
+    static uint8_t buf[4096];
+    size_t done = 0;
+    while (err == ESP_OK && done < size) {
+      int n = f.read(buf, sizeof buf);
+      if (n <= 0) { err = ESP_FAIL; markSdBad(); break; }
+      err = esp_ota_write(h, buf, n);
+      done += n;
+    }
+    if (err == ESP_OK) err = esp_ota_end(h);
+    else esp_ota_abort(h);
+  }
+  f.close();
+  if (err == ESP_OK) err = esp_ota_set_boot_partition(part);
+  SD.remove(UPDATE_FILE);
+  Serial.printf("update: install %s in %lu ms\n", esp_err_to_name(err), millis() - t0);
+  return err == ESP_OK;
 }
 
 static void checkForUpdate() {
@@ -342,6 +478,21 @@ static void checkForUpdate() {
   for (JsonObject a : d["assets"].as<JsonArray>())
     if (strcmp(a["name"] | "", "firmware.bin") == 0) url = a["browser_download_url"] | "";
   if (!url.length()) { Serial.printf("update: %s has no firmware.bin\n", tag); return; }
+
+  // With a card: download in the background (the card has its own bus, so the display is
+  // undisturbed), then copy to flash in one short burst (~5 s) with the backlight off, so the
+  // glitching isn't seen. If the card lets us down, fall through to the direct update below.
+  if (storeIsSd && downloadUpdate(url)) {
+    Serial.printf("update: installing %s from SD\n", tag);
+    otaTag = tag;
+    otaMessage = true;
+    vTaskDelay(pdMS_TO_TICKS(500));  // let loop() show the message first
+    digitalWrite(2, LOW);            // backlight off for the flash writes
+    if (installFromSd()) esp_restart();
+    digitalWrite(2, HIGH);
+    resyncWanted = true;
+    Serial.println("update: install from SD failed, updating directly");
+  }
 
   Serial.printf("update: installing %s\n", tag);
   otaTag = tag;
@@ -409,6 +560,12 @@ static void fetchTask(void *) {
     }
     xSemaphoreGive(lock);
     Serial.printf("fetch: %s %s\n", ok ? "ok" : "FAIL", err.c_str());
+    // Test the card once per boot, after the first fetch so the screen isn't kept waiting.
+    static bool cardTested = false;
+    if (!cardTested) {
+      cardTested = true;
+      if (storeIsSd && !testCard()) markSdBad();
+    }
     // Failures (often a truncated response) retry soon; a version change from the stream wakes it early.
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(!ok ? 5000 : linkState == LINK_UP ? PLAN_POLL_LINKED_MS : PLAN_POLL_MS));
   }
@@ -746,6 +903,13 @@ static void drawHeader(time_t now, const String &st) {
   for (int k = 0; k < 2; k++) {
     header.drawRoundRect(lx + k, ly + k, 14 - 2 * k, 9 - 2 * k, 4 - k, lc);
     header.drawRoundRect(lx + 9 + k, ly + k, 14 - 2 * k, 9 - 2 * k, 4 - k, lc);
+  }
+  // A red SD card after the link, only once the card has failed a write or read.
+  if (sdBad) {
+    int sx = lx + 32, sy = wy - 13;
+    header.fillRoundRect(sx, sy, 12, 15, 2, C_ERR);
+    header.fillTriangle(sx, sy, sx + 4, sy, sx, sy + 4, C_HEADER);  // clipped corner
+    for (int i = 0; i < 3; i++) header.drawFastVLine(sx + 5 + 2 * i, sy + 1, 4, C_HEADER);  // contacts
   }
   // People icon (tap for the roster), left of the printer; lit while the roster is up.
   int ix = W - 112;
