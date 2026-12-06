@@ -60,8 +60,13 @@ or from internal flash if there is no card:
 { "wifi_ssid": "...", "wifi_pass": "...", "elvanto_key": "..." }
 ```
 
-To provision a device over USB, create `src/secrets.h` (git-ignored) and flash a local build; on
-boot it writes `config.json` to the card and to internal flash:
+The card's `config.json` always wins. On boot the device copies the config it uses to internal flash
+(so it keeps working with the card removed), and gives a card with no `config.json` one. A
+`config.json` that can't be read (bad JSON, no `wifi_ssid`) is left untouched and the device falls
+back to flash. To change the WiFi, edit `config.json` on the card and reboot.
+
+To provision a blank device over USB, create `src/secrets.h` (git-ignored) and flash a local build.
+It is used only when neither the card nor internal flash has a config; it never overwrites one:
 
 ```c
 #pragma once

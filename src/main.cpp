@@ -20,7 +20,7 @@
 #include <HTTPUpdate.h>
 #include <esp_ota_ops.h>
 #if __has_include("secrets.h")
-#include "secrets.h"  // local builds only: provides the config written to storage (see loadConfig)
+#include "secrets.h"  // local builds only: the config for a screen that has none (see loadConfig)
 #endif
 
 // Set by CI from the release tag (e.g. "1.0.3"); empty for local builds, which any release replaces.
@@ -223,7 +223,13 @@ static void initStorage() {
 
 // ---------- config ----------
 // Released firmware carries no credentials: they live in /config.json on the SD card and in
-// internal flash (so the card is optional). A local build with secrets.h writes that file.
+// internal flash (so the card is optional).
+//
+// The card's config always wins, then internal flash's. A local build with secrets.h only seeds a
+// screen that has no config at all: it never overwrites one. Internal flash is kept as a copy of
+// the config in use, so the screen still works with the card removed, and a card with no
+// config.json is given one. A config.json that exists but can't be read is left alone (so a typo
+// doesn't cost the file); the screen falls back to flash and says so on the serial port.
 // The Elvanto key is no longer needed here (the server has it); a config that still holds one
 // is rewritten without it.
 
@@ -257,34 +263,45 @@ static void writeConfig(fs::FS &fs) {
   if (f) { serializeJson(d, f); f.close(); }
 }
 
+static bool sameConfig(const Config &a, const Config &b) {
+  return a.ssid == b.ssid && a.pass == b.pass && a.server == b.server && a.host == b.host && a.channel == b.channel;
+}
+
 static bool loadConfig() {
-  bool found = false;
-  Config chosen;
-  for (int i = 0; i < 2; i++) {
-    bool sd = i == 0;
-    if (sd ? !storeIsSd : !haveFlashFs) continue;
-    fs::FS &fs = sd ? (fs::FS &)SD : (fs::FS &)LittleFS;
-    bool hasOldKey;
-    bool ok = readConfig(fs, hasOldKey);
+  Config sdConf, flashConf;
+  bool sdOld = false, flashOld = false;
+  bool sdOk = storeIsSd && readConfig(SD, sdOld);
+  if (sdOk) sdConf = conf;
+  bool sdHasFile = storeIsSd && SD.exists(CONFIG_FILE);
+  if (sdHasFile && !sdOk) Serial.println("config: config.json on SD can't be read (bad JSON or no wifi_ssid); left as is");
+  bool flashOk = haveFlashFs && readConfig(LittleFS, flashOld);
+  if (flashOk) flashConf = conf;
+
+  const char *from;
+  if (sdOk) { conf = sdConf; from = "SD"; }
+  else if (flashOk) { conf = flashConf; from = "flash"; }
+  else {
 #ifdef WIFI_SSID
-    // Provision storage only where it differs, to avoid needless flash writes.
-    Config want{WIFI_SSID, WIFI_PASS, DEFAULT_SERVER, DEFAULT_HOST, ok ? conf.channel : String("stable")};
-    if (!ok || hasOldKey || conf.ssid != want.ssid || conf.pass != want.pass || conf.server != want.server || conf.host != want.host) {
-      conf = want;
-      writeConfig(fs);
-      Serial.printf("config: written to %s\n", sd ? "SD" : "flash");
-    }
-    ok = true;
+    conf = Config{WIFI_SSID, WIFI_PASS, DEFAULT_SERVER, DEFAULT_HOST};
+    from = "secrets.h";
 #else
-    if (ok && hasOldKey) {
-      writeConfig(fs);
-      Serial.printf("config: removed old Elvanto key from %s\n", sd ? "SD" : "flash");
-    }
+    return false;
 #endif
-    if (ok && !found) { found = true; chosen = conf; }
   }
-  conf = chosen;
-  return found;
+  Serial.printf("config: using %s (wifi %s)\n", from, conf.ssid.c_str());
+
+  // Give a card with no config.json one; strip an old Elvanto key from the card's own file.
+  if (storeIsSd && (!sdHasFile || (sdOk && sdOld))) {
+    writeConfig(SD);
+    Serial.println("config: written to SD");
+  }
+  // Keep internal flash a copy of the config in use (only when it differs: flash writes wear it).
+  if (haveFlashFs && (!flashOk || flashOld || !sameConfig(flashConf, conf))) {
+    writeConfig(LittleFS);
+    afterFlashWrite();
+    Serial.println("config: copied to flash");
+  }
+  return true;
 }
 
 // Saves a changed update channel to every config copy (the card and internal flash).
