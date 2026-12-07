@@ -1,0 +1,390 @@
+@page "/checklists"
+@inject Session Session
+@inject Api Api
+@inject NavigationManager Nav
+
+<PageTitle>Checklists · Desk</PageTitle>
+
+@* Templates per Elvanto service type, and the coming services with their own changes (extras, template tasks turned
+   off). One editor for both: a station at a time, its tasks before and after the service. *@
+<header class="band">
+    <div>
+        <h1>@(_service is { } sv ? sv.ServiceName : _type is { } t ? $"{t.Name} template" : "Checklists")</h1>
+    </div>
+    @if (_service is { } svc)
+    {
+        <span class="sub">@When.DayAndTime(svc.Start)@(svc.TypeName is { } tn ? $" · {tn}" : "")</span>
+    }
+</header>
+
+<div class="page columns">
+    <section aria-label="Tasks">
+        @if (_problem is not null)
+        {
+            <p class="problem" role="alert">@_problem</p>
+        }
+        @if (_templates is null)
+        {
+            <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
+        }
+        else if (_type is null && _service is null)
+        {
+            <div class="empty">
+                @if (_templates.Types.Count == 0)
+                {
+                    <p>No service types yet. They come from Elvanto: the next fetch brings the types of the services in the next three weeks.</p>
+                }
+                else
+                {
+                    <p>Choose a service type to set up its template: the tasks every service of that type gets. Or choose a coming service to add tasks for it alone, or turn template tasks off for it.</p>
+                }
+            </div>
+        }
+        else
+        {
+            @if (_service is not null && _service.TypeId is null)
+            {
+                <p class="notice">Elvanto gives this service no type, so no template applies. Its own tasks still do.</p>
+            }
+            @foreach (StationView st in _templates.Stations)
+            {
+                List<TaskView> tasks = TasksFor(st.Id);
+                <div class="station-tasks" style="@Glass.Style(st.Colour)">
+                    <h2 class="h2">
+                        <span class="station-name"><i class="chip" aria-hidden="true"></i>@st.Name</span>
+                        <span>@Count(tasks)</span>
+                    </h2>
+                    @foreach (string phase in TaskPhases.All)
+                    {
+                        List<TaskView> list = [.. tasks.Where(t => t.Phase == phase)];
+                        @if (list.Count == 0 && !(_adding == (st.Id, phase)))
+                        {
+                            continue;
+                        }
+                        <div class="phase-label">@(phase == TaskPhases.Before ? "Before the service" : "After the service")</div>
+                        <div class="rows">
+                            @for (int i = 0; i < list.Count; i++)
+                            {
+                                TaskView task = list[i];
+                                int at = i;
+                                @if (_editing == task.Id)
+                                {
+                                    @Editor(st.Id)
+                                    continue;
+                                }
+                                <div class="row task-row @(task.Skipped ? "dim" : "")">
+                                    <div>
+                                        <div class="title">@task.Title</div>
+                                        @if (task.Hint is { } hint)
+                                        {
+                                            <div class="detail">@hint</div>
+                                        }
+                                        @if (task.Guide is { } guide)
+                                        {
+                                            <div class="detail">Guide: <a href="@guide" target="_blank" rel="noopener">@guide</a></div>
+                                        }
+                                    </div>
+                                    <span class="tags">
+                                        @if (task.DueMinutes is { } due)
+                                        {
+                                            <span class="tag">@DueText(due)</span>
+                                        }
+                                        @if (task.NeedsCheck)
+                                        {
+                                            <span class="tag bone">Director checks</span>
+                                        }
+                                        @if (task.Extra && _service is not null)
+                                        {
+                                            <span class="tag amber">This service</span>
+                                        }
+                                        @if (task.Skipped)
+                                        {
+                                            <span class="tag">Off this time</span>
+                                        }
+                                    </span>
+                                    @if (CanEdit)
+                                    {
+                                        <span class="actions">
+                                            @if (_service is not null && !task.Extra)
+                                            {
+                                                <button class="btn quiet" @onclick="() => SkipAsync(task, !task.Skipped)" disabled="@_busy">@(task.Skipped ? "Turn on" : "Turn off")</button>
+                                            }
+                                            else
+                                            {
+                                                <button class="btn quiet" aria-label="Move @task.Title up" @onclick="() => MoveAsync(list, at, -1)" disabled="@(_busy || at == 0)">↑</button>
+                                                <button class="btn quiet" aria-label="Move @task.Title down" @onclick="() => MoveAsync(list, at, 1)" disabled="@(_busy || at == list.Count - 1)">↓</button>
+                                                <button class="btn quiet" @onclick="() => Edit(task)">Edit</button>
+                                                @if (_removing == task.Id)
+                                                {
+                                                    <button class="btn danger" @onclick="() => RemoveAsync(task)" disabled="@_busy">Remove</button>
+                                                }
+                                                else
+                                                {
+                                                    <button class="btn quiet" @onclick="() => _removing = task.Id">Remove</button>
+                                                }
+                                            }
+                                        </span>
+                                    }
+                                </div>
+                            }
+                            @if (_adding == (st.Id, phase) && _editing is null)
+                            {
+                                @Editor(st.Id)
+                            }
+                        </div>
+                    }
+                    @if (CanEdit && _adding?.Station != st.Id)
+                    {
+                        <div class="actions-line">
+                            <button class="btn" @onclick="() => Add(st.Id, TaskPhases.Before)">Add a task</button>
+                            <button class="btn quiet" @onclick="() => Add(st.Id, TaskPhases.After)">Add one for after</button>
+                        </div>
+                    }
+                    else if (tasks.Count == 0 && !CanEdit)
+                    {
+                        <p class="muted">No tasks.</p>
+                    }
+                </div>
+            }
+        }
+    </section>
+
+    <aside class="stack">
+        <section aria-labelledby="types">
+            <h2 class="h2" id="types"><span>Templates</span></h2>
+            <div class="rows">
+                @foreach (ServiceTypeView type in _templates?.Types ?? [])
+                {
+                    <a class="row pick-row @(_type?.Id == type.Id ? "now" : "")" href="checklists?type=@Uri.EscapeDataString(type.Id)">
+                        <span class="title">@type.Name</span>
+                        <span class="state">@(type.Tasks.Count == 1 ? "1 task" : $"{type.Tasks.Count} tasks")</span>
+                    </a>
+                }
+            </div>
+        </section>
+        <section aria-labelledby="coming">
+            <h2 class="h2" id="coming"><span>Coming services</span></h2>
+            <div class="rows">
+                @foreach (UpcomingServiceView s in _upcoming)
+                {
+                    <a class="row pick-row @(_service?.ServiceId == s.Id ? "now" : "")" href="checklists?service=@Uri.EscapeDataString(s.Id)">
+                        <div>
+                            <div class="title">@s.Name</div>
+                            <div class="detail">@When.DayAndTime(s.Start)@(s.TypeName is { } tn ? $" · {tn}" : "")</div>
+                        </div>
+                        <span class="state">@Changes(s)</span>
+                    </a>
+                }
+            </div>
+        </section>
+    </aside>
+</div>
+
+@code {
+    [SupplyParameterFromQuery(Name = "type")] public string? TypeId { get; set; }
+    [SupplyParameterFromQuery(Name = "service")] public string? ServiceId { get; set; }
+
+    TemplatesView? _templates;
+    List<UpcomingServiceView> _upcoming = [];
+    ServiceTypeView? _type;
+    ChecklistView? _service;
+    string? _problem;
+    bool _busy;
+
+    (Guid Station, string Phase)? _adding;
+    Guid? _editing, _removing;
+    string? _title, _hint, _guide;
+    int? _dueBefore;
+    bool _needsCheck;
+    Guid _station;
+    string _phase = TaskPhases.Before;
+
+    bool CanEdit => Session.Can(Permissions.Tasks);
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!await Session.RequireAsync())
+            return;
+        Result<List<UpcomingServiceView>> upcoming = await Api.GetAsync<List<UpcomingServiceView>>("api/checklists/services");
+        _upcoming = upcoming.Value ?? [];
+        _problem = upcoming.Problem;
+    }
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (!(await Session.LoadAsync()).SignedIn)
+            return;
+        Close();
+        await LoadAsync();
+    }
+
+    async Task LoadAsync()
+    {
+        Result<TemplatesView> t = await Api.GetAsync<TemplatesView>("api/checklists/templates");
+        _templates = t.Value ?? _templates;
+        _problem = t.Problem;
+        _type = TypeId is { } id ? _templates?.Types.FirstOrDefault(x => x.Id == id) : null;
+        _service = null;
+        if (ServiceId is { } sid)
+        {
+            Result<ChecklistView> s = await Api.GetAsync<ChecklistView>($"api/checklists/services/{Uri.EscapeDataString(sid)}");
+            _service = s.Value;
+            _problem ??= s.Problem;
+        }
+    }
+
+    List<TaskView> TasksFor(Guid station) =>
+        _service is not null ? [.. _service.Stations.FirstOrDefault(s => s.StationId == station)?.Tasks ?? []]
+        : [.. _type?.Tasks.Where(t => t.StationId == station) ?? []];
+
+    static string Count(List<TaskView> tasks)
+    {
+        int before = tasks.Count(t => t.Phase == TaskPhases.Before && !t.Skipped), after = tasks.Count(t => t.Phase == TaskPhases.After && !t.Skipped);
+        return before + after == 0 ? "" : after == 0 ? $"{before} before" : before == 0 ? $"{after} after" : $"{before} before · {after} after";
+    }
+
+    static string DueText(int minutes) => minutes switch
+    {
+        < 0 => $"By T-{-minutes}",
+        0 => "By the start",
+        _ => $"By T+{minutes}",
+    };
+
+    static string Changes(UpcomingServiceView s) => (s.Extras, s.Skipped) switch
+    {
+        (0, 0) => "",
+        (var e, 0) => e == 1 ? "1 extra" : $"{e} extra",
+        (0, var k) => $"{k} off",
+        (var e, var k) => $"{e} extra · {k} off",
+    };
+
+    void Add(Guid station, string phase)
+    {
+        Close();
+        _adding = (station, phase);
+        _station = station;
+        _phase = phase;
+    }
+
+    void Edit(TaskView task)
+    {
+        Close();
+        _editing = task.Id;
+        _adding = (task.StationId, task.Phase);
+        (_station, _phase, _title, _hint, _guide, _needsCheck) = (task.StationId, task.Phase, task.Title, task.Hint, task.Guide, task.NeedsCheck);
+        _dueBefore = task.DueMinutes is { } m ? -m : null;
+    }
+
+    void Close()
+    {
+        _adding = null;
+        _editing = _removing = null;
+        _title = _hint = _guide = null;
+        _dueBefore = null;
+        _needsCheck = false;
+    }
+
+    async Task SaveAsync()
+    {
+        _busy = true;
+        _problem = null;
+        TaskRequest request = new(_editing,
+            _editing is null && _service is null ? _type?.Id : null,
+            _editing is null && _service is not null ? _service.ServiceId : null,
+            _station, _phase, _title ?? "", _hint, _guide, _phase == TaskPhases.Before && _dueBefore is { } d ? -d : null, _needsCheck);
+        Result<TaskView> r = await Api.PostAsync<TaskView>("api/checklists/tasks", request);
+        _busy = false;
+        if (!r.Ok)
+        {
+            _problem = r.Problem;
+            return;
+        }
+        Close();
+        await LoadAsync();
+    }
+
+    async Task RemoveAsync(TaskView task)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/checklists/tasks/remove", new TaskIdRequest(task.Id));
+        _busy = false;
+        _problem = r.Problem;
+        Close();
+        await LoadAsync();
+    }
+
+    async Task MoveAsync(List<TaskView> list, int at, int by)
+    {
+        List<Guid> ids = [.. list.Select(t => t.Id)];
+        (ids[at], ids[at + by]) = (ids[at + by], ids[at]);
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/checklists/tasks/reorder", new ReorderRequest(ids));
+        _busy = false;
+        _problem = r.Problem;
+        await LoadAsync();
+    }
+
+    async Task SkipAsync(TaskView task, bool skip)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/checklists/services/skip", new SkipRequest(_service!.ServiceId, task.Id, skip));
+        _busy = false;
+        _problem = r.Problem;
+        await LoadAsync();
+        await RefreshUpcomingAsync();
+    }
+
+    async Task RefreshUpcomingAsync() => _upcoming = (await Api.GetAsync<List<UpcomingServiceView>>("api/checklists/services")).Value ?? _upcoming;
+
+    RenderFragment Editor(Guid station) => __builder =>
+    {
+        <div class="row task-edit">
+            <div class="field span-2">
+                <label for="task-title">Title</label>
+                <input id="task-title" @bind="_title" @bind:event="oninput" maxlength="40" placeholder="Mics on charge" />
+                <span class="hint">@((_title ?? "").Length) of 40: one row on the screen. Plain letters only.</span>
+            </div>
+            <div class="field">
+                <label for="task-phase">When</label>
+                <select id="task-phase" @bind="_phase">
+                    <option value="@TaskPhases.Before">Before the service</option>
+                    <option value="@TaskPhases.After">After the service</option>
+                </select>
+            </div>
+            @if (_phase == TaskPhases.Before)
+            {
+                <div class="field">
+                    <label for="task-due">Due (minutes before)</label>
+                    <input id="task-due" type="number" min="0" max="1440" @bind="_dueBefore" placeholder="None" />
+                </div>
+            }
+            <div class="field span-all">
+                <label for="task-hint">Hint</label>
+                <textarea id="task-hint" rows="3" @bind="_hint" @bind:event="oninput" maxlength="600" placeholder="What to do, step by step. Shown when the task is tapped."></textarea>
+            </div>
+            <div class="field span-2">
+                <label for="task-guide">Guide</label>
+                <input id="task-guide" type="url" @bind="_guide" placeholder="https://" />
+                <span class="hint">A page to open on a phone: the screen shows it as a QR code.</span>
+            </div>
+            @if (_editing is not null)
+            {
+                <div class="field">
+                    <label for="task-station">Station</label>
+                    <select id="task-station" @bind="_station">
+                        @foreach (StationView s in _templates!.Stations)
+                        {
+                            <option value="@s.Id">@s.Name</option>
+                        }
+                    </select>
+                </div>
+            }
+            <div class="span-all edit-foot">
+                <button type="button" class="toggle" aria-pressed="@(_needsCheck ? "true" : "false")" @onclick="() => _needsCheck = !_needsCheck">Director checks it</button>
+                <span class="spacer"></span>
+                <button class="btn quiet" @onclick="Close">Cancel</button>
+                <button class="btn primary" @onclick="SaveAsync" disabled="@_busy" aria-busy="@(_busy ? "true" : "false")">@(_editing is null ? "Add" : "Save")</button>
+            </div>
+        </div>
+    };
+}
