@@ -65,7 +65,7 @@ body {
 a { color: var(--bone); text-underline-offset: 3px; text-decoration-color: var(--muted); }
 a:hover { text-decoration-color: var(--bone); }
 h1, h2, h3, p { margin: 0; }
-button, input, select { font: inherit; color: inherit; }
+button, input, select, textarea { font: inherit; color: inherit; }
 
 /* --- Shell ------------------------------------------------------------------------------------------------------------ */
 
@@ -183,14 +183,15 @@ button, input, select { font: inherit; color: inherit; }
 
 .field { display: grid; gap: 6px; }
 .field label { font-size: var(--t-caps); font-weight: 800; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
-.field input, .field select {
+.field input, .field select, .field textarea {
   min-height: 44px; padding: 10px 12px; width: 100%;
   background: var(--ground); color: var(--bone); border: 1px solid var(--rule); border-radius: 0;
   transition: border-color 150ms ease-out;
 }
 .field input::placeholder { color: #8a867d; }
 .field input:hover, .field select:hover { border-color: #3a3d46; }
-.field input:focus { outline: none; border-color: var(--bone); }
+.field input:focus, .field textarea:focus { outline: none; border-color: var(--bone); }
+.field textarea { min-height: 0; resize: vertical; line-height: 1.45; }
 .field input:focus-visible { outline: 2px solid var(--bone); outline-offset: 2px; }
 .field .hint { color: var(--muted); font-size: var(--t-small); }
 .field.invalid input { border-color: var(--ruby); }
@@ -231,7 +232,13 @@ button, input, select { font: inherit; color: inherit; }
 
 /* The window, unlit: the four stations on lead, before checklists give them anything to fill with. */
 .window { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; padding: 6px; background: var(--lead); }
-.window .pane { height: 120px; background: color-mix(in srgb, var(--glass) calc(var(--unlit) * 100%), var(--ground)); }
+.window .pane {
+  height: 120px;
+  /* Lit from the bottom as the station's tasks are done (--fill, a percentage). */
+  background:
+    linear-gradient(to top, var(--glass) var(--fill, 0%), transparent var(--fill, 0%)),
+    color-mix(in srgb, var(--glass) calc(var(--unlit) * 100%), var(--ground));
+}
 .window-labels { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; padding: 8px 6px 0; }
 .window-labels span { font-size: 0.6875rem; font-weight: 800; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); overflow-wrap: anywhere; }
 
@@ -316,4 +323,39 @@ button, input, select { font: inherit; color: inherit; }
   .person-row { grid-template-columns: minmax(0, 1fr); }
   .person-row .actions { justify-content: flex-start; }
   .sheet-row { grid-template-columns: 64px minmax(0, 1fr) auto; }
+}
+
+/* --- Checklists ------------------------------------------------------------------------------------------------------ */
+
+.station-tasks + .station-tasks { margin-top: 40px; }
+.station-name { display: inline-flex; align-items: center; gap: 8px; color: var(--bone); }
+.phase-label { margin: 16px 0 4px; font-size: var(--t-small); color: var(--muted); }
+.task-row { grid-template-columns: minmax(0, 1fr) auto auto; }
+.task-row .tags { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }
+.task-edit { grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: end; padding: 16px 0; gap: 14px; }
+.task-edit .span-2 { grid-column: span 2; }
+.task-edit .span-all { grid-column: 1 / -1; }
+.edit-foot { display: flex; align-items: center; gap: 8px; }
+.edit-foot .spacer { flex: 1; }
+.pick-row { grid-template-columns: minmax(0, 1fr) auto; text-decoration: none; color: var(--bone); }
+.pick-row:hover { background: var(--raised); }
+.check-row { grid-template-columns: 12px minmax(0, 1fr) auto; }
+.tick-row { grid-template-columns: 28px minmax(0, 1fr) auto; }
+.tick-row.dim .title { font-weight: 500; }
+.detail.warn { color: var(--amber); }
+.btn.small { min-height: 32px; padding: 4px 8px; font-size: var(--t-small); }
+/* A task's box: lead-line square, filled with bone once done. */
+.tick {
+  width: 24px; height: 24px; padding: 0; border: 1px solid var(--muted); background: transparent; cursor: pointer;
+  display: grid; place-items: center;
+}
+.tick[aria-checked="true"], .tick[data-on="True"] { background: var(--bone); border-color: var(--bone); }
+.tick[aria-checked="true"]::after, .tick[data-on="True"]::after { content: ""; width: 10px; height: 5px; border: solid var(--ground); border-width: 0 0 2px 2px; transform: translateY(-1px) rotate(-45deg); }
+span.tick { cursor: default; }
+
+@media (max-width: 900px) {
+  .task-edit { grid-template-columns: minmax(0, 1fr); }
+  .task-edit .span-2 { grid-column: auto; }
+  .task-row { grid-template-columns: minmax(0, 1fr); }
+  .task-row .tags, .task-row .actions { justify-content: flex-start; }
 }

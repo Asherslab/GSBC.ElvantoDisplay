@@ -91,22 +91,103 @@
 
     <aside class="stack">
         <section aria-labelledby="checklists">
-            <h2 class="h2" id="checklists"><span>Checklists</span></h2>
+            <h2 class="h2" id="checklists"><span>Checklists</span>@if (_lists is not null && Total(_lists) is var (ticked, count) && count > 0)
+            {
+                <span>@ticked of @count done</span>
+            }</h2>
             @if (_view is not null)
             {
+                @* The window: each station's pane fills with its glass as its tasks are done. *@
                 <div class="window" aria-hidden="true">
                     @foreach (StationView st in _view.Stations)
                     {
-                        <div class="pane" style="@Glass.Style(st.Colour)"></div>
+                        <div class="pane" style="@Glass.Style(st.Colour);--fill:@(Fill(st.Id))%"></div>
                     }
                 </div>
                 <div class="window-labels">
                     @foreach (StationView st in _view.Stations)
                     {
-                        <span>@st.Name</span>
+                        <span>@st.Name@(Left(st.Id) is > 0 and var left ? $" · {left} left" : "")</span>
                     }
                 </div>
-                <p class="muted gap-top">No checklists yet. Each station's pane fills as its tasks are done, once templates are set up.</p>
+            }
+            @if (_lists is null || _lists.Stations.All(s => s.Tasks.Count == 0))
+            {
+                <p class="muted gap-top">No checklist for this service. <a href="checklists">Set up templates</a>: each station's pane fills as its tasks are done.</p>
+            }
+            else
+            {
+                @if (_lists.ToCheck.Count > 0)
+                {
+                    <h3 class="h2 section-gap"><span>To check</span><span>@_lists.ToCheck.Count</span></h3>
+                    <div class="rows">
+                        @foreach (TaskView t in _lists.ToCheck)
+                        {
+                            StationChecklist st = _lists.Stations.First(s => s.StationId == t.StationId);
+                            <div class="row check-row" style="@Glass.Style(st.Colour)">
+                                <i class="chip" aria-hidden="true"></i>
+                                <div>
+                                    <div class="title">@t.Title</div>
+                                    <div class="detail">@st.Name · done by @t.DoneBy@(t.DoneAt is { } at ? $" {When.Ago(at, _now)}" : "")</div>
+                                </div>
+                                @if (Session.Can(Permissions.Direct))
+                                {
+                                    <span class="actions">
+                                        <button class="btn quiet" @onclick="() => CheckAsync(t, reopen: true)" disabled="@_busy">Reopen</button>
+                                        <button class="btn" @onclick="() => CheckAsync(t, reopen: false)" disabled="@_busy">Check</button>
+                                    </span>
+                                }
+                            </div>
+                        }
+                    </div>
+                }
+                @foreach (StationChecklist st in _lists.Stations.Where(s => s.Tasks.Count > 0))
+                {
+                    bool everything = _expanded.Contains(st.StationId);
+                    List<TaskView> shown = [.. st.Tasks.Where(t => everything || t.State == TaskStates.Open)];
+                    <h3 class="h2 section-gap" style="@Glass.Style(st.Colour)">
+                        <span class="station-name"><i class="chip" aria-hidden="true"></i>@st.Name</span>
+                        <button class="btn quiet small" @onclick="() => Toggle(st.StationId)" aria-expanded="@(everything ? "true" : "false")">
+                            @(st.Tasks.Count(t => t.State != TaskStates.Open)) of @st.Tasks.Count · @(everything ? "Outstanding" : "All")
+                        </button>
+                    </h3>
+                    @if (shown.Count == 0)
+                    {
+                        <p class="muted">All done.</p>
+                    }
+                    else
+                    {
+                        <div class="rows">
+                            @foreach (TaskView t in shown)
+                            {
+                                string tone = t.State != TaskStates.Open ? "dim" : t.Due is { } due && due < _now ? "late" : "";
+                                <div class="row tick-row @tone">
+                                    @if (Session.Can(Permissions.Direct))
+                                    {
+                                        <button class="tick" role="checkbox" aria-checked="@(t.State != TaskStates.Open ? "true" : "false")"
+                                                aria-label="@t.Title" @onclick="() => TickAsync(t)" disabled="@_busy"></button>
+                                    }
+                                    else
+                                    {
+                                        <span class="tick" aria-hidden="true" data-on="@(t.State != TaskStates.Open)"></span>
+                                    }
+                                    <div>
+                                        <div class="title">@t.Title</div>
+                                        @if (t.ReopenedBy is { } by && t.State == TaskStates.Open)
+                                        {
+                                            <div class="detail warn">Reopened by @by</div>
+                                        }
+                                        else if (t.State != TaskStates.Open)
+                                        {
+                                            <div class="detail">@(t.State == TaskStates.Checked ? $"Checked by {t.CheckedBy}" : $"Done by {t.DoneBy}")</div>
+                                        }
+                                    </div>
+                                    <span class="state">@(t.State == TaskStates.Open && t.Due is { } d ? $"by {When.Time(d)}" : t.Phase == TaskPhases.After ? "After" : "")</span>
+                                </div>
+                            }
+                        </div>
+                    }
+                }
             }
         </section>
         @if (_view is not null)
@@ -130,6 +211,9 @@
 
 @code {
     LiveView? _view;
+    ChecklistView? _lists;
+    readonly HashSet<Guid> _expanded = [];
+    bool _busy;
     string? _problem;
     bool? _live;
     DateTimeOffset _now = DateTimeOffset.UtcNow;
@@ -159,6 +243,8 @@
             Result<LiveView> r = await Api.GetAsync<LiveView>("api/live");
             _view = r.Value ?? _view;
             _problem = r.Problem;
+            Result<ChecklistView> lists = await Api.GetAsync<ChecklistView>("api/checklists/live");
+            _lists = lists.Ok ? lists.Value : _lists;
             _now = DateTimeOffset.UtcNow;
         }
         finally { _loading.Release(); }
@@ -169,6 +255,42 @@
     [JSInvokable] public async Task Changed() { _live = true; await LoadAsync(); StateHasChanged(); }
 
     [JSInvokable] public Task Lost() { _live = false; StateHasChanged(); return Task.CompletedTask; }
+
+    StationChecklist? ListOf(Guid station) => _lists?.Stations.FirstOrDefault(s => s.StationId == station);
+
+    int Fill(Guid station) => ListOf(station) is { Tasks.Count: > 0 } st ? 100 * st.Tasks.Count(t => t.State != TaskStates.Open) / st.Tasks.Count : 0;
+
+    int Left(Guid station) => ListOf(station)?.Tasks.Count(t => t.State == TaskStates.Open) ?? 0;
+
+    static (int Done, int All) Total(ChecklistView lists)
+    {
+        List<TaskView> tasks = [.. lists.Stations.SelectMany(s => s.Tasks)];
+        return (tasks.Count(t => t.State != TaskStates.Open), tasks.Count);
+    }
+
+    void Toggle(Guid station)
+    {
+        if (!_expanded.Remove(station))
+            _expanded.Add(station);
+    }
+
+    async Task TickAsync(TaskView t)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/checklists/tick", new TickRequest(_lists!.ServiceId, t.Id, t.State == TaskStates.Open));
+        _busy = false;
+        _problem = r.Problem;
+        await LoadAsync();
+    }
+
+    async Task CheckAsync(TaskView t, bool reopen)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/checklists/check", new CheckRequest(_lists!.ServiceId, t.Id, reopen));
+        _busy = false;
+        _problem = r.Problem;
+        await LoadAsync();
+    }
 
     static int DoneIndex(LiveService s) => s.DoneThrough is { } id ? s.Items.Select(i => i.Id).ToList().IndexOf(id) : -1;
 
