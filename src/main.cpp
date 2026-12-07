@@ -2257,9 +2257,25 @@ static bool readTouch(int *x, int *y) {
 static volatile bool touchDown = false;
 static volatile int touchX = 0, touchY = 0;
 
+// A gesture typed over USB serial, for testing from a computer with a camera on the panel (see pollSerial):
+// pressed for injMs while moving from (injX1, injY1) to (injX2, injY2), portrait pixels, then let go.
+static volatile uint32_t injStart = 0, injMs = 0;
+static volatile int injX1, injY1, injX2, injY2;
+
 static void touchTask(void *) {
   initTouch();  // installs the I2C driver (and its interrupt) on this core
   for (;;) {
+    if (injMs) {
+      uint32_t t = millis() - injStart, ms = injMs;
+      float f = t >= ms ? 1.0f : (float)t / ms;
+      int px = injX1 + (int)((injX2 - injX1) * f), py = injY1 + (int)((injY2 - injY1) * f);
+      touchX = H - 1 - py;  // the inverse of the portrait mapping (touchPortraitX, H - 1 - touchX)
+      touchY = px;
+      touchDown = t < ms;
+      if (t >= ms + 100) injMs = 0;  // let go for a moment before the panel's own touches count again
+      vTaskDelay(pdMS_TO_TICKS(5));
+      continue;
+    }
     int x, y;
     bool d = readTouch(&x, &y);
     touchX = x;
@@ -4261,8 +4277,28 @@ static void devPoll() {
   if (devPage == DEV_MAIN && millis() - devDrawnMs > 2000) drawDevScreen();
 }
 
+// Test gestures over USB serial: "tap X Y" or "drag X1 Y1 X2 Y2 MS" (portrait pixels; MS how long the finger moves).
+// Only from the USB port: the screen reads nothing else from serial, and the network never reaches this.
+static void pollSerial() {
+  static String line;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c != '\n' && c != '\r') { if (line.length() < 80) line += c; continue; }
+    int a, b, x, y, ms;
+    if (sscanf(line.c_str(), "tap %d %d", &a, &b) == 2) {
+      injX1 = injX2 = a; injY1 = injY2 = b; injStart = millis(); injMs = 80;
+      Serial.printf("test: tap %d %d\n", a, b);
+    } else if (sscanf(line.c_str(), "drag %d %d %d %d %d", &a, &b, &x, &y, &ms) == 5) {
+      injX1 = a; injY1 = b; injX2 = x; injY2 = y; injStart = millis(); injMs = constrain(ms, 50, 5000);
+      Serial.printf("test: drag %d %d to %d %d over %d ms\n", a, b, x, y, ms);
+    } else if (line.length()) Serial.printf("test: unknown \"%s\" (tap X Y, drag X1 Y1 X2 Y2 MS)\n", line.c_str());
+    line = "";
+  }
+}
+
 void loop() {
   static uint32_t lastMs = millis(), lastHeaderMs = 0;
+  pollSerial();
   static bool haveContent = false;
   uint32_t ms = millis();
   float dt = (ms - lastMs) / 1000.0f;
