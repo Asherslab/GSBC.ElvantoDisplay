@@ -3,6 +3,8 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using GSBC.ElvantoDisplay.Contracts;
+using GSBC.ElvantoDisplay.Server.Firmware;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace GSBC.ElvantoDisplay.Tests;
 
@@ -242,7 +244,87 @@ public sealed class DeskTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.Equal(HttpStatusCode.NotFound, (await desk.Client().SendAsync(foreign)).StatusCode);
     }
 
+    [Fact]
+    public async Task The_server_decides_what_a_screen_installs_and_serves_it()
+    {
+        DateTimeOffset t = new(2026, 12, 1, 0, 0, 0, TimeSpan.Zero);
+        desk.Releases.Add("1.0.11", false, t);
+        desk.Releases.Add("1.1.0-beta.5", true, t.AddDays(2));
+        desk.Releases.Add("1.1.0-beta.6", true, t.AddDays(3), wrongDigest: true);   // not what GitHub described: never served
+        FirmwareReleases releases = desk.Services.GetRequiredService<FirmwareReleases>();
+        await releases.PollAsync(TestContext.Current.CancellationToken);
+
+        HttpClient admin = await desk.SignedInAsync(Fleet);
+        string token = await EnrolAndApprove(admin, "aa:bb:cc:00:00:07", "Update screen");
+        Guid id = (await (await admin.GetAsync("/api/fleet")).JsonAsync<FleetView>()).Devices.Single(d => d.Mac == "AA:BB:CC:00:00:07").Id;
+
+        // Stable (the default): the latest stable release, with the file to fetch and its hash.
+        JsonElement offer = await Update(token, "1.0.10");
+        Assert.Equal("1.0.11", offer.GetProperty("version").GetString());
+        string sha = offer.GetProperty("sha256").GetString()!;
+        Assert.Equal($"/firmware/{sha}.bin", offer.GetProperty("url").GetString());
+
+        HttpResponseMessage image = await desk.Client().GetAsync($"/firmware/{sha}.bin", TestContext.Current.CancellationToken);
+        Assert.Equal(desk.Releases.Bytes["1.0.11"], await image.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken));
+        Assert.Contains("immutable", image.Headers.CacheControl!.ToString());
+        var range = new HttpRequestMessage(HttpMethod.Get, $"/firmware/{sha}.bin");
+        range.Headers.Range = new RangeHeaderValue(4000, null);
+        Assert.Equal(HttpStatusCode.PartialContent, (await desk.Client().SendAsync(range, TestContext.Current.CancellationToken)).StatusCode);
+
+        Assert.Equal(JsonValueKind.Null, (await Update(token, "1.0.11")).GetProperty("version").ValueKind);   // up to date
+        Assert.Equal(JsonValueKind.Null, (await Update(token, "999.0.0")).GetProperty("version").ValueKind);  // a local build...
+        Assert.Equal("1.0.11", (await Update(token, "999.0.0", force: true)).GetProperty("version").GetString());   // ...unless asked
+
+        // Beta: the newest release whose image checked out.
+        (await Post(admin, "/api/fleet/command", new CommandRequest([id], ScreenCommands.Channel, "beta"))).EnsureSuccessStatusCode();
+        Assert.Equal("1.1.0-beta.5", (await Update(token, "1.0.11")).GetProperty("version").GetString());
+        FirmwareView view = await (await admin.GetAsync("/api/fleet/firmware")).JsonAsync<FirmwareView>();
+        Assert.False(view.Releases.Single(r => r.Version == "1.1.0-beta.6").Ready);
+        Assert.NotNull(view.Problem);
+
+        // A hold puts every screen on one version, whatever its channel.
+        (await Post(admin, "/api/fleet/firmware/hold", new HoldRequest("1.0.11"))).EnsureSuccessStatusCode();
+        Assert.Equal("1.0.11", (await Update(token, "1.1.0-beta.5")).GetProperty("version").GetString());
+        Assert.Equal(HttpStatusCode.BadRequest, (await Post(admin, "/api/fleet/firmware/hold", new HoldRequest("9.9.9"))).StatusCode);
+        (await Post(admin, "/api/fleet/firmware/hold", new HoldRequest(null))).EnsureSuccessStatusCode();
+        Assert.Equal("1.1.0-beta.5", (await Update(token, "1.0.11")).GetProperty("version").GetString());
+
+        // Off: nothing.
+        (await Post(admin, "/api/fleet/command", new CommandRequest([id], ScreenCommands.Channel, "off"))).EnsureSuccessStatusCode();
+        Assert.Equal("Updates are off", (await Update(token, "1.0.10")).GetProperty("reason").GetString());
+    }
+
+    [Fact]
+    public async Task GitHubs_webhook_is_answered_only_when_signed()
+    {
+        const string body = """{"action":"published"}""";
+        string Sign(string secret) => "sha256=" + Convert.ToHexStringLower(
+            System.Security.Cryptography.HMACSHA256.HashData(System.Text.Encoding.UTF8.GetBytes(secret), System.Text.Encoding.UTF8.GetBytes(body)));
+        async Task<HttpStatusCode> Send(string signature)
+        {
+            var request = new HttpRequestMessage(HttpMethod.Post, "/webhooks/github") { Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json") };
+            request.Headers.Add("X-GitHub-Event", "release");
+            request.Headers.Add("X-Hub-Signature-256", signature);
+            return (await desk.Client().SendAsync(request, TestContext.Current.CancellationToken)).StatusCode;
+        }
+
+        Assert.Equal(HttpStatusCode.NoContent, await Send(Sign(DeskFactory.WebhookSecret)));
+        Assert.Equal(HttpStatusCode.Unauthorized, await Send(Sign("someone-elses")));
+        Assert.Equal(HttpStatusCode.Unauthorized, await Send("sha256=" + new string('z', 64)));
+        Assert.Equal(HttpStatusCode.Unauthorized, await Send(""));
+    }
+
     // --- Helpers ---------------------------------------------------------------------------------------------------------
+
+    async Task<JsonElement> Update(string token, string running, bool force = false)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, force ? "/device/update?force=true" : "/device/update");
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        request.Headers.UserAgent.ParseAdd($"GSBC.ElvantoDisplay/{running}");
+        HttpResponseMessage r = await desk.Client().SendAsync(request);
+        r.EnsureSuccessStatusCode();
+        return await r.JsonAsync<JsonElement>();
+    }
 
     static async Task<JsonElement> Enrol(HttpClient screen, string mac) =>
         await (await screen.PostAsJsonAsync("/device/code", new { mac, firmware = "1.4.2" })).JsonAsync<JsonElement>();

@@ -173,6 +173,39 @@ public sealed class ScreenState
     public int? Psram { get; set; }
 }
 
+/// <summary>
+/// A firmware release the server can hand to screens (Firmware/FirmwareReleases.cs): read from GitHub, checked against
+/// GitHub's digest, served at <c>/firmware/&lt;sha256&gt;.bin</c>. Only the ones some screen may want are kept: the latest
+/// stable, the newest beta and the version the fleet is held on.
+/// </summary>
+public sealed class FirmwareImage
+{
+    /// <summary>"1.2.3" or "1.3.0-beta.41", without the tag's v.</summary>
+    public string Version { get; set; } = "";
+
+    public bool Prerelease { get; set; }
+
+    public DateTimeOffset PublishedAt { get; set; }
+
+    /// <summary>SHA-256 of <see cref="Bytes"/>, lower-case hex: the file's name, and what the screen checks before installing.</summary>
+    public string Sha256 { get; set; } = "";
+
+    public byte[] Bytes { get; set; } = [];
+
+    public DateTimeOffset FetchedAt { get; set; }
+}
+
+/// <summary>The fleet's settings: one row.</summary>
+public sealed class FleetSettings
+{
+    public const int Only = 1;
+
+    public int Id { get; set; } = Only;
+
+    /// <summary>Every screen (bar those with updates off) installs this version and nothing else; null: each follows its channel.</summary>
+    public string? HoldVersion { get; set; }
+}
+
 public enum DeviceCodeStatus { Pending, Approved, Denied, Collected }
 
 /// <summary>
@@ -220,6 +253,8 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
     public DbSet<Device> Devices => Set<Device>();
     public DbSet<DeviceCode> DeviceCodes => Set<DeviceCode>();
     public DbSet<DeviceCommand> DeviceCommands => Set<DeviceCommand>();
+    public DbSet<FirmwareImage> FirmwareImages => Set<FirmwareImage>();
+    public DbSet<FleetSettings> FleetSettings => Set<FleetSettings>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
     protected override void OnModelCreating(ModelBuilder builder)
@@ -269,6 +304,18 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
             e.ToTable("DeviceCommands");
             e.HasOne<Device>().WithMany().HasForeignKey(c => c.DeviceId).OnDelete(DeleteBehavior.Cascade);
             e.HasIndex(c => new { c.DeviceId, c.CreatedAt });
+        });
+        builder.Entity<FirmwareImage>(e =>
+        {
+            e.ToTable("FirmwareImages");
+            e.HasKey(f => f.Version);
+            e.HasIndex(f => f.Sha256).IsUnique();
+        });
+        builder.Entity<FleetSettings>(e =>
+        {
+            e.ToTable("FleetSettings");
+            e.Property(f => f.Id).ValueGeneratedNever();
+            e.HasData(new FleetSettings());
         });
         builder.Entity<DeviceCode>(e =>
         {

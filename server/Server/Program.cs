@@ -20,7 +20,8 @@
 //   GET  /events     server-sent events, so the displays need not poll: a `data:` line of
 //                    {"service", "done", "sheet", "fetched"} on connecting and whenever any of it changes
 //                    (sheet is the run sheet's version: fetch /display when it differs), else a ping
-//                    comment every 15 s. To an approved screen, also "cmds": [{"cmd", "id", "arg"}] when
+//                    comment every 15 s. To an approved screen, also "fw": the version it should install now
+//                    ("" for none: up to date, updates off, or a service on), and "cmds": [{"cmd", "id", "arg"}] when
 //                    something is asked of it (Devices/DeviceCommands.cs)
 //
 // Elvanto is fetched every minute, and every FAST_REFRESH_SECONDS (default 5) from an hour before the
@@ -29,6 +30,8 @@
 //   POST /device/code, /device/token   a screen's enrolment (Devices/DeviceFlow.cs); GET /device/me its identity
 //   POST /device/state  an approved screen's report about itself, for the fleet page (Devices/DeviceReport.cs)
 //   POST /device/ack    a screen acknowledging a command it was sent in /events' `cmds` (Devices/DeviceCommands.cs)
+//   GET  /device/update what an approved screen should install, if anything; GET /firmware/<sha256>.bin the image
+//                    (Firmware/FirmwareReleases.cs)
 //   GET  /device/codes  {"salt", "print", "dev"}: salted SHA-256 of PRINT_PIN and DEV_PIN ("" if not set), so an
 //                    approved screen checks typed codes itself, without a ~2 s TLS handshake each time
 //   /api/...         the web UI's API (Accounts/Accounts.cs, Devices/DeviceFlow.cs); everything else is the web UI
@@ -42,6 +45,7 @@ using System.Text.Json;
 using GSBC.ElvantoDisplay.Server;
 using GSBC.ElvantoDisplay.Server.Accounts;
 using GSBC.ElvantoDisplay.Server.Devices;
+using GSBC.ElvantoDisplay.Server.Firmware;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.EntityFrameworkCore;
 
@@ -52,6 +56,7 @@ var desk = DeskOptions.From(builder.Configuration);
 builder.AddDesk(desk);
 builder.AddDeviceFlow();
 builder.AddDeviceCommands();
+builder.AddFirmware();
 builder.Services.AddHttpClient<ElvantoClient>(c => c.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHttpClient<IppPrinter>(c => c.Timeout = TimeSpan.FromSeconds(60))
     // The printer's certificate is self-signed; this client only ever talks to it, on the LAN.
@@ -95,6 +100,7 @@ app.MapAccounts();
 app.MapDeviceFlow();
 app.MapDeviceReport();
 app.MapDeviceCommands();
+app.MapFirmware();
 
 // A screen asking who it is: 401 once its token is revoked (or never was), which sends it back to its approval QR code.
 app.MapGet("/device/me", async (HttpContext http, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>
@@ -164,7 +170,7 @@ screens.MapPost("/progress", (ProgressState req, RunSheetCache cache, Progress p
 // Held open for as long as the display stays connected. Each wake (a change, or the ping interval) sends
 // the state if it differs from what this connection last sent, else a comment line as a keepalive.
 screens.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress progress, Changes changes, IConfiguration config, DeviceSeen seen,
-    FleetSignal fleet, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>
+    FleetSignal fleet, FirmwareReleases releases, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>
 {
     var ct = http.RequestAborted;
     var device = DeviceAuthentication.DeviceId(http.User);   // an approved screen: online for as long as this stream is open
@@ -173,6 +179,7 @@ screens.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress
     http.Response.Headers["X-Accel-Buffering"] = "no";  // for any proxy that would otherwise hold it back
     http.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
     int pinLength = config["PRINT_PIN"]?.Length ?? 0;
+    string? running = FirmwareReleases.RunningVersion(http.Request);
     string? last = null;
     Dictionary<Guid, DateTimeOffset> sent = [];
     while (!ct.IsCancellationRequested)
@@ -182,6 +189,12 @@ screens.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress
         var json = JsonSerializer.Serialize(StateJson(cache.Current, progress, pinLength));
         try
         {
+            // An approved screen hears which version to run: when it differs from its own, it asks /device/update.
+            if (device is { } screen && await db.Devices.AsNoTracking().FirstOrDefaultAsync(d => d.Id == screen, ct) is { } row)
+            {
+                var offer = releases.Decide(FirmwareReleases.ChannelOf(row), running, false, ServiceWindow.Live(cache.Current, progress, DateTimeOffset.UtcNow));
+                json = $"{json[..^1]},\"fw\":{JsonSerializer.Serialize(offer.Image?.Version ?? "")}}}";
+            }
             // A command rides in the state line, which then goes even if the state hasn't changed.
             var commands = device is { } id ? await DeviceCommands.DueAsync(db, id, sent, ct) : [];
             var line = commands.Count > 0
@@ -405,19 +418,22 @@ class Refresher(ElvantoClient elvanto, RunSheetCache cache, Progress progress, C
                 log.LogWarning(e, "Elvanto fetch failed");
             }
             changes.Signal();
-            bool isFast = Live(cache.Current, DateTimeOffset.UtcNow);
+            bool isFast = ServiceWindow.Live(cache.Current, progress, DateTimeOffset.UtcNow);
             if (isFast != wasFast) log.LogInformation("refreshing every {Interval}", isFast ? fast : Slow);
             wasFast = isFast;
             await Task.Delay(isFast ? fast : Slow, ct);
         }
     }
+}
 
+static class ServiceWindow
+{
     /// <summary>
     /// The service is on, or about to be: from an hour before its start until every item is marked done, or
     /// two hours past Elvanto's estimate of its end (the start plus the items' durations, "before" items
-    /// aside: a rough guess), whichever comes first.
+    /// aside: a rough guess), whichever comes first. Elvanto is fetched fast then, and screens aren't updated.
     /// </summary>
-    bool Live(RunSheet? s, DateTimeOffset now)
+    public static bool Live(RunSheet? s, Progress progress, DateTimeOffset now)
     {
         if (s == null || now < s.Start.AddHours(-1)) return false;
         var estEnd = s.Start.AddSeconds(s.Items.Where(i => i.When != "before").Sum(i => i.DurationSec));
