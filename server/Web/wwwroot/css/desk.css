@@ -443,3 +443,13 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
 /* A button that is a <label> (the picture upload) inside a field: a button, not the field's caps label. */
 .field label.btn { font-size: 0.875rem; font-weight: 700; letter-spacing: normal; text-transform: none; color: var(--bone); }
 .wiki-tools .btn { min-height: 44px; }
+
+/* Phones: two rows, so every page's link shows. The brand and Apps / Sign out on the first; the page links on the
+   second, across the full width (wrapping on the narrowest phones rather than hiding past the edge). */
+@media (max-width: 700px) {
+  .nav { height: auto; flex-wrap: wrap; row-gap: 0; padding-top: 6px; }
+  .nav .brand { min-height: 40px; }
+  .nav .who { min-height: 40px; gap: 4px; }
+  .nav .links { order: 3; flex-basis: 100%; flex-wrap: wrap; gap: 0 20px; overflow: visible; }
+  .nav .links a { min-height: 44px; }
+}

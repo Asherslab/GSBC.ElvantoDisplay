@@ -78,6 +78,7 @@ builder.Services.AddSingleton<DevPinGuard>();
 builder.Services.AddSingleton<Progress>();
 builder.Services.AddSingleton<Changes>();
 builder.Services.AddSingleton<GSBC.ElvantoDisplay.Server.Wiki.WikiLinks>();
+builder.Services.AddHostedService<GSBC.ElvantoDisplay.Server.Wiki.WikiCleanup>();
 builder.Services.AddHostedService<Refresher>();
 var app = builder.Build();
 
