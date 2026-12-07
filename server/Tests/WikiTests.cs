@@ -1,7 +1,9 @@
 using System.Net;
 using System.Net.Http.Json;
 using GSBC.ElvantoDisplay.Contracts;
+using GSBC.ElvantoDisplay.Server.Data;
 using GSBC.ElvantoDisplay.Server.Wiki;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace GSBC.ElvantoDisplay.Tests;
@@ -157,6 +159,31 @@ public sealed class WikiTests(DeskFactory desk) : IClassFixture<DeskFactory>
         // Another picture, not on that page: not through its link.
         WikiFileView elsewhere = await (await Upload(editor, Png, "other.png")).JsonAsync<WikiFileView>();
         Assert.Equal(HttpStatusCode.NotFound, (await desk.Client().GetAsync($"{path}/files/{elsewhere.Id}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Pictures_no_page_or_version_uses_are_removed_after_a_day()
+    {
+        HttpClient editor = await desk.SignedInAsync(Permissions.WikiRead, Permissions.WikiEdit);
+        WikiFileView kept = await (await Upload(editor, Png, "kept.png")).JsonAsync<WikiFileView>();
+        WikiFileView earlier = await (await Upload(editor, Png, "earlier.png")).JsonAsync<WikiFileView>();
+        WikiFileView unused = await (await Upload(editor, Png, "unused.png")).JsonAsync<WikiFileView>();
+        WikiFileView removedPage = await (await Upload(editor, Png, "gone.png")).JsonAsync<WikiFileView>();
+        // "earlier" only in the page's first version; "gone" only on a page then removed.
+        WikiPageView page = await (await Post(editor, "/api/wiki/pages", new WikiPageRequest(null, Slug, "Pictures", earlier.Markdown, false))).JsonAsync<WikiPageView>();
+        await Post(editor, "/api/wiki/pages", new WikiPageRequest(page.Id, Slug, "Pictures", kept.Markdown.ToUpperInvariant(), false, page.UpdatedAt));
+        WikiPageView doomed = await (await Post(editor, "/api/wiki/pages", new WikiPageRequest(null, Slug + "-x", "Doomed", removedPage.Markdown, false))).JsonAsync<WikiPageView>();
+        (await Post(editor, "/api/wiki/pages/remove", new TaskIdRequest(doomed.Id))).EnsureSuccessStatusCode();
+
+        using IServiceScope scope = desk.Services.CreateScope();
+        DeskDbContext db = scope.ServiceProvider.GetRequiredService<DeskDbContext>();
+        // Within the day's grace, nothing goes.
+        await WikiCleanup.RemoveUnusedAsync(db, DateTimeOffset.UtcNow - WikiCleanup.Grace);
+        Assert.Equal(4, await db.WikiFiles.CountAsync(f => new[] { kept.Id, earlier.Id, unused.Id, removedPage.Id }.Contains(f.Id)));
+        // After it: the unused one and the removed page's go; one in a page (in any case) or in its history stays.
+        await WikiCleanup.RemoveUnusedAsync(db, DateTimeOffset.UtcNow.AddMinutes(1));
+        Assert.Equal([kept.Id, earlier.Id], (await db.WikiFiles.Where(f => new[] { kept.Id, earlier.Id, unused.Id, removedPage.Id }.Contains(f.Id))
+            .Select(f => f.Id).ToListAsync()).OrderBy(id => id == kept.Id ? 0 : 1));
     }
 
     static Task<HttpResponseMessage> Upload(HttpClient client, byte[] bytes, string name)
