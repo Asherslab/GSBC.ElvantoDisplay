@@ -93,6 +93,38 @@ static String status = "Connecting...";
 static time_t lastOk = 0;
 static SemaphoreHandle_t lock;
 static bool rosterMode = false;  // the roster screen is up (see openRoster)
+static bool checklistMode = false;  // the checklist screen is up (see openChecklist)
+
+// ---------- checklists: shared state ----------
+// A screen with a station shows that station's checklist for the service (docs/desk.md, "Screens and stations").
+// /events carries its version as "cl" ("" for none); when it differs from our copy's, the fetch task fetches
+// GET /device/checklist into clJson (raw JSON in PSRAM, saved to the card as CHECKLIST_FILE). The UI parses it.
+// Ticks (and the Director's checks) go into clQueue at once, show at once, and are posted by the events task,
+// as swipes are; unsent ones are saved to the card (TICKS_FILE), so a restart or a lost server never drops one.
+// A sent one keeps showing until a checklist fetched after it arrives.
+
+struct ClAction {
+  uint32_t seq;
+  String service, task;
+  char kind;      // 't' tick (done says which way), 'c' check, 'r' reopen (the Director's)
+  bool done;
+  long at;        // when, Unix seconds (0: clock not set)
+  bool sent = false;
+  uint32_t sentMs = 0;
+};
+static const char *CHECKLIST_FILE = "/checklist.json", *TICKS_FILE = "/ticks.json";
+static const size_t CL_MAX = 32 * 1024;
+static char *clJson = nullptr;            // CL_MAX bytes of PSRAM once there is a copy (under `lock`)
+static size_t clLen = 0;                  // 0: no checklist (under `lock`)
+static String clVersion;                  // clJson's version (under `lock`)
+static bool clChanged = false;            // clJson changed: the UI parses it again (under `lock`)
+static volatile bool planStale = false;  // /events has another run sheet version: the fetch task fetches it
+static volatile bool clWanted = false;    // /events has another version: the fetch task fetches it
+static std::vector<ClAction> clQueue;     // under `lock`
+static uint32_t clSeq = 0;                // under `lock`
+static volatile bool clUnsent = false;    // clQueue has something to post
+static void queueChecklistSave();         // call with `lock` held
+static void queueTicksSave();             // call with `lock` held
 
 // ---------- server ----------
 // The server (server/ in this repo) is production.baptist.com.au, always over TLS with its certificate checked
@@ -477,8 +509,20 @@ static Plan planToSave;
 static time_t planToSaveFetched = 0;
 static Config configToSave;
 static String storageInfo = "Storage: ...";  // for the developer menu (under `lock`)
+static bool checklistSaveWanted = false, ticksSaveWanted = false;
+static String checklistToSave, ticksToSave;
 static volatile bool storeBusy = false;
 static volatile bool cardChecked = false;  // the boot card test has finished (or there is no card)
+
+// Writes a whole file to the card (read back; see "saved copy") or internal flash. Storage task only.
+static bool storeWrite(const char *path, const String &s) {
+  if (storeIsSd) return sdWriteFile(path, s);
+  File f = LittleFS.open(path, "w");
+  bool ok = f && f.print(s) == s.length();
+  if (f) f.close();
+  afterFlashWrite();
+  return ok;
+}
 
 static void storeTask(void *) {
   if (storeIsSd) {
@@ -491,12 +535,15 @@ static void storeTask(void *) {
     for (;;) {
       xSemaphoreTake(lock, portMAX_DELAY);
       bool doPlan = planSaveWanted, doConfig = configSaveWanted, doInfo = storageInfoWanted;
+      bool doChecklist = checklistSaveWanted, doTicks = ticksSaveWanted;
+      String clData = doChecklist ? checklistToSave : String(), tickData = doTicks ? ticksToSave : String();
+      checklistSaveWanted = ticksSaveWanted = false;
       Plan p;
       time_t fetched = planToSaveFetched;
       Config c = configToSave;
       if (doPlan) p = planToSave;
       planSaveWanted = configSaveWanted = storageInfoWanted = false;
-      storeBusy = doPlan || doConfig || doInfo;
+      storeBusy = doPlan || doConfig || doInfo || doChecklist || doTicks;
       xSemaphoreGive(lock);
       if (!storeBusy) break;
 
@@ -512,6 +559,8 @@ static void storeTask(void *) {
         }
         Serial.printf("save: %s\n", ok ? "ok" : "FAILED");
       }
+      if (doChecklist && store) Serial.printf("save: checklist %s\n", storeWrite(CHECKLIST_FILE, clData) ? "ok" : "FAILED");
+      if (doTicks && store) Serial.printf("save: ticks %s\n", storeWrite(TICKS_FILE, tickData) ? "ok" : "FAILED");
       if (doConfig) {
         if (storeIsSd) writeConfig(SD, c);
         if (haveFlashFs) writeConfig(LittleFS, c);
@@ -542,6 +591,58 @@ static void queuePlanSave(const Plan &p, time_t fetched) {
   if (storeTaskHandle) xTaskNotifyGive(storeTaskHandle);
 }
 
+// Call with `lock` held: the checklist as it now is ("" when there is none).
+static void queueChecklistSave() {
+  checklistToSave = clLen ? String(clJson, clLen) : String();
+  checklistSaveWanted = true;
+  if (storeTaskHandle) xTaskNotifyGive(storeTaskHandle);
+}
+
+// Call with `lock` held: the ticks still to send.
+static void queueTicksSave() {
+  JsonDocument d;
+  JsonArray a = d.to<JsonArray>();
+  bool unsent = false;
+  for (auto &x : clQueue) {
+    if (x.sent) continue;
+    unsent = true;
+    JsonObject o = a.add<JsonObject>();
+    o["s"] = x.service; o["t"] = x.task; o["k"] = String(x.kind); o["d"] = x.done; o["a"] = x.at;
+  }
+  clUnsent = unsent;
+  ticksToSave = "";
+  serializeJson(d, ticksToSave);
+  ticksSaveWanted = true;
+  if (storeTaskHandle) xTaskNotifyGive(storeTaskHandle);
+}
+
+// The saved checklist and unsent ticks, at boot (before the storage task owns the card).
+static void loadChecklistFiles() {
+  if (!store) return;
+  File f = store->open(CHECKLIST_FILE, "r");
+  if (f) {
+    size_t n = f.size();
+    if (n > 0 && n <= CL_MAX && (clJson || (clJson = (char *)heap_caps_malloc(CL_MAX, MALLOC_CAP_SPIRAM)))) {
+      clLen = f.read((uint8_t *)clJson, n);
+      JsonDocument filter, d;
+      filter["version"] = true;
+      if (clLen != n || deserializeJson(d, (const char *)clJson, clLen, DeserializationOption::Filter(filter))) clLen = 0;
+      else { clVersion = d["version"] | ""; clChanged = true; }
+    }
+    f.close();
+  }
+  f = store->open(TICKS_FILE, "r");
+  if (f) {
+    JsonDocument d;
+    if (!deserializeJson(d, f))
+      for (JsonObject o : d.as<JsonArray>())
+        clQueue.push_back({++clSeq, o["s"] | "", o["t"] | "", (o["k"] | "t")[0], o["d"] | false, o["a"] | 0L});
+    f.close();
+  }
+  clUnsent = !clQueue.empty();
+  Serial.printf("load: checklist %s, %d ticks to send\n", clLen ? clVersion.c_str() : "none", (int)clQueue.size());
+}
+
 // Saves the config (as changed by the developer menu) to every copy: the card and internal flash.
 static void saveConfig() {
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -569,7 +670,7 @@ static void flushStorage(uint32_t ms) {
   uint32_t t0 = millis();
   for (;;) {
     xSemaphoreTake(lock, portMAX_DELAY);
-    bool pending = planSaveWanted || configSaveWanted || storeBusy;
+    bool pending = planSaveWanted || configSaveWanted || checklistSaveWanted || ticksSaveWanted || storeBusy;
     xSemaphoreGive(lock);
     if (!pending || millis() - t0 > ms) return;
     delay(20);
@@ -1089,6 +1190,96 @@ static volatile bool wifiHold = false;
 
 static void refreshRoster();
 
+// ---------- checklists: server ----------
+
+// Fetches this screen's checklist (fetch task). 204: none. Sent ticks it already reflects stop being shown over it.
+static void fetchChecklist() {
+  clWanted = false;
+  uint32_t t0 = millis();
+  WiFiClientSecure c;
+  int status;
+  if (!serverRequest(c, "GET", "/device/checklist", "", status) || (status != 200 && status != 204)) {
+    c.stop();
+    if (status != 401) clWanted = true;  // tried again shortly
+    Serial.printf("checklist: fetch failed (%d)\n", status);
+    return;
+  }
+  char *buf = status == 200 ? (char *)heap_caps_malloc(CL_MAX, MALLOC_CAP_SPIRAM) : nullptr;
+  size_t n = 0;
+  while (buf && (c.connected() || c.available()) && n < CL_MAX && millis() - t0 < 15000) {
+    int a = c.available();
+    if (a > 0) n += c.read((uint8_t *)buf + n, std::min((size_t)a, CL_MAX - n));
+    else vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  c.stop();
+  JsonDocument filter, d;
+  filter["version"] = true;
+  if (status == 200 && (!buf || deserializeJson(d, (const char *)buf, n, DeserializationOption::Filter(filter)))) {
+    free(buf);
+    clWanted = true;
+    Serial.println("checklist: unreadable, trying again");
+    return;
+  }
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (status == 200 && !clJson) clJson = (char *)heap_caps_malloc(CL_MAX, MALLOC_CAP_SPIRAM);
+  if (status == 200 && clJson) { memcpy(clJson, buf, n); clLen = n; clVersion = d["version"] | ""; }
+  else { clLen = 0; clVersion = ""; }
+  for (size_t i = 0; i < clQueue.size();)
+    if (clQueue[i].sent && (int32_t)(t0 - clQueue[i].sentMs) >= 0) clQueue.erase(clQueue.begin() + i);
+    else i++;
+  clChanged = true;
+  queueChecklistSave();
+  String v = clVersion;
+  xSemaphoreGive(lock);
+  free(buf);
+  Serial.printf("checklist: %s\n", v.length() ? v.c_str() : "none");
+}
+
+// Posts queued ticks and checks, oldest first (events task). False if one couldn't be sent (it stays queued). One the
+// server refuses (gone from the checklist, another station's) is dropped.
+static bool postActions() {
+  // A sent one shows until a checklist fetched after it arrives; without one (the stream is down), for ten minutes.
+  xSemaphoreTake(lock, portMAX_DELAY);
+  for (size_t i = 0; i < clQueue.size();)
+    if (clQueue[i].sent && millis() - clQueue[i].sentMs > 10 * 60000UL) clQueue.erase(clQueue.begin() + i);
+    else i++;
+  xSemaphoreGive(lock);
+  for (int n = 0; n < 4 && clUnsent; n++) {
+    xSemaphoreTake(lock, portMAX_DELAY);
+    ClAction a;
+    bool any = false;
+    for (auto &x : clQueue) if (!x.sent) { a = x; any = true; break; }
+    if (!any) clUnsent = false;
+    xSemaphoreGive(lock);
+    if (!any) return true;
+    JsonDocument r;
+    r["service"] = a.service;
+    r["task"] = a.task;
+    if (a.kind == 't') { r["done"] = a.done; r["at"] = a.at; }
+    else r["reopen"] = a.kind == 'r';
+    String body;
+    serializeJson(r, body);
+    WiFiClientSecure c;
+    int code;
+    bool reached = serverRequest(c, "POST", a.kind == 't' ? "/device/tick" : "/device/check", body, code);
+    c.stop();
+    bool ok = reached && code >= 200 && code < 300;
+    bool refused = reached && code >= 400 && code < 500 && code != 401 && code != 408 && code != 429;
+    Serial.printf("checklist: %c %s %s (%d)\n", a.kind, a.task.c_str(), ok ? "sent" : refused ? "refused" : "FAIL", code);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    for (size_t i = 0; i < clQueue.size(); i++)
+      if (clQueue[i].seq == a.seq) {
+        if (ok) { clQueue[i].sent = true; clQueue[i].sentMs = millis(); }
+        else if (refused) clQueue.erase(clQueue.begin() + i);
+        break;
+      }
+    if (ok || refused) queueTicksSave();
+    xSemaphoreGive(lock);
+    if (!ok && !refused) return false;
+  }
+  return true;
+}
+
 static void fetchTask(void *) {
   uint32_t lastUpdateCheck = 0;
   bool updateChecked = false, tokenChecked = false;
@@ -1119,6 +1310,15 @@ static void fetchTask(void *) {
     }
     if (!tokenChecked) { tokenChecked = true; checkToken(); }
     if (enrolWanted) { enrol(); continue; }
+    // The checklist when /events says it changed; the run sheet when it did, or every poll interval.
+    static uint32_t planAtMs = 0, planWaitMs = 0, clTriedMs = 0;
+    if (clWanted && (!clTriedMs || millis() - clTriedMs > 5000)) { clTriedMs = millis() | 1; fetchChecklist(); }
+    if (!planStale && planAtMs && millis() - planAtMs < planWaitMs) {
+      uint32_t wait = planWaitMs - (millis() - planAtMs);
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(clWanted ? std::min<uint32_t>(wait, 5000) : wait));
+      continue;
+    }
+    planStale = false;
     Plan p;
     time_t fetched = 0;
     String err;
@@ -1143,7 +1343,8 @@ static void fetchTask(void *) {
     Serial.printf("fetch: %s %s\n", ok ? "ok" : "FAIL", err.c_str());
     if (ok) { refreshRoster(); refreshCodes(); }
     // Failures (often a truncated response) retry soon; a version change from the stream wakes it early.
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(!ok ? 5000 : linkState == LINK_UP ? PLAN_POLL_LINKED_MS : PLAN_POLL_MS));
+    planAtMs = millis() | 1;
+    planWaitMs = !ok ? 5000 : linkState == LINK_UP ? PLAN_POLL_LINKED_MS : PLAN_POLL_MS;
   }
 }
 
@@ -1417,8 +1618,17 @@ static void handleEvent(const String &line) {
   applyProgress(d);
   bool stale = sheet.length() && sheet != sheetLoaded;
   if (!stale && fetched) lastOk = fetched;  // our copy is what the server last had from Elvanto
+  // The checklist's version (only an approved screen hears it): another fetches it; "" means there is none now.
+  bool clStale = false;
+  if (d["cl"].is<const char *>()) {
+    String cl = d["cl"].as<const char *>();
+    if (cl != clVersion && !cl.length()) { clLen = 0; clVersion = ""; clChanged = true; queueChecklistSave(); }
+    clStale = cl != clVersion && cl.length();
+  }
   xSemaphoreGive(lock);
-  if (stale && fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
+  if (stale) planStale = true;
+  if (clStale) clWanted = true;
+  if ((stale || clStale) && fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
 }
 
 static void eventsTask(void *) {
@@ -1430,6 +1640,7 @@ static void eventsTask(void *) {
       continue;
     }
     postSwipe();
+    postActions();
     linkState = LINK_TRYING;
     WiFiClientSecure c;
     int code;
@@ -1440,7 +1651,7 @@ static void eventsTask(void *) {
       Serial.printf("events: connect failed (%d), retry in %u s\n", code, retryMs / 1000);
       uint32_t t0 = millis();
       // A swipe or an approval (enrol) wakes it early; otherwise back off.
-      while (millis() - t0 < retryMs && !postPending)
+      while (millis() - t0 < retryMs && !postPending && !clUnsent)
         if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(retryMs))) { retryMs = 500; break; }
       retryMs = min(retryMs * 2, RETRY_MAX_MS);
       continue;
@@ -1449,12 +1660,14 @@ static void eventsTask(void *) {
     retryMs = 1000;
     Serial.printf("events: connected%s (heap %u, largest %u)\n", chunked ? ", chunked" : "", ESP.getFreeHeap(),
                   heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-    uint32_t heard = millis(), postFailedMs = 0, stateAt = millis(), stateWait = STATE_FIRST_MS;
+    uint32_t heard = millis(), postFailedMs = 0, actFailedMs = 0, stateAt = millis(), stateWait = STATE_FIRST_MS;
     String line, size;
     long chunkLeft = chunked ? -1 : LONG_MAX;  // -1: reading a chunk's size line; -2: the CRLF after a chunk
     while (c.connected() || c.available()) {
       if (postPending && (!postFailedMs || millis() - postFailedMs > 1000))
         postFailedMs = postSwipe() ? 0 : (millis() | 1);
+      if (clUnsent && (!actFailedMs || millis() - actFailedMs > 5000))
+        actFailedMs = postActions() ? 0 : (millis() | 1);
       while (c.available()) {
         int ch = c.read();
         if (ch < 0) break;
@@ -1641,6 +1854,7 @@ static void rebuildContent(time_t now) {
 }
 
 static void publishHeader(int next);
+static void drawBadge(LGFX_Sprite &header, time_t now);
 
 static void drawHeader(time_t now, const String &st) {
   int next = headerCur ^ 1;
@@ -1726,6 +1940,7 @@ static void drawHeader(time_t now, const String &st) {
   header.drawRect(pxl + 8, pyt, 22, 10, C_DIM);            // paper in
   header.fillRoundRect(pxl, pyt + 10, 38, 18, 4, C_DIM);   // body
   header.fillRect(pxl + 8, pyt + 22, 22, 14, C_TEXT);      // paper out
+  drawBadge(header, now);
   header.drawFastHLine(0, HEADER_H - 1, W, C_RULE);
   publishHeader(next);
 }
@@ -2131,7 +2346,7 @@ static int updateScroll(float dt) {
       else if (dx > 20 && dx > 2 * dy) {
         g = SWIPE;
         int i = itemAt((int)scrollY + sy - HEADER_H);
-        dragItem = !rosterMode && sy >= HEADER_H && i >= 0 && !plan.items[i].heading ? i : -1;
+        dragItem = !rosterMode && !checklistMode && sy >= HEADER_H && i >= 0 && !plan.items[i].heading ? i : -1;
       }
     }
     if (g == SCROLL) {
@@ -2665,6 +2880,440 @@ static void pageRoster(int d) {
   drawRoster();
 }
 
+// ---------- checklists: screen ----------
+// The checklist screen opens from the header's badge ("3 left"; amber when a task is due within CL_SOON_S, red
+// when one is overdue), and by itself when the screen is left alone in the before or after phase (clWantsScreen).
+// Tap a box to tick (again to undo); tap a task with a hint or guide for its detail sheet. The Director's screen
+// shows the tasks to check (Check, Reopen), each other station's outstanding tasks (tickable), then its own.
+
+struct ClTask { String id, title, hint, guide, by, reopened; bool before = true, needsCheck = false; time_t due = 0; char st = 'o'; };
+struct ClOpen { String id, title; bool before = true; time_t due = 0; };
+struct ClStation { String name; int done = 0, total = 0; std::vector<ClOpen> open; };
+struct ClCheck { String id, title, station, by; };
+struct Checklist {
+  String service, station;
+  bool overview = false;
+  time_t start = 0;
+  std::vector<ClTask> tasks;
+  std::vector<ClStation> stations;
+  std::vector<ClCheck> check;
+};
+static Checklist cl;               // UI loop only
+static bool haveChecklist = false;
+static std::vector<ClAction> clShown;  // clQueue as of the last draw: what this screen has ticked but the server not yet shown
+static const long CL_SOON_S = 10 * 60, CL_BEFORE_S = 90 * 60;
+static const Btn B_BADGE{W - 150, 100, 134, 30};  // in the header
+
+static void parseChecklist() {
+  cl = Checklist();
+  JsonDocument d;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  DeserializationError e = clLen ? deserializeJson(d, (const char *)clJson, clLen) : DeserializationError::EmptyInput;
+  xSemaphoreGive(lock);
+  haveChecklist = !e;
+  if (e) return;
+  cl.service = d["service"] | "";
+  cl.station = d["station"] | "";
+  cl.overview = String(d["kind"] | "") == "overview";
+  cl.start = d["start"] | 0L;
+  for (JsonObject o : d["tasks"].as<JsonArray>()) {
+    ClTask t;
+    t.id = o["id"] | ""; t.title = o["t"] | ""; t.hint = o["h"] | ""; t.guide = o["g"] | "";
+    t.by = o["by"] | ""; t.reopened = o["re"] | "";
+    t.before = String(o["ph"] | "b") == "b";
+    t.needsCheck = o["chk"] | false;
+    t.due = o["due"] | 0L;
+    t.st = (o["st"] | "o")[0];
+    cl.tasks.push_back(t);
+  }
+  for (JsonObject o : d["stations"].as<JsonArray>()) {
+    ClStation st;
+    st.name = o["name"] | ""; st.done = o["done"] | 0; st.total = o["total"] | 0;
+    for (JsonObject x : o["open"].as<JsonArray>())
+      st.open.push_back({x["id"] | "", x["t"] | "", String(x["ph"] | "b") == "b", x["due"] | 0L});
+    cl.stations.push_back(st);
+  }
+  for (JsonObject o : d["check"].as<JsonArray>())
+    cl.check.push_back({o["id"] | "", o["t"] | "", o["station"] | "", o["by"] | ""});
+}
+
+static void snapshotQueue() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  clShown = clQueue;
+  xSemaphoreGive(lock);
+}
+
+// A task as this screen shows it: the server's state, unless it has been ticked or reopened here since.
+static bool clDone(const String &id, char server) {
+  bool done = server != 'o';
+  for (auto &a : clShown)
+    if (a.task == id && a.service == cl.service) {
+      if (a.kind == 't') done = a.done;
+      else if (a.kind == 'r') done = false;
+    }
+  return done;
+}
+
+// Whether a task to check has been checked or reopened here already.
+static bool clHandled(const String &id) {
+  for (auto &a : clShown)
+    if (a.task == id && a.service == cl.service && (a.kind == 'c' || a.kind == 'r')) return true;
+  return false;
+}
+
+// What's left: this screen's open tasks, and on the Director's, the tasks to check. Late: one of them (or, on the
+// Director's, any station's) is overdue; soon: one is due within CL_SOON_S.
+static int clLeft(time_t now, bool &late, bool &soon) {
+  late = soon = false;
+  int left = 0;
+  auto due = [&](time_t t) { if (!t) return; if (now > t) late = true; else if (t - now < CL_SOON_S) soon = true; };
+  for (auto &t : cl.tasks)
+    if (!clDone(t.id, t.st)) { left++; due(t.due); }
+  if (cl.overview) {
+    for (auto &c : cl.check) if (!clHandled(c.id)) left++;
+    for (auto &st : cl.stations)
+      for (auto &o : st.open) if (!clDone(o.id, 'o')) due(o.due);
+  }
+  return left;
+}
+
+// The last item of the run sheet is swiped done (for this checklist's service).
+static bool serviceOver() {
+  return cl.service == plan.service && doneIdx >= 0 && liveIndex(doneIdx) < 0;
+}
+
+// Where this screen goes when left alone: the checklist from CL_BEFORE_S before the start until the start while
+// it has before-tasks open, and once the service is over while it has after-tasks open; else the run sheet.
+static bool clWantsScreen(time_t now) {
+  if (!haveChecklist || time(nullptr) < 1700000000) return false;
+  bool before = now >= cl.start - CL_BEFORE_S && now < cl.start, after = serviceOver();
+  if (!before && !after) return false;
+  for (auto &t : cl.tasks)
+    if (t.before == before && !clDone(t.id, t.st)) return true;
+  if (!cl.overview) return false;
+  for (auto &c : cl.check) if (!clHandled(c.id)) return true;
+  for (auto &st : cl.stations)
+    for (auto &o : st.open) if (o.before == before && !clDone(o.id, 'o')) return true;
+  return false;
+}
+
+static void clQueueAction(char kind, const String &task, bool done) {
+  time_t now = time(nullptr);
+  xSemaphoreTake(lock, portMAX_DELAY);
+  // Ticked and unticked again before either was sent: neither need go.
+  bool cancelled = false;
+  if (kind == 't')
+    for (size_t i = 0; i < clQueue.size(); i++)
+      if (!clQueue[i].sent && clQueue[i].kind == 't' && clQueue[i].task == task && clQueue[i].service == cl.service) {
+        cancelled = clQueue[i].done != done;
+        clQueue.erase(clQueue.begin() + i);
+        break;
+      }
+  if (!cancelled) clQueue.push_back({++clSeq, cl.service, task, kind, done, now > 1700000000 ? (long)now : 0L});
+  queueTicksSave();
+  xSemaphoreGive(lock);
+  if (eventsTaskHandle) xTaskNotifyGive(eventsTaskHandle);
+  Serial.printf("checklist: %c %s%s\n", kind, task.c_str(), kind == 't' ? (done ? " done" : " open") : "");
+}
+
+enum ClHitKind : uint8_t { CH_TICK, CH_DETAIL, CH_CHECK, CH_REOPEN, CH_CLOSE, CH_BACK };
+struct ClHit { int x0, y0, x1, y1; ClHitKind kind; String task; bool done; };
+static std::vector<ClHit> clHits;
+static String clDetail;  // the task whose detail sheet is up ("" for the list)
+static uint32_t clIdleMs = 0;
+static float savedClScroll = 0;  // the list's scroll while a detail sheet is up
+static Btn clClose{20, 0, W - 40, 62};
+
+static void tickBox(LGFX_Sprite &s, int x, int y, bool done) {
+  if (done) {
+    s.fillRoundRect(x, y, 40, 40, 8, C_OK);
+    for (int k = -2; k <= 2; k++) {
+      s.drawLine(x + 9, y + 21 + k, x + 17, y + 29 + k, C_BG);
+      s.drawLine(x + 17, y + 29 + k, x + 31, y + 12 + k, C_BG);
+    }
+  } else {
+    s.fillRoundRect(x, y, 40, 40, 8, C_DIM);
+    s.fillRoundRect(x + 3, y + 3, 34, 34, 6, C_BG);
+  }
+}
+
+static void band(LGFX_Sprite *s, int y, const String &title, const String &right) {
+  if (!s) return;
+  s->fillRect(0, y, W, 46, C_HEADING);
+  s->setFont(&fonts::FreeSans9pt7b);
+  s->setTextColor(C_ACCENT);
+  String t = title; t.toUpperCase();
+  s->drawString(t, 16, y + 15);
+  if (right.length()) {
+    s->setTextColor(C_DIM);
+    s->setTextDatum(textdatum_t::top_right);
+    s->drawString(right, W - 16, y + 15);
+    s->setTextDatum(textdatum_t::top_left);
+  }
+}
+
+// One task: its box, title and a line of notes. Returns the row's height.
+static int clRow(LGFX_Sprite *s, int y, const String &id, const String &title, bool done, time_t due, const String &note,
+                 uint8_t noteColor, bool more, time_t now) {
+  const auto *fTitle = &fonts::FreeSans12pt7b, *fSmall = &fonts::FreeSans9pt7b;
+  const int tx = 76, tw = W - tx - (more ? 44 : 16);
+  auto lines = wrap(title, fTitle, tw);
+  String when = due ? "by " + fmtTime(due, true) : String();
+  bool notes = when.length() || note.length();
+  int h = max(68, 14 + (int)lines.size() * 30 + (notes ? 24 : 0) + 12);
+  if (s) {
+    tickBox(*s, 20, y + 14, done);
+    int ty = y + 16;
+    s->setFont(fTitle);
+    s->setTextColor(done ? C_FAINT : C_TEXT);
+    for (auto &l : lines) { s->drawString(l, tx, ty); ty += 30; }
+    s->setFont(fSmall);
+    int nx = tx;
+    if (when.length()) {
+      s->setTextColor(done ? C_FAINT : now > due ? C_ERR : due - now < CL_SOON_S ? C_WARN : C_DIM);
+      s->drawString(when, nx, ty + 2);
+      meas.setFont(fSmall);
+      nx += meas.textWidth(when) + 14;
+    }
+    if (note.length()) { s->setTextColor(noteColor); s->drawString(note, nx, ty + 2); }
+    if (more) s->fillTriangle(W - 30, y + h / 2 - 9, W - 30, y + h / 2 + 9, W - 20, y + h / 2, C_DIM);
+    s->drawFastHLine(16, y + h - 1, W - 32, C_RULE);
+    clHits.push_back({0, y, tx - 4, y + h, CH_TICK, id, done});
+    if (more) clHits.push_back({tx - 4, y, W, y + h, CH_DETAIL, id, done});
+  }
+  return h;
+}
+
+static int ownTasks(LGFX_Sprite *s, int y, bool before, time_t now) {
+  int n = 0, done = 0;
+  for (auto &t : cl.tasks) if (t.before == before) { n++; if (clDone(t.id, t.st)) done++; }
+  if (!n) return y;
+  band(s, y, before ? (cl.overview ? "Your tasks before" : "Before the service") : (cl.overview ? "Your tasks after" : "After the service"),
+       String(done) + " of " + n);
+  y += 46;
+  for (auto &t : cl.tasks) {
+    if (t.before != before) continue;
+    bool d = clDone(t.id, t.st);
+    String note;
+    uint8_t color = C_DIM;
+    if (!d && t.reopened.length()) { note = "Reopened by " + t.reopened; color = C_WARN; }
+    else if (d && t.by.length()) note = (t.st == 'c' ? "Checked, done by " : "Done by ") + t.by;
+    else if (t.needsCheck) note = "Director checks";
+    y += clRow(s, y, t.id, t.title, d, t.due, note, color, t.hint.length() || t.guide.length(), now);
+  }
+  return y;
+}
+
+// One pass to measure (s == nullptr), another to draw.
+static int checklistLayout(LGFX_Sprite *s, time_t now) {
+  clHits.clear();
+  int y = 0;
+  if (s) {
+    s->setFont(&fonts::FreeSansBold18pt7b);
+    s->setTextColor(C_TEXT);
+    s->drawString(cl.station, 20, 20);
+    bool late, soon;
+    int left = clLeft(now, late, soon);
+    s->setFont(&fonts::FreeSans12pt7b);
+    s->setTextColor(left ? (late ? C_ERR : soon ? C_WARN : C_ACCENT) : C_OK);
+    String sub = left ? String(left) + " left" : String("All done");
+    if (cl.start) sub += "   -   service " + fmtTime(cl.start, true);
+    s->drawString(sub, 20, 62);
+  }
+  y = 100;
+  if (cl.overview) {
+    int pending = 0;
+    for (auto &c : cl.check) if (!clHandled(c.id)) pending++;
+    if (pending) {
+      band(s, y, "To check", String(pending));
+      y += 46;
+      const Btn ok{W - 212, 0, 96, 48}, re{W - 108, 0, 92, 48};
+      for (auto &c : cl.check) {
+        if (clHandled(c.id)) continue;
+        auto lines = wrap(c.title, &fonts::FreeSans12pt7b, ok.x - 36);
+        int h = max(76, 14 + (int)lines.size() * 30 + 24 + 12);
+        if (s) {
+          int ty = y + 14;
+          s->setFont(&fonts::FreeSans12pt7b);
+          s->setTextColor(C_TEXT);
+          for (auto &l : lines) { s->drawString(l, 20, ty); ty += 30; }
+          s->setFont(&fonts::FreeSans9pt7b);
+          s->setTextColor(C_DIM);
+          s->drawString(c.station + (c.by.length() && c.by != c.station ? " - done by " + c.by : String()), 20, ty + 2);
+          Btn a = ok, b = re;
+          a.y = b.y = y + (h - 48) / 2;
+          button(*s, a, "Check", C_OK, C_BG, &fonts::FreeSansBold9pt7b);
+          button(*s, b, "Reopen", C_HEADING, C_TEXT, &fonts::FreeSansBold9pt7b);
+          s->setTextDatum(textdatum_t::top_left);
+          s->drawFastHLine(16, y + h - 1, W - 32, C_RULE);
+          clHits.push_back({a.x, y, a.x + a.w, y + h, CH_CHECK, c.id, true});
+          clHits.push_back({b.x, y, W, y + h, CH_REOPEN, c.id, true});
+        }
+        y += h;
+      }
+    }
+    for (auto &st : cl.stations) {
+      band(s, y, st.name, String(st.done) + " of " + st.total);
+      y += 46;
+      if (s) {
+        s->fillRect(0, y, W, 6, C_RULE);
+        if (st.total) s->fillRect(0, y, W * st.done / st.total, 6, st.done == st.total ? C_OK : C_ACCENT);
+      }
+      y += 6;
+      if (st.open.empty()) {
+        if (s) {
+          s->setFont(&fonts::FreeSans9pt7b);
+          s->setTextColor(C_OK);
+          s->drawString("All done", 76, y + 16);
+        }
+        y += 50;
+      }
+      for (auto &o : st.open)
+        y += clRow(s, y, o.id, o.title, clDone(o.id, 'o'), o.due, o.before ? "" : "after", C_DIM, false, now);
+    }
+  }
+  y = ownTasks(s, y, true, now);
+  y = ownTasks(s, y, false, now);
+  clClose.y = y + 24;
+  if (s) {
+    button(*s, clClose, "Close", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+    s->setTextDatum(textdatum_t::top_left);
+    clHits.push_back({clClose.x, clClose.y, clClose.x + clClose.w, clClose.y + clClose.h, CH_CLOSE, "", false});
+  }
+  return clClose.y + clClose.h + 24;
+}
+
+// A task's detail sheet: its title, hint, and a QR code of its guide.
+static int detailLayout(LGFX_Sprite *s, time_t now) {
+  clHits.clear();
+  const ClTask *t = nullptr;
+  for (auto &x : cl.tasks) if (x.id == clDetail) t = &x;
+  if (!t) return 0;
+  bool done = clDone(t->id, t->st);
+  int y = 20;
+  for (auto &l : wrap(t->title, &fonts::FreeSansBold18pt7b, W - 40)) {
+    if (s) { s->setFont(&fonts::FreeSansBold18pt7b); s->setTextColor(C_TEXT); s->drawString(l, 20, y); }
+    y += 42;
+  }
+  if (t->due && s) {
+    s->setFont(&fonts::FreeSans12pt7b);
+    s->setTextColor(done ? C_DIM : now > t->due ? C_ERR : t->due - now < CL_SOON_S ? C_WARN : C_ACCENT);
+    s->drawString("By " + fmtTime(t->due, true) + (t->before ? ", before the service" : ""), 20, y);
+  }
+  if (t->due) y += 40;
+  y += 10;
+  for (auto &l : wrap(t->hint, &fonts::FreeSans12pt7b, W - 40)) {
+    if (s) { s->setFont(&fonts::FreeSans12pt7b); s->setTextColor(C_TEXT); s->drawString(l, 20, y); }
+    y += 30;
+  }
+  if (t->guide.length()) {
+    static uint8_t modules[512];
+    QRCode qr;
+    bool made = false;
+    for (uint8_t v = 3; v <= 10 && !made; v++)
+      made = lgfx_qrcode_getBufferSize(v) <= sizeof modules && lgfx_qrcode_initText(&qr, modules, v, ECC_MEDIUM, t->guide.c_str()) == 0;
+    if (made) {
+      y += 20;
+      const int quiet = 4, side = 260;
+      int scale = side / (qr.size + 2 * quiet), px = scale * (qr.size + 2 * quiet), x0 = (W - px) / 2;
+      if (s) {
+        s->fillRect(x0, y, px, px, C_TEXT);
+        for (int my = 0; my < qr.size; my++)
+          for (int mx = 0; mx < qr.size; mx++)
+            if (lgfx_qrcode_getModule(&qr, mx, my)) s->fillRect(x0 + (quiet + mx) * scale, y + (quiet + my) * scale, scale, scale, C_BG);
+        s->setFont(&fonts::FreeSans9pt7b);
+        s->setTextColor(C_DIM);
+        s->setTextDatum(textdatum_t::top_center);
+        s->drawString("Scan for the guide", W / 2, y + px + 10);
+        s->setTextDatum(textdatum_t::top_left);
+      }
+      y += px + 40;
+    }
+  }
+  Btn back{20, y + 24, 210, 62}, tick{250, y + 24, 210, 62};
+  if (s) {
+    button(*s, back, "Back", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+    button(*s, tick, done ? "Not done" : "Done", done ? C_HEADING : C_OK, done ? C_TEXT : C_BG, &fonts::FreeSansBold12pt7b);
+    s->setTextDatum(textdatum_t::top_left);
+    clHits.push_back({back.x, back.y, back.x + back.w, back.y + back.h, CH_BACK, "", false});
+    clHits.push_back({tick.x, tick.y, tick.x + tick.w, tick.y + tick.h, CH_TICK, t->id, done});
+  }
+  return back.y + back.h + 24;
+}
+
+static uint32_t clDrawnMs = 0;
+static void drawChecklist() {
+  time_t now = time(nullptr);
+  clDrawnMs = millis();
+  snapshotQueue();
+  if (clDetail.length() && !detailLayout(nullptr, now)) clDetail = "";  // gone from the checklist
+  int h = max(clDetail.length() ? detailLayout(nullptr, now) : checklistLayout(nullptr, now), VIEW_H);
+  LGFX_Sprite &s = newContent(h);
+  if (clDetail.length()) detailLayout(&s, now);
+  else checklistLayout(&s, now);
+  s.setTextDatum(textdatum_t::top_left);
+  publishContent(contentCur ^ 1, s.height());
+}
+
+static void openChecklist() {
+  checklistMode = true;
+  clIdleMs = millis();
+  clDetail = "";
+  savedScroll = scrollY;
+  scrollY = 0;
+  velocity = 0;
+  drawChecklist();
+}
+
+static void closeChecklist(time_t now) {
+  checklistMode = false;
+  clDetail = "";
+  scrollY = savedScroll;
+  rebuildContent(now);
+}
+
+// The header's checklist button: a box and what's left, lit while the checklist is up.
+static void drawBadge(LGFX_Sprite &header, time_t now) {
+  if (!haveChecklist) return;
+  snapshotQueue();
+  bool late, soon;
+  int left = clLeft(now, late, soon);
+  const Btn &b = B_BADGE;
+  uint8_t bg = checklistMode ? C_ACCENT : !left ? C_HEADING : late ? C_ERR : soon ? C_WARN : C_HEADING;
+  uint8_t fg = checklistMode || (left && (late || soon)) ? C_BG : !left ? C_OK : C_TEXT;
+  header.fillRoundRect(b.x, b.y, b.w, b.h, 8, bg);
+  header.drawRoundRect(b.x + 10, b.y + 7, 16, 16, 3, fg);
+  if (!left) {
+    header.drawLine(b.x + 13, b.y + 15, b.x + 17, b.y + 19, fg);
+    header.drawLine(b.x + 17, b.y + 19, b.x + 23, b.y + 11, fg);
+  }
+  header.setFont(&fonts::FreeSansBold9pt7b);
+  header.setTextColor(fg);
+  header.setTextDatum(textdatum_t::middle_left);
+  header.drawString(left ? String(left) + " left" : String("All done"), b.x + 36, b.y + b.h / 2);
+  header.setTextDatum(textdatum_t::top_left);
+}
+
+// A tap at content y. Returns true to close the checklist.
+static bool checklistTap(int x, int cy) {
+  for (auto &hit : clHits) {
+    if (x < hit.x0 || x >= hit.x1 || cy < hit.y0 || cy >= hit.y1) continue;
+    switch (hit.kind) {
+      case CH_CLOSE: return true;
+      case CH_BACK: clDetail = ""; break;
+      case CH_DETAIL: clDetail = hit.task; savedClScroll = scrollY; scrollY = 0; break;
+      case CH_TICK: clQueueAction('t', hit.task, !hit.done); break;
+      case CH_CHECK: clQueueAction('c', hit.task, true); break;
+      case CH_REOPEN: clQueueAction('r', hit.task, false); break;
+    }
+    if (hit.kind == CH_BACK) scrollY = savedClScroll;
+    velocity = 0;
+    drawChecklist();
+    return false;
+  }
+  return false;
+}
+
 // ---------- main ----------
 
 void setup() {
@@ -2704,6 +3353,7 @@ void setup() {
     rebuildContent(time(nullptr));
     Serial.printf("load: %d items\n", (int)plan.items.size());
   }
+  loadChecklistFiles();
   drawHeader(time(nullptr), cached ? status : "");
 
   // From here on the card is used only by the storage task (core 0). It tests the card first, and
@@ -3433,6 +4083,8 @@ void loop() {
     doneId = serverDone;
   }
   st = status;
+  bool clReparse = clChanged;
+  clChanged = false;
   // Enrolment's page stands in for the run sheet until the screen is approved (the developer menu still opens
   // over it, for changing the WiFi).
   static Enrol enrolNow;
@@ -3446,6 +4098,12 @@ void loop() {
   }
   xSemaphoreGive(lock);
   if (haveContent && doneIndex() != doneIdx) rebuild = true;
+  static bool clRedraw = false;
+  if (clReparse) {
+    parseChecklist();
+    lastHeaderMs = 0;
+    clRedraw = checklistMode;
+  }
 
   if (enrolNow.active && !devMode && !enrolDrawn) { drawEnrol(enrolNow); enrolDrawn = true; }
 
@@ -3460,7 +4118,7 @@ void loop() {
   static bool identifying = false;
   if (identifyWanted) {
     identifyWanted = false;
-    if (!printMode && !rosterMode && !devMode && !enrolNow.active) {
+    if (!printMode && !rosterMode && !checklistMode && !devMode && !enrolNow.active) {
       identifying = true;
       savedScroll = scrollY;
       scrollY = 0;
@@ -3468,7 +4126,7 @@ void loop() {
       drawIdentify();
     }
   }
-  bool overlay = printMode || rosterMode || devMode || enrolNow.active || identifying;
+  bool overlay = printMode || rosterMode || checklistMode || devMode || enrolNow.active || identifying;
   if (overlay && rebuild) { rebuildLater = true; rebuild = false; }
   if (!overlay && (rebuild || rebuildLater || !haveContent)) {
     rebuildContent(now);
@@ -3477,10 +4135,11 @@ void loop() {
     lastHeaderMs = 0;
   }
 
-  static bool headerRoster = false;  // the people icon is lit while the roster is up
-  if (ms - lastHeaderMs > 1000 || headerRoster != rosterMode) {
+  static bool headerRoster = false, headerChecklist = false;  // the people icon and badge are lit while theirs is up
+  if (ms - lastHeaderMs > 1000 || headerRoster != rosterMode || headerChecklist != checklistMode) {
     lastHeaderMs = ms;
     headerRoster = rosterMode;
+    headerChecklist = checklistMode;
     drawHeader(now, st);
   }
 
@@ -3503,7 +4162,7 @@ void loop() {
   bool onClock = touchDown && touchPortraitX(touchY) >= W - 130 && H - 1 - touchX < 60;
   if (!onClock) { holdStart = 0; holdFired = false; }
   else if (!holdStart) holdStart = ms | 1;
-  else if (!holdFired && ms - holdStart > 3000 && !devMode && !printMode && !rosterMode) { holdFired = true; openDev(); }
+  else if (!holdFired && ms - holdStart > 3000 && !devMode && !printMode && !rosterMode && !checklistMode) { holdFired = true; openDev(); }
 
   if (devMode) {
     bool close = tap && ty >= HEADER_H && devTap(tx, ty - HEADER_H);
@@ -3540,6 +4199,20 @@ void loop() {
     } else if (tap && ty >= HEADER_H && B_PREV.hit(tx, cy)) pageRoster(-1);
     else if (tap && ty >= HEADER_H && B_NEXT.hit(tx, cy)) pageRoster(1);
     else if (swiped >= 0) pageRoster(swipeDx < 0 ? 1 : -1);
+  } else if (checklistMode) {
+    // Taps in content coordinates (it scrolls). Left alone, it goes back to the run sheet unless this is the
+    // checklist's time (clWantsScreen); a change from the server, and each minute (due times), redraw it.
+    int cy = ty - HEADER_H + (int)scrollY;
+    updateScroll(dt);
+    if (touchDown) clIdleMs = ms;
+    bool close = !haveChecklist || enrolNow.active || (tap && ty < HEADER_H && B_BADGE.hit(tx, ty));
+    if (!close && tap && ty >= HEADER_H) close = checklistTap(tx, cy);
+    else if (!close && !touchDown && velocity == 0 && (clRedraw || ms - clDrawnMs > 60000)) drawChecklist();
+    clRedraw = false;
+    if (close || (ms - clIdleMs > RETURN_IDLE_MS && !clWantsScreen(now))) {
+      closeChecklist(now);
+      rebuildLater = false;
+    }
   } else if (enrolNow.active) {
     // Nothing to tap: approving happens on a phone.
   } else if (identifying) {
@@ -3550,11 +4223,13 @@ void loop() {
       rebuildLater = false;
     }
   } else {
-    if (tap && ty < HEADER_H && tx >= W - 74) openPrint();
+    if (tap && haveChecklist && B_BADGE.hit(tx, ty)) openChecklist();
+    else if (ms - lastTouchMs >= RETURN_IDLE_MS && !touchDown && velocity == 0 && clWantsScreen(now)) openChecklist();
+    else if (tap && ty < HEADER_H && tx >= W - 74) openPrint();
     else if (tap && ty < HEADER_H && tx >= W - 134) openRoster();
     else swipeItem(updateScroll(dt), now);
   }
-  if (printMode || rosterMode || devMode || enrolNow.active || identifying) lastTouchMs = ms;  // counts as in use; don't move the list under it
+  if (printMode || rosterMode || checklistMode || devMode || enrolNow.active || identifying) lastTouchMs = ms;  // counts as in use; don't move the list under it
   else updateFollow(ms, dt);
   publishScroll();
 
