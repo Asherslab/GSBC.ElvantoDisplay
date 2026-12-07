@@ -59,7 +59,7 @@ public sealed class DeviceAuthentication(
 /// When each screen was last heard from, for the fleet page. Held in memory and written to the database at most once a
 /// minute per screen, so a screen's every request (and its five-second polls during a service) costs no write.
 /// </summary>
-public sealed class DeviceSeen(IServiceScopeFactory scopes, ILogger<DeviceSeen> log)
+public sealed class DeviceSeen(IServiceScopeFactory scopes, FleetSignal signal, ILogger<DeviceSeen> log)
 {
     static readonly TimeSpan WriteEvery = TimeSpan.FromMinutes(1);
     readonly ConcurrentDictionary<Guid, DateTimeOffset> _written = new();
@@ -77,6 +77,7 @@ public sealed class DeviceSeen(IServiceScopeFactory scopes, ILogger<DeviceSeen> 
                 using IServiceScope scope = scopes.CreateScope();
                 DeskDbContext db = scope.ServiceProvider.GetRequiredService<DeskDbContext>();
                 await db.Devices.Where(d => d.Id == device).ExecuteUpdateAsync(s => s.SetProperty(d => d.LastSeenAt, now));
+                signal.Signal();
             }
             catch (Exception e)
             {

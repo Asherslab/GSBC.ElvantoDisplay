@@ -199,6 +199,49 @@ public sealed class DeskTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.Equal(HttpStatusCode.Unauthorized, (await desk.Client().PostAsJsonAsync("/device/state", report)).StatusCode);
     }
 
+    [Fact]
+    public async Task A_command_goes_down_the_screens_stream_and_is_acknowledged()
+    {
+        HttpClient admin = await desk.SignedInAsync(Fleet);
+        string token = await EnrolAndApprove(admin, "aa:bb:cc:00:00:05", "Command screen");
+        Guid id = (await (await admin.GetAsync("/api/fleet")).JsonAsync<FleetView>()).Devices.Single(d => d.Mac == "AA:BB:CC:00:00:05").Id;
+
+        (await Post(admin, "/api/fleet/command", new CommandRequest([id], ScreenCommands.Channel, "beta"))).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.BadRequest, (await Post(admin, "/api/fleet/command", new CommandRequest([id], ScreenCommands.Channel, "nightly"))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Post(admin, "/api/fleet/command", new CommandRequest([id], "format-card", null))).StatusCode);
+
+        // The first line on the stream is the state, carrying the command.
+        var events = new HttpRequestMessage(HttpMethod.Get, "/events");
+        events.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using HttpResponseMessage stream = await desk.Client().SendAsync(events, HttpCompletionOption.ResponseHeadersRead);
+        using var reader = new StreamReader(await stream.Content.ReadAsStreamAsync());
+        string line = (await reader.ReadLineAsync())!;
+        Assert.StartsWith("data: ", line);
+        JsonElement state = JsonDocument.Parse(line["data: ".Length..]).RootElement;
+        Assert.True(state.TryGetProperty("service", out _));   // still the state an older screen reads
+        JsonElement command = Assert.Single(state.GetProperty("cmds").EnumerateArray());
+        Assert.Equal(("channel", "beta"), (command.GetProperty("cmd").GetString(), command.GetProperty("arg").GetString()));
+
+        DeviceView sent = (await (await admin.GetAsync("/api/fleet")).JsonAsync<FleetView>()).Devices.Single(d => d.Id == id);
+        Assert.Equal(("beta", "sent"), (sent.Channel, sent.LastCommand!.Status));
+
+        var ack = new HttpRequestMessage(HttpMethod.Post, "/device/ack")
+        {
+            Content = JsonContent.Create(new { id = command.GetProperty("id").GetGuid(), ok = true, result = "Updates: beta" }),
+        };
+        ack.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        Assert.Equal(HttpStatusCode.NoContent, (await desk.Client().SendAsync(ack)).StatusCode);
+
+        DeviceView done = (await (await admin.GetAsync("/api/fleet")).JsonAsync<FleetView>()).Devices.Single(d => d.Id == id);
+        Assert.Equal(("done", "Updates: beta"), (done.LastCommand!.Status, done.LastCommand.Result));
+
+        // Another screen can't acknowledge it.
+        string other = await EnrolAndApprove(admin, "aa:bb:cc:00:00:06", "Other screen");
+        var foreign = new HttpRequestMessage(HttpMethod.Post, "/device/ack") { Content = JsonContent.Create(new { id = done.LastCommand.Id, ok = false }) };
+        foreign.Headers.Authorization = new AuthenticationHeaderValue("Bearer", other);
+        Assert.Equal(HttpStatusCode.NotFound, (await desk.Client().SendAsync(foreign)).StatusCode);
+    }
+
     // --- Helpers ---------------------------------------------------------------------------------------------------------
 
     static async Task<JsonElement> Enrol(HttpClient screen, string mac) =>
