@@ -36,7 +36,25 @@
                 @foreach (DeviceView d in _fleet.Devices)
                 {
                     StationView? st = Station(d.StationId);
-                    if (_editing == d.Id)
+                    if (_wifiFor == d.Id)
+                    {
+                        <div class="row fleet-edit">
+                            <div class="field">
+                                <label for="wifi-ssid">Network</label>
+                                <input id="wifi-ssid" @bind="_wifiSsid" @bind:event="oninput" maxlength="32" autocomplete="off" spellcheck="false" />
+                            </div>
+                            <div class="field">
+                                <label for="wifi-pass">Password</label>
+                                <input id="wifi-pass" type="password" @bind="_wifiPass" @bind:event="oninput" maxlength="63" autocomplete="off" />
+                            </div>
+                            <div class="actions">
+                                <button class="btn quiet" @onclick="() => { _wifiFor = null; _wifiPass = null; }">Cancel</button>
+                                <button class="btn primary" @onclick="() => WifiAsync(d)" disabled="@(_busy || string.IsNullOrWhiteSpace(_wifiSsid))">Move</button>
+                            </div>
+                            <p class="lede span-all">@d.Name tries the network and keeps it only if the server answers through it; otherwise it goes back to the one it's on. It drops off for up to a minute either way.</p>
+                        </div>
+                    }
+                    else if (_editing == d.Id)
                     {
                         <div class="row fleet-edit">
                             <div class="field">
@@ -129,6 +147,10 @@
                                                 title="Shows its name full-screen for 30 seconds">Identify</button>
                                         <button class="btn quiet" @onclick="() => { _restarting = d.Id; _confirming = null; }">Restart</button>
                                     }
+                                    @if (!d.Revoked)
+                                    {
+                                        <button class="btn quiet" @onclick="() => { _wifiFor = d.Id; _wifiSsid = d.State?.Ssid; _wifiPass = null; _editing = null; }">WiFi</button>
+                                    }
                                     <button class="btn quiet" @onclick="() => Edit(d)">Edit</button>
                                     <button class="btn quiet" @onclick="() => { _confirming = d.Id; _restarting = null; }">@(d.Revoked ? "Remove" : "Revoke")</button>
                                 }
@@ -210,7 +232,8 @@
     FirmwareView? _firmware;
     bool _updatingAll;
     string? _problem, _code, _editName;
-    Guid? _editing, _confirming, _restarting;
+    Guid? _editing, _confirming, _restarting, _wifiFor;
+    string? _wifiSsid, _wifiPass;
     string _editStation = "", _editChannel = "stable";
     bool _busy;
     IJSObjectReference? _module, _stream;
@@ -291,6 +314,21 @@
         await LoadAsync();
     }
 
+    async Task WifiAsync(DeviceView d)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/fleet/wifi", new WifiRequest(d.Id, _wifiSsid ?? "", _wifiPass));
+        _busy = false;
+        if (!r.Ok)
+        {
+            Snackbar.Add(r.Problem!, Severity.Error);
+            return;
+        }
+        _wifiFor = null;
+        _wifiPass = null;
+        await LoadAsync();
+    }
+
     // A command is worth a line for a day; after that the screen's report says all there is.
     static bool Recent(CommandView c) => DateTimeOffset.UtcNow - c.CreatedAt < TimeSpan.FromDays(1);
 
@@ -302,6 +340,7 @@
             ScreenCommands.Restart => "Restart",
             ScreenCommands.Channel => $"Updates set to {c.Arg}",
             ScreenCommands.Update => "Update now",
+            ScreenCommands.Wifi => $"Move to WiFi {c.Arg}",
             _ => c.Kind,
         };
         string when = When.Ago(c.DoneAt ?? c.CreatedAt, DateTimeOffset.UtcNow);

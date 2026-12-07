@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using GSBC.ElvantoDisplay.Contracts;
 using GSBC.ElvantoDisplay.Server.Data;
@@ -28,7 +29,7 @@ public static class DeviceCommands
 
         fleet.MapPost("/command", async (CommandRequest request, HttpContext http, DeskDbContext db, FleetSignal signal, ILogger<DeviceCommand> log) =>
         {
-            if (!ScreenCommands.All.Contains(request.Kind))
+            if (!ScreenCommands.All.Contains(request.Kind))   // wifi has its own endpoint
                 return Results.Json(new Problem("That isn't something a screen can be asked to do."), statusCode: StatusCodes.Status400BadRequest);
             if (request.Kind == ScreenCommands.Channel && !ScreenCommands.Channels.Contains(request.Arg))
                 return Results.Json(new Problem("Choose stable, beta or off."), statusCode: StatusCodes.Status400BadRequest);
@@ -56,6 +57,34 @@ public static class DeviceCommands
             await db.SaveChangesAsync();
             log.LogInformation("{Kind} {Arg} asked of {Screens} by {Person}", request.Kind, request.Arg,
                 string.Join(", ", devices.Select(d => d.Name)), http.User.Identity?.Name);
+            signal.Signal();
+            return Results.Ok();
+        });
+
+        // The network's name and password go to the screen as the command's argument, {"ssid", "pass"}; once the screen has
+        // answered, or the command has expired, only the name is kept (Scrub).
+        fleet.MapPost("/wifi", async (WifiRequest request, HttpContext http, DeskDbContext db, FleetSignal signal, ILogger<DeviceCommand> log) =>
+        {
+            string ssid = request.Ssid?.Trim() ?? "";
+            string pass = request.Password ?? "";
+            if (System.Text.Encoding.UTF8.GetByteCount(ssid) is < 1 or > 32)
+                return Results.Json(new Problem("A network's name is 1 to 32 characters."), statusCode: StatusCodes.Status400BadRequest);
+            if (pass.Length is > 0 and < 8 || pass.Length > 63)
+                return Results.Json(new Problem("A WiFi password is 8 to 63 characters, or none for an open network."), statusCode: StatusCodes.Status400BadRequest);
+            if (await db.Devices.FirstOrDefaultAsync(d => d.Id == request.DeviceId && d.RevokedAt == null) is not { } device)
+                return Results.Json(new Problem("That screen isn't in the fleet any more."), statusCode: StatusCodes.Status404NotFound);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            await db.DeviceCommands.Where(c => c.DeviceId == device.Id && c.Kind == ScreenCommands.Wifi && c.DoneAt == null && c.ExpiresAt > now)
+                .ExecuteUpdateAsync(s => s.SetProperty(c => c.ExpiresAt, now));
+            db.DeviceCommands.Add(new DeviceCommand
+            {
+                Id = Guid.CreateVersion7(), DeviceId = device.Id, Kind = ScreenCommands.Wifi,
+                Arg = JsonSerializer.Serialize(new { ssid, pass }), CreatedAt = now, CreatedBy = Accounts.Accounts.PersonId(http.User),
+                ExpiresAt = now + Lifetime,
+            });
+            await db.SaveChangesAsync();
+            await ScrubAsync(db);
+            log.LogInformation("{Screen} asked to move to WiFi {Ssid} by {Person}", device.Name, ssid, http.User.Identity?.Name);
             signal.Signal();
             return Results.Ok();
         });
@@ -92,6 +121,7 @@ public static class DeviceCommands
             command.Ok = ack.Ok;
             command.Result = ack.Result is { Length: > 200 } r ? r[..200] : ack.Result;
             await db.SaveChangesAsync();
+            await ScrubAsync(db);
             log.LogInformation("{Screen}: {Kind} {Outcome}: {Result}", http.User.Identity?.Name, command.Kind, ack.Ok ? "done" : "failed", command.Result);
             signal.Signal();
             return Results.NoContent();
@@ -118,9 +148,35 @@ public static class DeviceCommands
         return [.. due.Select(c => new ScreenCommand(c.Kind, c.Id, c.Arg))];
     }
 
+    /// <summary>Forgets the password of every WiFi move that is over (answered or expired), keeping the network's name.</summary>
+    public static async Task ScrubAsync(DeskDbContext db)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        List<DeviceCommand> over = await db.DeviceCommands
+            .Where(c => c.Kind == ScreenCommands.Wifi && c.Arg != null && c.Arg.Contains("\"pass\"") && (c.DoneAt != null || c.ExpiresAt <= now))
+            .ToListAsync();
+        foreach (DeviceCommand c in over)
+            c.Arg = Ssid(c.Arg);
+        if (over.Count > 0)
+            await db.SaveChangesAsync();
+    }
+
+    /// <summary>A WiFi command's network name, from its argument.</summary>
+    public static string? Ssid(string? arg)
+    {
+        if (arg is null) return null;
+        try
+        {
+            JsonElement root = JsonDocument.Parse(arg).RootElement;
+            return root.ValueKind == JsonValueKind.Object && root.TryGetProperty("ssid", out JsonElement s) ? s.GetString() : arg;
+        }
+        catch (JsonException) { return arg; }   // already only the name
+    }
+
     /// <summary>The latest command asked of each screen, as the fleet page shows it.</summary>
     public static async Task<Dictionary<Guid, CommandView>> LatestAsync(DeskDbContext db, IReadOnlyDictionary<Guid, string> people)
     {
+        await ScrubAsync(db);
         DateTimeOffset now = DateTimeOffset.UtcNow;
         List<DeviceCommand> recent = await db.DeviceCommands.AsNoTracking().Where(c => c.CreatedAt > now.AddDays(-7)).ToListAsync();
         return recent.GroupBy(c => c.DeviceId).ToDictionary(g => g.Key, g =>
@@ -129,7 +185,7 @@ public static class DeviceCommands
             string status = c.DoneAt is not null ? (c.Ok == true ? "done" : "failed")
                 : c.ExpiresAt <= now ? "expired"
                 : c.SentAt is not null ? "sent" : "waiting";
-            return new CommandView(c.Id, c.Kind, c.Arg, c.CreatedAt,
+            return new CommandView(c.Id, c.Kind, c.Kind == ScreenCommands.Wifi ? Ssid(c.Arg) : c.Arg, c.CreatedAt,
                 c.CreatedBy is { } by && people.TryGetValue(by, out string? who) ? who : null, status, c.Result, c.DoneAt);
         });
     }
