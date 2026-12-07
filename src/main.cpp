@@ -160,7 +160,7 @@ static bool connectServerNow(WiFiClientSecure &c) {
 // stream: HTTP/1.1, for /events. Cloudflare holds back a streamed body from an HTTP/1.0 client (it can't be chunked),
 // so the stream is asked for as 1.1 and `chunked` says whether the reader must undo chunking.
 static bool serverRequest(WiFiClientSecure &c, const char *method, const char *path, const String &body, int &status,
-                          bool withToken = true, bool stream = false, bool *chunked = nullptr) {
+                          bool withToken = true, bool stream = false, bool *chunked = nullptr, const String &headers = "") {
   if (chunked) *chunked = false;
   status = 0;
   uint32_t t0 = millis();
@@ -171,6 +171,7 @@ static bool serverRequest(WiFiClientSecure &c, const char *method, const char *p
   String req = String(method) + " " + path + (stream ? " HTTP/1.1" : " HTTP/1.0") + "\r\nHost: " + PUBLIC_HOST + "\r\nConnection: close\r\n" +
                "User-Agent: GSBC.ElvantoDisplay/" + (*FW_VERSION ? FW_VERSION : "local") + "\r\n";
   if (token.length()) req += "Authorization: Bearer " + token + "\r\n";
+  req += headers;
   if (body.length()) req += "Content-Type: application/json\r\nContent-Length: " + String(body.length()) + "\r\n";
   req += "\r\n" + body;
   c.print(req);
@@ -674,8 +675,9 @@ static bool installUpdate(const uint8_t *img, int size) {
   return err == ESP_OK;
 }
 
-// Set by the developer menu, or the fleet page's "update now", to check now rather than wait for the next scheduled check.
-static volatile bool updateNow = false;
+// Set by the developer menu, or the fleet page's "update now", to check now rather than wait for the next scheduled
+// check, even during a service. updateSoon: the server's events say there is a version for this screen (not forced).
+static volatile bool updateNow = false, updateSoon = false;
 // The fleet page's "update now" waiting for its outcome: acknowledged once the check has decided (see commands).
 static void ackUpdate(bool ok, const String &result);
 static String updateMsg;  // the last check's outcome, for the developer menu (under `lock`)
@@ -686,9 +688,103 @@ static void setUpdateMsg(const String &m) {
   xSemaphoreGive(lock);
 }
 
-static void checkForUpdate() {
+// The server's image (GET /firmware/<sha256>.bin) into PSRAM, resuming with a Range request if the connection drops.
+static bool downloadFromServer(const String &path, int size, uint8_t *&img) {
+  img = (uint8_t *)ps_malloc(size);
+  if (!img) { Serial.printf("update: no PSRAM for %d bytes\n", size); return false; }
+  int got = 0;
+  for (int attempt = 0; attempt < 4 && got < size; attempt++) {
+    WiFiClientSecure c;
+    int code = 0;
+    String range = got ? "Range: bytes=" + String(got) + "-\r\n" : String();
+    if (!serverRequest(c, "GET", path.c_str(), "", code, true, false, nullptr, range) || code != (got ? 206 : 200)) {
+      c.stop();
+      Serial.printf("update: download HTTP %d (have %d)\n", code, got);
+      vTaskDelay(pdMS_TO_TICKS(2000));
+      continue;
+    }
+    uint32_t lastData = millis();
+    while (got < size && millis() - lastData < 20000) {
+      int avail = c.available();
+      if (avail <= 0) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
+      int n = c.read(img + got, std::min({4096, avail, size - got}));
+      if (n > 0) { got += n; lastData = millis(); }
+    }
+    c.stop();
+    if (got < size) Serial.printf("update: download stopped at %d of %d bytes, resuming\n", got, size);
+  }
+  if (got == size) return true;
+  free(img);
+  img = nullptr;
+  return false;
+}
+
+// What the server offers (GET /device/update): downloaded, checked against its SHA-256, installed, restarted. Returns
+// false if anything failed; true if it was up to date (or held back), with the reason in the developer menu.
+static bool updateFromServer(JsonDocument &offer) {
+  if (offer["version"].isNull()) {
+    String reason = offer["reason"] | "Up to date";
+    setUpdateMsg(reason);
+    Serial.printf("update: server says %s\n", reason.c_str());
+    return true;
+  }
+  String version = offer["version"] | "", sha = offer["sha256"] | "", path = offer["url"] | "";
+  int size = offer["size"] | 0;
+  const esp_partition_t *part = esp_ota_get_next_update_partition(nullptr);
+  if (size <= 0 || !part || (size_t)size > part->size || !path.startsWith("/")) { setUpdateMsg("The server's offer makes no sense"); return false; }
+  setUpdateMsg("Downloading " + version + "...");
+  Serial.printf("update: downloading %s from the server (%d bytes)\n", version.c_str(), size);
+  uint8_t *img;
+  if (!downloadFromServer(path, size, img)) { setUpdateMsg("Download of " + version + " failed"); return false; }
+  uint8_t digest[32];
+  mbedtls_sha256(img, size, digest, 0);
+  char hex[65];
+  for (int i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", digest[i]);
+  if (sha != hex) {
+    free(img);
+    Serial.printf("update: %s's SHA-256 is %s, not %s\n", version.c_str(), hex, sha.c_str());
+    setUpdateMsg(version + " arrived damaged (SHA-256), not installed");
+    return false;
+  }
+  ackUpdate(true, "Installing " + version);  // now: a successful install restarts without coming back
+  Serial.printf("update: installing %s\n", version.c_str());
+  otaTag = "v" + version;
+  otaMessage = true;
+  vTaskDelay(pdMS_TO_TICKS(500));  // let loop() show the message first
+  digitalWrite(2, LOW);            // backlight off for the flash writes
+  bool ok = installUpdate(img, size);
+  free(img);
+  if (ok) {
+    flushStorage(3000);
+    esp_restart();
+  }
+  digitalWrite(2, HIGH);
+  resyncWanted = true;
+  setUpdateMsg("Installing " + version + " failed");
+  return false;
+}
+
+// The server decides what an approved screen runs (its channel on the fleet page, a hold, no updates during a
+// service unless asked). GitHub directly, as before, only for a screen without a token, a server too old to say
+// (404), or a check asked for in the developer menu while the server is out of reach. `asked`: someone asked (the
+// developer menu, or the fleet page's "update now").
+static bool checkForUpdate(bool asked) {
+  if (currentToken().length()) {
+    WiFiClientSecure c;
+    int st = 0;
+    JsonDocument offer;
+    bool ok = serverRequest(c, "GET", asked ? "/device/update?force=true" : "/device/update", "", st) && st == 200 &&
+              !deserializeJson(offer, c);
+    c.stop();
+    if (ok) return updateFromServer(offer);
+    if (st == 401) return false;  // enrolment takes over
+    if (st != 404 && !asked) {
+      setUpdateMsg("Check failed (server " + String(st) + ")");
+      return false;
+    }
+  }
   String channel = conf.channel;
-  if (channel == "off") { setUpdateMsg("Updates are off"); Serial.println("update: channel off"); return; }
+  if (channel == "off") { setUpdateMsg("Updates are off"); Serial.println("update: channel off"); return true; }
   bool beta = channel == "beta";
   WiFiClientSecure client;
   client.setInsecure();
@@ -698,11 +794,11 @@ static void checkForUpdate() {
   // Stable: the latest release (GitHub's "latest" skips pre-releases). Beta: the newest release of
   // any kind (the list is newest first).
   String api = String("https://api.github.com/repos/") + OTA_REPO + (beta ? "/releases?per_page=5" : "/releases/latest");
-  if (!http.begin(client, api)) return;
+  if (!http.begin(client, api)) return false;
   http.addHeader("User-Agent", "GSBC.ElvantoDisplay");
   http.addHeader("Accept", "application/vnd.github+json");
   int code = http.GET();
-  if (code != 200) { setUpdateMsg("Check failed (HTTP " + String(code) + ")"); Serial.printf("update: check HTTP %d\n", code); http.end(); return; }
+  if (code != 200) { setUpdateMsg("Check failed (HTTP " + String(code) + ")"); Serial.printf("update: check HTTP %d\n", code); http.end(); return false; }
   JsonDocument one;
   one["tag_name"] = true;
   one["draft"] = true;
@@ -714,7 +810,7 @@ static void checkForUpdate() {
   JsonDocument d;
   DeserializationError e = deserializeJson(d, http.getStream(), DeserializationOption::Filter(filter));
   http.end();
-  if (e) { setUpdateMsg(String("Check failed (") + e.c_str() + ")"); Serial.printf("update: %s\n", e.c_str()); return; }
+  if (e) { setUpdateMsg(String("Check failed (") + e.c_str() + ")"); Serial.printf("update: %s\n", e.c_str()); return false; }
 
   JsonObject rel;
   if (beta) {
@@ -731,12 +827,12 @@ static void checkForUpdate() {
   if (!want) {
     setUpdateMsg(String("Up to date (latest ") + (*tag ? tag : "none") + ")");
     Serial.printf("update: up to date on %s (%s, latest %s)\n", channel.c_str(), *FW_VERSION ? FW_VERSION : "local build", tag);
-    return;
+    return true;
   }
   String url;
   for (JsonObject a : rel["assets"].as<JsonArray>())
     if (strcmp(a["name"] | "", "firmware.bin") == 0) url = a["browser_download_url"] | "";
-  if (!url.length()) { setUpdateMsg(String(tag) + " has no firmware"); Serial.printf("update: %s has no firmware.bin\n", tag); return; }
+  if (!url.length()) { setUpdateMsg(String(tag) + " has no firmware"); Serial.printf("update: %s has no firmware.bin\n", tag); return false; }
   setUpdateMsg(String("Downloading ") + tag + "...");
   ackUpdate(true, String("Installing ") + tag);  // said now: a successful install restarts without coming back here
 
@@ -774,7 +870,9 @@ static void checkForUpdate() {
   t_httpUpdate_return r = httpUpdate.update(dl, url);
   // Only reached on failure (success reboots).
   Serial.printf("update: failed (%d) %s\n", r, httpUpdate.getLastErrorString().c_str());
+  setUpdateMsg("Installing " + String(tag) + " failed");
   resyncWanted = true;  // the flash writes will have upset the panel
+  return false;
 }
 
 // ---------- enrolment ----------
@@ -1008,15 +1106,16 @@ static void fetchTask(void *) {
     // On every boot (so a reboot updates) and every OTA_CHECK_MS after. A local (USB) build has no
     // version, so any release replaces it. To test a local build without that, flash it with a high
     // version: FW_VERSION=999.0.0 pio run -t upload
-    if (!updateChecked || updateNow || millis() - lastUpdateCheck > OTA_CHECK_MS) {
+    if (!updateChecked || updateNow || updateSoon || millis() - lastUpdateCheck > OTA_CHECK_MS) {
+      bool asked = updateNow;
       updateChecked = true;
-      updateNow = false;
+      updateNow = updateSoon = false;
       lastUpdateCheck = millis();
-      checkForUpdate();
+      bool ok = checkForUpdate(asked);
       xSemaphoreTake(lock, portMAX_DELAY);
       String outcome = updateMsg;
       xSemaphoreGive(lock);
-      ackUpdate(!outcome.startsWith("Check failed"), outcome);  // only if the fleet page asked
+      ackUpdate(ok, outcome);  // only if the fleet page asked
     }
     if (!tokenChecked) { tokenChecked = true; checkToken(); }
     if (enrolWanted) { enrol(); continue; }
@@ -1242,6 +1341,18 @@ static void handleEvent(const String &line) {
   if (deserializeJson(d, line.c_str() + 5)) return;
   for (JsonObject c : d["cmds"].as<JsonArray>())
     commandsDue.push_back({c["cmd"] | "", c["id"] | "", c["arg"] | ""});
+  // The version the server wants this screen on, now (it leaves it blank during a service): a different one starts a
+  // check, at most every 10 minutes for the same version, so a failing download doesn't loop.
+  String fw = d["fw"] | "";
+  static String nudged;
+  static uint32_t nudgedMs = 0;
+  if (fw.length() && fw != FW_VERSION && (fw != nudged || millis() - nudgedMs > 10 * 60000UL)) {
+    nudged = fw;
+    nudgedMs = millis();
+    Serial.printf("update: the server has %s for this screen\n", fw.c_str());
+    updateSoon = true;
+    if (fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
+  }
   String sheet = d["sheet"] | "";
   time_t fetched = d["fetched"] | 0L;
   xSemaphoreTake(lock, portMAX_DELAY);
