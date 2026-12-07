@@ -19,6 +19,12 @@ public static class Permissions
     /// <summary>Tick or reopen any station's task, and check the ones flagged for the Director.</summary>
     public const string Direct = "service.direct";
 
+    /// <summary>Read the wiki.</summary>
+    public const string WikiRead = "wiki.read";
+
+    /// <summary>Write, rename and remove wiki pages, and choose which may be opened from the desk.</summary>
+    public const string WikiEdit = "wiki.edit";
+
     /// <summary>Every permission, with what it allows, for the people page and the built-in Admin role.</summary>
     public static readonly IReadOnlyList<(string Name, string Description)> All =
     [
@@ -26,6 +32,8 @@ public static class Permissions
         (Fleet, "Approve, manage and revoke screens"),
         (Tasks, "Edit checklist templates and per-service tasks"),
         (Direct, "Tick any station's tasks and check them as Director"),
+        (WikiRead, "Read the wiki"),
+        (WikiEdit, "Write and remove wiki pages"),
     ];
 
     /// <summary>The claim a signed-in person carries once for each permission they hold.</summary>

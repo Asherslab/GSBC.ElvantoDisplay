@@ -191,6 +191,34 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
         Assert.Equal("", await EventsVersionAsync(foyer));
     }
 
+    [Fact]
+    public async Task A_wiki_page_as_a_guide_reaches_the_screen_as_a_signed_link_only_while_it_may_be_opened_from_the_desk()
+    {
+        await ServicesAsync();
+        HttpClient editor = await desk.SignedInAsync(Permissions.Tasks, Permissions.Fleet, Permissions.WikiRead, Permissions.WikiEdit);
+        string slug = "guide-" + Sunday.Id;
+        WikiPageView page = await (await Post(editor, "/api/wiki/pages", new WikiPageRequest(null, slug, "Scene guide", "Scene 4.", false))).JsonAsync<WikiPageView>();
+
+        // Not open to the desk: refused as a guide.
+        Assert.Equal(HttpStatusCode.BadRequest, (await Post(editor, "/api/checklists/tasks",
+            new TaskRequest(null, Sunday.Id, null, Mixer, TaskPhases.Before, "Desk scene", null, null, null, false, page.Id))).StatusCode);
+        page = await (await Post(editor, "/api/wiki/pages", new WikiPageRequest(page.Id, slug, page.Title, page.Body, true, page.UpdatedAt))).JsonAsync<WikiPageView>();
+        TaskView task = await (await Post(editor, "/api/checklists/tasks",
+            new TaskRequest(null, Sunday.Id, null, Mixer, TaskPhases.Before, "Desk scene", null, null, null, false, page.Id))).JsonAsync<TaskView>();
+        Assert.Equal(page.Id, task.GuidePageId);
+
+        string mixer = await EnrolAndApprove(editor, "aa:bb:cc:00:10:05", "Mixer guide " + Sunday.Id, Mixer);
+        string guide = (await (await Screen(mixer, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>())
+            .GetProperty("tasks").EnumerateArray().Single(t => t.GetProperty("id").GetGuid() == task.Id).GetProperty("g").GetString()!;
+        Assert.Contains("/g/", guide);
+        Assert.Equal(HttpStatusCode.OK, (await desk.Client().GetAsync(new Uri(guide).AbsolutePath)).StatusCode);
+
+        // Closed to the desk: the screen shows no code.
+        (await Post(editor, "/api/wiki/pages", new WikiPageRequest(page.Id, slug, page.Title, page.Body, false, page.UpdatedAt))).EnsureSuccessStatusCode();
+        Assert.Equal("", (await (await Screen(mixer, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>())
+            .GetProperty("tasks").EnumerateArray().Single(t => t.GetProperty("id").GetGuid() == task.Id).GetProperty("g").GetString());
+    }
+
     Task<HttpResponseMessage> Screen(string token, HttpMethod method, string path, object? body = null)
     {
         var request = new HttpRequestMessage(method, path) { Content = body is null ? null : JsonContent.Create(body) };

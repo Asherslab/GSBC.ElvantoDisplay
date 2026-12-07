@@ -3,6 +3,7 @@ using System.Text.Json;
 using GSBC.ElvantoDisplay.Contracts;
 using GSBC.ElvantoDisplay.Server.Data;
 using GSBC.ElvantoDisplay.Server.Devices;
+using GSBC.ElvantoDisplay.Server.Wiki;
 using Microsoft.EntityFrameworkCore;
 
 namespace GSBC.ElvantoDisplay.Server.Checklists;
@@ -23,6 +24,7 @@ namespace GSBC.ElvantoDisplay.Server.Checklists;
 ///  "stations": [{"name", "colour", "tasks": [task]}], overview: every other station with tasks
 ///  "check": [{"id", "t", "station", "by"}]}           overview: done, waiting for the Director's check
 /// task: {"id", "ph": "b"|"a", "t", "h", "g", "due", "chk", "st": "o"|"d"|"c", "by", "re"}
+/// "g": the guide's address for a QR code; a wiki page's is a signed link (Wiki/WikiLinks.cs), new every 6 hours.
 /// </code>
 /// A station's screen never sees "c" on its own tasks: the station never sees the Director's check.
 /// </remarks>
@@ -31,7 +33,7 @@ public static class ScreenChecklists
     static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = null };
 
     /// <summary>The screen's checklist and its version, or null: it has no station.</summary>
-    internal static async Task<(object Body, string Version)?> ForAsync(DeskDbContext db, RunSheetCache cache, Guid deviceId, CancellationToken ct = default)
+    internal static async Task<(object Body, string Version)?> ForAsync(DeskDbContext db, RunSheetCache cache, WikiLinks links, Guid deviceId, CancellationToken ct = default)
     {
         if (await db.Devices.AsNoTracking().Where(d => d.Id == deviceId).Select(d => d.StationId).FirstOrDefaultAsync(ct) is not { } stationId
             || await db.Stations.AsNoTracking().FirstOrDefaultAsync(s => s.Id == stationId, ct) is not { } station)
@@ -46,10 +48,16 @@ public static class ScreenChecklists
         if (Checklists.Current(cache) is { } service)
         {
             ChecklistView view = await Checklists.ResolveAsync(db, service);
+            // A wiki page as a guide: a signed link, while the page may be opened from the desk; else no QR code.
+            List<Guid> pageIds = [.. view.Stations.SelectMany(s => s.Tasks).Select(t => t.GuidePageId).OfType<Guid>().Distinct()];
+            Dictionary<Guid, string> pageLinks = [];
+            foreach (Guid pageId in await db.WikiPages.AsNoTracking().Where(p => pageIds.Contains(p.Id) && p.DeskLink).Select(p => p.Id).ToListAsync(ct))
+                pageLinks[pageId] = await links.UrlAsync(pageId);
+            string Guide(TaskView t) => t.GuidePageId is { } g ? pageLinks.GetValueOrDefault(g, "") : t.Guide ?? "";
             static long Unix(DateTimeOffset? t) => t?.ToUnixTimeSeconds() ?? 0;
             object Task(TaskView t, bool seesCheck) => new
             {
-                id = t.Id, ph = t.Phase == TaskPhases.Before ? "b" : "a", t = t.Title, h = t.Hint ?? "", g = t.Guide ?? "", due = Unix(t.Due),
+                id = t.Id, ph = t.Phase == TaskPhases.Before ? "b" : "a", t = t.Title, h = t.Hint ?? "", g = Guide(t), due = Unix(t.Due),
                 chk = t.NeedsCheck,
                 st = t.State == TaskStates.Open ? "o" : seesCheck && t.State == TaskStates.Checked ? "c" : "d",
                 by = Html.Ascii(t.DoneBy ?? ""), re = Html.Ascii(t.ReopenedBy ?? ""),
@@ -77,8 +85,8 @@ public static class ScreenChecklists
     {
         RouteGroupBuilder screen = app.MapGroup("/device").RequireAuthorization(p => p.AddAuthenticationSchemes(DeviceAuthentication.SchemeName).RequireAuthenticatedUser());
 
-        screen.MapGet("/checklist", async (HttpContext http, DeskDbContext db, RunSheetCache cache) =>
-            DeviceAuthentication.DeviceId(http.User) is { } id && await ForAsync(db, cache, id, http.RequestAborted) is { } list
+        screen.MapGet("/checklist", async (HttpContext http, DeskDbContext db, RunSheetCache cache, WikiLinks links) =>
+            DeviceAuthentication.DeviceId(http.User) is { } id && await ForAsync(db, cache, links, id, http.RequestAborted) is { } list
                 ? Results.Json(list.Body, Json)
                 : Results.NoContent());
 

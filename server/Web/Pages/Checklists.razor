@@ -79,7 +79,18 @@
                                         {
                                             <div class="detail">@hint</div>
                                         }
-                                        @if (task.Guide is { } guide)
+                                        @if (task.GuidePageId is { } pageId)
+                                        {
+                                            @if (_wiki?.FirstOrDefault(p => p.Id == pageId) is { } wp)
+                                            {
+                                                <div class="detail">Guide: <a href="wiki/@wp.Slug">@wp.Title</a>@(wp.DeskLink ? "" : " (not open to the desk: the screens show no code)")</div>
+                                            }
+                                            else
+                                            {
+                                                <div class="detail">Guide: a wiki page</div>
+                                            }
+                                        }
+                                        else if (task.Guide is { } guide)
                                         {
                                             <div class="detail">Guide: <a href="@guide" target="_blank" rel="noopener">@guide</a></div>
                                         }
@@ -194,6 +205,8 @@
     (Guid Station, string Phase)? _adding;
     Guid? _editing, _removing;
     string? _title, _hint, _guide;
+    string _guideChoice = "";  // "": none; "url": the web address in _guide; else a wiki page's id
+    List<WikiPageSummary>? _wiki;
     int? _dueBefore;
     bool _needsCheck;
     Guid _station;
@@ -208,6 +221,8 @@
         Result<List<UpcomingServiceView>> upcoming = await Api.GetAsync<List<UpcomingServiceView>>("api/checklists/services");
         _upcoming = upcoming.Value ?? [];
         _problem = upcoming.Problem;
+        if (Session.Can(Permissions.WikiRead))
+            _wiki = (await Api.GetAsync<List<WikiPageSummary>>("api/wiki")).Value;
     }
 
     protected override async Task OnParametersSetAsync()
@@ -273,6 +288,7 @@
         _adding = (task.StationId, task.Phase);
         (_station, _phase, _title, _hint, _guide, _needsCheck) = (task.StationId, task.Phase, task.Title, task.Hint, task.Guide, task.NeedsCheck);
         _dueBefore = task.DueMinutes is { } m ? -m : null;
+        _guideChoice = task.GuidePageId?.ToString() ?? (task.Guide is null ? "" : "url");
     }
 
     void Close()
@@ -280,6 +296,7 @@
         _adding = null;
         _editing = _removing = null;
         _title = _hint = _guide = null;
+        _guideChoice = "";
         _dueBefore = null;
         _needsCheck = false;
     }
@@ -291,7 +308,8 @@
         TaskRequest request = new(_editing,
             _editing is null && _service is null ? _type?.Id : null,
             _editing is null && _service is not null ? _service.ServiceId : null,
-            _station, _phase, _title ?? "", _hint, _guide, _phase == TaskPhases.Before && _dueBefore is { } d ? -d : null, _needsCheck);
+            _station, _phase, _title ?? "", _hint, _guideChoice == "url" ? _guide : null, _phase == TaskPhases.Before && _dueBefore is { } d ? -d : null, _needsCheck,
+            Guid.TryParse(_guideChoice, out Guid page) ? page : null);
         Result<TaskView> r = await Api.PostAsync<TaskView>("api/checklists/tasks", request);
         _busy = false;
         if (!r.Ok)
@@ -364,8 +382,19 @@
             </div>
             <div class="field span-2">
                 <label for="task-guide">Guide</label>
-                <input id="task-guide" type="url" @bind="_guide" placeholder="https://" />
-                <span class="hint">A page to open on a phone: the screen shows it as a QR code.</span>
+                <select id="task-guide" @bind="_guideChoice">
+                    <option value="">None</option>
+                    @foreach (WikiPageSummary p in (_wiki ?? []).Where(p => p.DeskLink || p.Id.ToString() == _guideChoice))
+                    {
+                        <option value="@p.Id">Wiki: @p.Title</option>
+                    }
+                    <option value="url">A web address…</option>
+                </select>
+                @if (_guideChoice == "url")
+                {
+                    <input type="url" @bind="_guide" placeholder="https://" aria-label="Guide's web address" />
+                }
+                <span class="hint">Opened on a phone from the screen's QR code. A wiki page is listed once it's marked "may be opened from the desk".</span>
             </div>
             @if (_editing is not null)
             {

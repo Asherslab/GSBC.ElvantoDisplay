@@ -77,6 +77,7 @@ builder.Services.AddSingleton<PrintPinGuard>();
 builder.Services.AddSingleton<DevPinGuard>();
 builder.Services.AddSingleton<Progress>();
 builder.Services.AddSingleton<Changes>();
+builder.Services.AddSingleton<GSBC.ElvantoDisplay.Server.Wiki.WikiLinks>();
 builder.Services.AddHostedService<Refresher>();
 var app = builder.Build();
 
@@ -111,6 +112,7 @@ app.MapDeviceCommands();
 app.MapFirmware();
 app.MapMcpEndpoint();
 app.MapChecklists();
+GSBC.ElvantoDisplay.Server.Wiki.WikiEndpoints.MapWiki(app);
 app.MapScreenChecklists();
 
 // A screen asking who it is: 401 once its token is revoked (or never was), which sends it back to its approval QR code.
@@ -181,7 +183,7 @@ screens.MapPost("/progress", (ProgressState req, RunSheetCache cache, Progress p
 // Held open for as long as the display stays connected. Each wake (a change, or the ping interval) sends
 // the state if it differs from what this connection last sent, else a comment line as a keepalive.
 screens.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress progress, Changes changes, IConfiguration config, DeviceSeen seen,
-    FleetSignal fleet, FirmwareReleases releases, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>
+    FleetSignal fleet, FirmwareReleases releases, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db, GSBC.ElvantoDisplay.Server.Wiki.WikiLinks links) =>
 {
     var ct = http.RequestAborted;
     var device = DeviceAuthentication.DeviceId(http.User);   // an approved screen: online for as long as this stream is open
@@ -206,7 +208,7 @@ screens.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress
                 var offer = releases.Decide(FirmwareReleases.ChannelOf(row), running, false, ServiceWindow.Live(cache.Current, progress, DateTimeOffset.UtcNow));
                 json = $"{json[..^1]},\"fw\":{JsonSerializer.Serialize(offer.Image?.Version ?? "")}}}";
                 // Its checklist's version ("" for none): when it differs from its copy's, it fetches /device/checklist.
-                var checklist = await ScreenChecklists.ForAsync(db, cache, screen, ct);
+                var checklist = await ScreenChecklists.ForAsync(db, cache, links, screen, ct);
                 json = $"{json[..^1]},\"cl\":{JsonSerializer.Serialize(checklist?.Version ?? "")}}}";
             }
             // A command rides in the state line, which then goes even if the state hasn't changed.
