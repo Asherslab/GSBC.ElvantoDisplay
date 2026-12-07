@@ -1295,10 +1295,57 @@ static void ackUpdate(bool ok, const String &result) {
   postAck(id, ok, result);
 }
 
+static bool serverAnswers();
+
+// The fleet page's "move to another WiFi network", the developer menu's safe switch without the menu: the new network
+// is saved only once joined and the server answers through it; otherwise back to the old one. The events stream drops
+// meanwhile, and the outcome is acknowledged over whichever network the screen ends up on.
+static String moveWifi(const String &ssid, const String &pass, bool &ok) {
+  ok = false;
+  if (wifiHold) return "The developer menu is using the WiFi; try again when it's closed";
+  if (ssid == conf.ssid && pass == conf.pass && WiFi.status() == WL_CONNECTED) { ok = true; return "Already on " + ssid; }
+  String prevSsid = conf.ssid, prevPass = conf.pass;
+  wifiHold = true;  // the fetch task leaves WiFi alone
+  Serial.printf("wifi: trying %s (from the fleet page)\n", ssid.c_str());
+  WiFi.disconnect();
+  vTaskDelay(pdMS_TO_TICKS(100));
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  bool sawDown = false, joined = false;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 30000 && !joined) {
+    vTaskDelay(pdMS_TO_TICKS(250));
+    bool up = WiFi.status() == WL_CONNECTED;
+    if (!up) sawDown = true;
+    joined = up && sawDown && (WiFi.SSID() == ssid || !WiFi.SSID().length());
+  }
+  bool reached = false;
+  for (int i = 0; joined && !reached && i < 4; i++) {
+    reached = serverAnswers();
+    if (!reached) vTaskDelay(pdMS_TO_TICKS(3000));
+  }
+  if (reached) {
+    conf.ssid = ssid;
+    conf.pass = pass;
+    saveConfig();
+    wifiHold = false;
+    ok = true;
+    Serial.printf("wifi: switched to %s, server reachable, saved\n", ssid.c_str());
+    return "Joined " + ssid + ", the server answers through it, saved";
+  }
+  Serial.printf("wifi: %s %s, back to %s\n", ssid.c_str(), joined ? "has no route to the server" : "failed", prevSsid.c_str());
+  WiFi.disconnect();
+  vTaskDelay(pdMS_TO_TICKS(100));
+  WiFi.begin(prevSsid.c_str(), prevPass.c_str());
+  for (uint32_t t1 = millis(); millis() - t1 < 30000 && WiFi.status() != WL_CONNECTED;) vTaskDelay(pdMS_TO_TICKS(250));
+  wifiHold = false;
+  return joined ? "Joined " + ssid + " but the server didn't answer through it. Not saved, back on " + prevSsid
+                : "Couldn't join " + ssid + " (wrong password, or out of range). Not saved, back on " + prevSsid;
+}
+
 static void runCommand(const Command &cmd) {
   for (auto &h : handled)
     if (h.id == cmd.id) { postAck(h.id, h.ok, h.result); return; }
-  Serial.printf("command: %s %s\n", cmd.kind.c_str(), cmd.arg.c_str());
+  Serial.printf("command: %s %s\n", cmd.kind.c_str(), cmd.kind == "wifi" ? "(network)" : cmd.arg.c_str());
   if (cmd.kind == "identify") {
     identifyUntil = millis() + 30000;
     identifyWanted = true;
@@ -1321,6 +1368,12 @@ static void runCommand(const Command &cmd) {
     xSemaphoreGive(lock);
     updateNow = true;
     if (fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
+  } else if (cmd.kind == "wifi") {
+    JsonDocument a;
+    bool ok = false;
+    String result = deserializeJson(a, cmd.arg) ? String("The network didn't come through") : moveWifi(a["ssid"] | "", a["pass"] | "", ok);
+    remember(cmd.id, ok, result);
+    postAck(cmd.id, ok, result);
   } else {
     remember(cmd.id, false, "This firmware doesn't know " + cmd.kind);
     postAck(cmd.id, false, "This firmware doesn't know " + cmd.kind);
