@@ -27,12 +27,16 @@ public record RunSheet(
     List<RunItem> Items,
     string SongLeader,
     string Director,
-    DateTimeOffset Fetched);
+    DateTimeOffset Fetched,
+    ServiceType? Type = null);  // Elvanto's service type (Sunday, Wednesday): which checklist template applies
+
+/// <summary>An Elvanto service type, as each service carries it ("Sunday Mornings"). Checklist templates are per type.</summary>
+public record ServiceType(string Id, string Name);
 
 /// <summary>One position on a service's roster; Group is its sub-department (else department).</summary>
 public record RosterPosition(string Group, string Position, List<string> Names);
 
-public record RosterService(string Id, string Name, DateTimeOffset Start, List<RosterPosition> Positions);
+public record RosterService(string Id, string Name, DateTimeOffset Start, List<RosterPosition> Positions, ServiceType? Type = null);
 
 /// <summary>What one Elvanto fetch gives: the run sheet on show, and the roster from it onwards.</summary>
 public record Schedule(RunSheet? Current, List<RosterService> Roster);
@@ -89,7 +93,7 @@ public class ElvantoClient(HttpClient http, IConfiguration config)
             // The roster pages from the service on show through the next three weeks.
             var roster = cands.Skip(i)
                 .Where((c, k) => k == 0 || c.start < now + RosterAhead)
-                .Select(c => new RosterService(Str(c.s, "id"), Str(c.s, "name"), c.start, Roster(c.s)))
+                .Select(c => new RosterService(Str(c.s, "id"), Str(c.s, "name"), c.start, Roster(c.s), TypeOf(c.s)))
                 .ToList();
             return new Schedule(Build(cands[i].s, start, now), roster);
         }
@@ -149,7 +153,7 @@ public class ElvantoClient(HttpClient http, IConfiguration config)
         var roles = Roles(s);
         return new RunSheet(
             Str(s, "id"), Str(s, "name"), start, items,
-            roles.GetValueOrDefault("Song Leader", ""), roles.GetValueOrDefault("Director", ""), now);
+            roles.GetValueOrDefault("Song Leader", ""), roles.GetValueOrDefault("Director", ""), now, TypeOf(s));
     }
 
     /// <summary>Position name -> "Last, First" of each volunteer, for the first service time.</summary>
@@ -166,6 +170,10 @@ public class ElvantoClient(HttpClient http, IConfiguration config)
         }
         return roles;
     }
+
+    /// <summary>The service's type, {"service_type": {"id", "name"}}, or null if Elvanto left it out.</summary>
+    static ServiceType? TypeOf(JsonElement s) =>
+        s.TryGetProperty("service_type", out var t) && Str(t, "id") is { Length: > 0 } id ? new ServiceType(id, Str(t, "name")) : null;
 
     static string ShortSection(string sec)
     {
