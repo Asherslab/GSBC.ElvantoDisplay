@@ -28,6 +28,7 @@ public sealed class DeskTests(DeskFactory desk) : IClassFixture<DeskFactory>
     [InlineData("/api/nope", HttpStatusCode.NotFound)]
     [InlineData("/device/nope", HttpStatusCode.NotFound)]
     [InlineData("/device/me", HttpStatusCode.Unauthorized)]
+    [InlineData("/device/codes", HttpStatusCode.Unauthorized)]
     public async Task Api_answers_without_the_page(string path, HttpStatusCode expected)
     {
         HttpResponseMessage r = await desk.Client().GetAsync(path);
@@ -42,6 +43,14 @@ public sealed class DeskTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.Equal(HttpStatusCode.OK, r.StatusCode);
         Assert.Equal("text/html", r.Content.Headers.ContentType?.MediaType);
         Assert.True(r.Headers.CacheControl?.NoStore);
+    }
+
+    [Fact]
+    public async Task The_codes_are_never_given_to_the_lan_without_a_token()
+    {
+        // REQUIRE_DEVICE_AUTH is off in tests, so the screens' endpoints answer this LAN request; the codes must not.
+        Assert.NotEqual(HttpStatusCode.Unauthorized, (await desk.Client().GetAsync("/progress")).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await desk.Client().GetAsync("/device/codes")).StatusCode);
     }
 
     [Theory]
@@ -118,6 +127,15 @@ public sealed class DeskTests(DeskFactory desk) : IClassFixture<DeskFactory>
         var asScreen = new HttpRequestMessage(HttpMethod.Get, "/api/fleet");
         asScreen.Headers.Authorization = new AuthenticationHeaderValue("Bearer", access);
         Assert.NotEqual(HttpStatusCode.OK, (await desk.Client().SendAsync(asScreen)).StatusCode);
+
+        // Its codes, as salted hashes the screen can check a typed code against.
+        var codesRequest = new HttpRequestMessage(HttpMethod.Get, "/device/codes");
+        codesRequest.Headers.Authorization = new AuthenticationHeaderValue("Bearer", access);
+        JsonElement codes = await (await desk.Client().SendAsync(codesRequest)).JsonAsync<JsonElement>();
+        string salt = codes.GetProperty("salt").GetString()!;
+        Assert.Equal(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{salt}:{DeskFactory.PrintPin}"))),
+            codes.GetProperty("print").GetString());
+        Assert.Equal("", codes.GetProperty("dev").GetString());   // DEV_PIN not set
 
         (await Post(admin, "/api/fleet/revoke", new DeviceIdRequest(device.Id))).EnsureSuccessStatusCode();
         Assert.Equal(HttpStatusCode.Unauthorized, (await Me(access)).StatusCode);

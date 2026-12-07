@@ -26,6 +26,8 @@
 // service until every item is marked done or two hours past its estimated end, whichever is first.
 //
 //   POST /device/code, /device/token   a screen's enrolment (Devices/DeviceFlow.cs); GET /device/me its identity
+//   GET  /device/codes  {"salt", "print", "dev"}: salted SHA-256 of PRINT_PIN and DEV_PIN ("" if not set), so an
+//                    approved screen checks typed codes itself, without a ~2 s TLS handshake each time
 //   /api/...         the web UI's API (Accounts/Accounts.cs, Devices/DeviceFlow.cs); everything else is the web UI
 //
 // Configuration (environment): PUBLIC_URL, ConnectionStrings__desk (Postgres), REQUIRE_DEVICE_AUTH, RESET_ACCESS
@@ -93,6 +95,19 @@ app.MapGet("/device/me", async (HttpContext http, GSBC.ElvantoDisplay.Server.Dat
     DeviceAuthentication.DeviceId(http.User) is { } id && await db.Devices.FindAsync(id) is { } d
         ? Results.Json(new { device_id = d.Id, name = d.Name, station = d.StationId is { } s ? (await db.Stations.FindAsync(s))?.Name : null })
         : Results.Unauthorized()).RequireAuthorization(p => p.AddAuthenticationSchemes(DeviceAuthentication.SchemeName).RequireAuthenticatedUser());
+
+// The print and developer codes, for an approved screen to check typed codes on its own (a request costs the ESP32 a
+// ~2 s TLS handshake). Each is hex SHA-256 of "<salt>:<code>", the salt fresh for every response. A 4 to 8 digit code
+// is found from its hash in milliseconds, so this answers a screen's token only, never the LAN exemption below:
+// anyone on the church WiFi could otherwise read the codes. /print still checks the code itself.
+app.MapGet("/device/codes", (IConfiguration config) =>
+{
+    string salt = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(16));
+    string Hash(string key) => config[key] is { Length: > 0 } code
+        ? Convert.ToHexStringLower(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes($"{salt}:{code}")))
+        : "";
+    return Results.Json(new { salt, print = Hash("PRINT_PIN"), dev = Hash("DEV_PIN") });
+}).RequireAuthorization(p => p.AddAuthenticationSchemes(DeviceAuthentication.SchemeName).RequireAuthenticatedUser());
 
 // The screens' endpoints: a screen's token or a signed-in person. With REQUIRE_DEVICE_AUTH off (until every screen
 // enrols), also anyone on the LAN, as before, but never from the internet: the run sheet, roster (people's names)
