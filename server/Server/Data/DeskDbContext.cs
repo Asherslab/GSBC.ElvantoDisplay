@@ -255,6 +255,87 @@ public sealed class OAuthGrant
     public DateTimeOffset? RefreshExpiresAt { get; set; }
 }
 
+/// <summary>An Elvanto service type as last seen on a service ("Sunday Mornings"): what checklist templates are for.</summary>
+public sealed class KnownServiceType
+{
+    public string Id { get; set; } = "";
+
+    public string Name { get; set; } = "";
+
+    public DateTimeOffset LastSeenAt { get; set; }
+}
+
+/// <summary>
+/// A checklist task: in a service type's template (<see cref="ServiceTypeId"/>), or an extra for one service
+/// (<see cref="ServiceId"/>, Elvanto's id). Exactly one of the two is set. Title and hint are ASCII: the screens' fonts.
+/// </summary>
+public sealed class ChecklistTask
+{
+    public Guid Id { get; set; }
+
+    public string? ServiceTypeId { get; set; }
+
+    public string? ServiceId { get; set; }
+
+    public Guid StationId { get; set; }
+
+    /// <summary><see cref="Contracts.TaskPhases"/>: before or after.</summary>
+    public string Phase { get; set; } = Contracts.TaskPhases.Before;
+
+    public int Order { get; set; }
+
+    public string Title { get; set; } = "";
+
+    public string? Hint { get; set; }
+
+    /// <summary>A page to open on a phone (the screen shows it as a QR code): https, for now; a wiki page later.</summary>
+    public string? Guide { get; set; }
+
+    /// <summary>Minutes after the start it is due by (negative: before it); null: no due time.</summary>
+    public int? DueMinutes { get; set; }
+
+    public bool NeedsCheck { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+/// <summary>A template task turned off for one service.</summary>
+public sealed class ChecklistSkip
+{
+    public string ServiceId { get; set; } = "";
+
+    public Guid TaskId { get; set; }
+
+    public DateTimeOffset At { get; set; }
+}
+
+/// <summary>
+/// A task's state for one service: done (by a station, the Director or a person), checked by the Director, or reopened by
+/// them (not done, with who sent it back). The title is a copy, so the history reads right after the template changes.
+/// </summary>
+public sealed class TaskTick
+{
+    public string ServiceId { get; set; } = "";
+
+    public Guid TaskId { get; set; }
+
+    public string Title { get; set; } = "";
+
+    public Guid StationId { get; set; }
+
+    public DateTimeOffset? DoneAt { get; set; }
+
+    public string? DoneBy { get; set; }
+
+    public DateTimeOffset? CheckedAt { get; set; }
+
+    public string? CheckedBy { get; set; }
+
+    public DateTimeOffset? ReopenedAt { get; set; }
+
+    public string? ReopenedBy { get; set; }
+}
+
 public enum DeviceCodeStatus { Pending, Approved, Denied, Collected }
 
 /// <summary>
@@ -306,6 +387,10 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
     public DbSet<FleetSettings> FleetSettings => Set<FleetSettings>();
     public DbSet<OAuthClient> OAuthClients => Set<OAuthClient>();
     public DbSet<OAuthGrant> OAuthGrants => Set<OAuthGrant>();
+    public DbSet<KnownServiceType> ServiceTypes => Set<KnownServiceType>();
+    public DbSet<ChecklistTask> ChecklistTasks => Set<ChecklistTask>();
+    public DbSet<ChecklistSkip> ChecklistSkips => Set<ChecklistSkip>();
+    public DbSet<TaskTick> TaskTicks => Set<TaskTick>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
     protected override void OnModelCreating(ModelBuilder builder)
@@ -369,6 +454,25 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
             e.HasData(new FleetSettings());
         });
         builder.Entity<OAuthClient>(e => e.ToTable("OAuthClients"));
+        builder.Entity<KnownServiceType>(e => e.ToTable("ServiceTypes"));
+        builder.Entity<ChecklistTask>(e =>
+        {
+            e.ToTable("ChecklistTasks");
+            e.HasOne<Station>().WithMany().HasForeignKey(t => t.StationId).OnDelete(DeleteBehavior.Cascade);
+            e.HasIndex(t => t.ServiceTypeId);
+            e.HasIndex(t => t.ServiceId);
+        });
+        builder.Entity<ChecklistSkip>(e =>
+        {
+            e.ToTable("ChecklistSkips");
+            e.HasKey(k => new { k.ServiceId, k.TaskId });
+            e.HasOne<ChecklistTask>().WithMany().HasForeignKey(k => k.TaskId).OnDelete(DeleteBehavior.Cascade);
+        });
+        builder.Entity<TaskTick>(e =>
+        {
+            e.ToTable("TaskTicks");
+            e.HasKey(t => new { t.ServiceId, t.TaskId });
+        });
         builder.Entity<OAuthGrant>(e =>
         {
             e.ToTable("OAuthGrants");

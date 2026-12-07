@@ -1,0 +1,141 @@
+using System.Net;
+using System.Net.Http.Json;
+using GSBC.ElvantoDisplay.Contracts;
+using GSBC.ElvantoDisplay.Server;
+using GSBC.ElvantoDisplay.Server.Checklists;
+using GSBC.ElvantoDisplay.Server.Data;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace GSBC.ElvantoDisplay.Tests;
+
+/// <summary>Checklist templates, one service's changes, and ticking and checking, through the web UI's API.</summary>
+public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory>
+{
+    static readonly Guid Mixer = new("2f1c0b8e-6a4d-4c7e-9b1a-000000000002");
+    // A type of its own per test: the tests share one database.
+    readonly ServiceType Sunday = new("type-" + Guid.NewGuid().ToString("N")[..8], "Sunday Mornings");
+
+    /// <summary>Elvanto's view, as a test sets it: the service on show (Sunday) and one next week (also Sunday).</summary>
+    async Task<(string Today, string NextWeek)> ServicesAsync()
+    {
+        string today = "svc-" + Guid.NewGuid().ToString("N")[..8], next = "svc-" + Guid.NewGuid().ToString("N")[..8];
+        DateTimeOffset start = DateTimeOffset.UtcNow.AddHours(3);
+        var cache = desk.Services.GetRequiredService<RunSheetCache>();
+        cache.Current = new RunSheet(today, "Morning Service", start, [], "", "", DateTimeOffset.UtcNow, Sunday);
+        cache.Roster = [new RosterService(today, "Morning Service", start, [], Sunday), new RosterService(next, "Morning Service", start.AddDays(7), [], Sunday)];
+        using IServiceScope scope = desk.Services.CreateScope();
+        await Checklists.RememberTypesAsync(scope.ServiceProvider.GetRequiredService<DeskDbContext>(), [Sunday], CancellationToken.None);
+        return (today, next);
+    }
+
+    [Fact]
+    public async Task A_template_task_is_on_every_service_of_its_type_unless_turned_off_and_extras_on_one()
+    {
+        (string today, string next) = await ServicesAsync();
+        HttpClient editor = await desk.SignedInAsync(Permissions.Tasks);
+
+        TaskView mics = await (await Post(editor, "/api/checklists/tasks",
+            new TaskRequest(null, Sunday.Id, null, Mixer, TaskPhases.Before, "Mics on ‘charge’", "Check all four.\nSpare batteries in the drawer.", null, -30, false))).JsonAsync<TaskView>();
+        Assert.Equal("Mics on 'charge'", mics.Title);
+        TaskView carols = await (await Post(editor, "/api/checklists/tasks",
+            new TaskRequest(null, null, next, Mixer, TaskPhases.Before, "Carols: choir mics", null, null, null, false))).JsonAsync<TaskView>();
+        Assert.True(carols.Extra);
+
+        ChecklistView todayView = await (await editor.GetAsync($"/api/checklists/services/{today}")).JsonAsync<ChecklistView>();
+        TaskView onToday = Assert.Single(todayView.Stations.Single(s => s.StationId == Mixer).Tasks);
+        Assert.Equal((mics.Id, "Sunday Mornings"), (onToday.Id, todayView.TypeName));
+        Assert.Equal(todayView.Start.AddMinutes(-30), onToday.Due);
+
+        ChecklistView nextView = await (await editor.GetAsync($"/api/checklists/services/{next}")).JsonAsync<ChecklistView>();
+        Assert.Equal([mics.Id, carols.Id], nextView.Stations.Single(s => s.StationId == Mixer).Tasks.Select(t => t.Id));
+
+        // Turned off for next week only: still on today, kept (marked skipped) in the services page's view of next week.
+        (await Post(editor, "/api/checklists/services/skip", new SkipRequest(next, mics.Id, true))).EnsureSuccessStatusCode();
+        nextView = await (await editor.GetAsync($"/api/checklists/services/{next}")).JsonAsync<ChecklistView>();
+        Assert.True(nextView.Stations.Single(s => s.StationId == Mixer).Tasks.Single(t => t.Id == mics.Id).Skipped);
+        ChecklistView live = await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>();
+        Assert.Contains(live.Stations.Single(s => s.StationId == Mixer).Tasks, t => t.Id == mics.Id);
+
+        UpcomingServiceView listed = (await (await editor.GetAsync("/api/checklists/services")).JsonAsync<List<UpcomingServiceView>>()).Single(s => s.Id == next);
+        Assert.Equal((1, 1), (listed.Extras, listed.Skipped));
+
+        TemplatesView templates = await (await editor.GetAsync("/api/checklists/templates")).JsonAsync<TemplatesView>();
+        Assert.Contains(templates.Types.Single(t => t.Id == Sunday.Id).Tasks, t => t.Id == mics.Id);
+        Assert.DoesNotContain(templates.Types.SelectMany(t => t.Tasks), t => t.Id == carols.Id);
+    }
+
+    [Theory]
+    [InlineData("Café lights", "can't show")]
+    [InlineData("A title much too long to fit on one row of the screen", "40 characters")]
+    [InlineData("   ", "Give the task a title")]
+    public async Task A_title_the_screens_cant_show_is_refused(string title, string problem)
+    {
+        await ServicesAsync();
+        HttpClient editor = await desk.SignedInAsync(Permissions.Tasks);
+        HttpResponseMessage r = await Post(editor, "/api/checklists/tasks", new TaskRequest(null, Sunday.Id, null, Mixer, TaskPhases.Before, title, null, null, null, false));
+        Assert.Equal(HttpStatusCode.BadRequest, r.StatusCode);
+        Assert.Contains(problem, (await r.JsonAsync<Problem>()).Message);
+    }
+
+    [Fact]
+    public async Task A_flagged_task_goes_done_then_checked_or_back_to_the_station()
+    {
+        (string today, _) = await ServicesAsync();
+        HttpClient editor = await desk.SignedInAsync(Permissions.Tasks);
+        TaskView desk1 = await (await Post(editor, "/api/checklists/tasks",
+            new TaskRequest(null, Sunday.Id, null, Mixer, TaskPhases.Before, "Desk scene loaded", null, null, null, true))).JsonAsync<TaskView>();
+
+        // The station ticks it (as a screen will): done, and waiting for the Director.
+        await StationTicksAsync(today, desk1.Id);
+        HttpClient director = await desk.SignedInAsync(Permissions.Direct);
+        ChecklistView view = await (await director.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>();
+        Assert.Equal((TaskStates.Done, "Mixer"), (State(view, desk1.Id).State, State(view, desk1.Id).DoneBy));
+        Assert.Contains(view.ToCheck, t => t.Id == desk1.Id);
+
+        // Reopened: open again, saying who sent it back.
+        (await Post(director, "/api/checklists/check", new CheckRequest(today, desk1.Id, Reopen: true))).EnsureSuccessStatusCode();
+        view = await (await director.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>();
+        Assert.Equal((TaskStates.Open, "Tester"), (State(view, desk1.Id).State, State(view, desk1.Id).ReopenedBy));
+        Assert.Equal(HttpStatusCode.Conflict, (await Post(director, "/api/checklists/check", new CheckRequest(today, desk1.Id, false))).StatusCode);
+
+        // Done again and checked.
+        await StationTicksAsync(today, desk1.Id);
+        (await Post(director, "/api/checklists/check", new CheckRequest(today, desk1.Id, Reopen: false))).EnsureSuccessStatusCode();
+        view = await (await director.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>();
+        Assert.Equal(TaskStates.Checked, State(view, desk1.Id).State);
+        Assert.DoesNotContain(view.ToCheck, t => t.Id == desk1.Id);
+
+        // The Director ticking a flagged task themselves: done and checked at once. Un-ticking clears both.
+        (await Post(director, "/api/checklists/tick", new TickRequest(today, desk1.Id, false))).EnsureSuccessStatusCode();
+        (await Post(director, "/api/checklists/tick", new TickRequest(today, desk1.Id, true))).EnsureSuccessStatusCode();
+        view = await (await director.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>();
+        Assert.Equal((TaskStates.Checked, "Tester", "Tester"), (State(view, desk1.Id).State, State(view, desk1.Id).DoneBy, State(view, desk1.Id).CheckedBy));
+    }
+
+    [Fact]
+    public async Task Changing_templates_and_ticking_need_their_permissions()
+    {
+        (string today, _) = await ServicesAsync();
+        HttpClient nobody = await desk.SignedInAsync();
+        Assert.Equal(HttpStatusCode.Forbidden, (await Post(nobody, "/api/checklists/tasks",
+            new TaskRequest(null, Sunday.Id, null, Mixer, TaskPhases.Before, "Anything", null, null, null, false))).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await Post(nobody, "/api/checklists/tick", new TickRequest(today, Guid.NewGuid(), true))).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await nobody.GetAsync("/api/checklists/templates")).StatusCode);
+    }
+
+    static TaskView State(ChecklistView view, Guid id) => view.Stations.SelectMany(s => s.Tasks).Single(t => t.Id == id);
+
+    async Task StationTicksAsync(string serviceId, Guid taskId)
+    {
+        using IServiceScope scope = desk.Services.CreateScope();
+        DeskDbContext db = scope.ServiceProvider.GetRequiredService<DeskDbContext>();
+        await Checklists.TickAsync(db, serviceId, (await db.ChecklistTasks.FindAsync(taskId))!, true, "Mixer", director: false);
+    }
+
+    static Task<HttpResponseMessage> Post(HttpClient client, string path, object body)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(body) };
+        request.Headers.Add("Origin", DeskFactory.PublicUrl);
+        return client.SendAsync(request);
+    }
+}

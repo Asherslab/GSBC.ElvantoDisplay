@@ -34,6 +34,7 @@
 //                    (Firmware/FirmwareReleases.cs)
 //   GET  /device/codes  {"salt", "print", "dev"}: salted SHA-256 of PRINT_PIN and DEV_PIN ("" if not set), so an
 //                    approved screen checks typed codes itself, without a ~2 s TLS handshake each time
+//   /api/checklists  the checklists: templates, a service's changes, ticks (Checklists/)
 //   /mcp             the MCP endpoint, for an app such as Claude Code acting as a signed-in person, with its OAuth
 //                    sign-in (/.well-known/oauth-*, /oauth/register, /oauth/authorize, /oauth/token; Mcp/OAuth.cs)
 //   /api/...         the web UI's API (Accounts/Accounts.cs, Devices/DeviceFlow.cs); everything else is the web UI
@@ -49,6 +50,7 @@ using GSBC.ElvantoDisplay.Server.Accounts;
 using GSBC.ElvantoDisplay.Server.Devices;
 using GSBC.ElvantoDisplay.Server.Firmware;
 using GSBC.ElvantoDisplay.Server.Mcp;
+using GSBC.ElvantoDisplay.Server.Checklists;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.EntityFrameworkCore;
 
@@ -106,6 +108,7 @@ app.MapDeviceReport();
 app.MapDeviceCommands();
 app.MapFirmware();
 app.MapMcpEndpoint();
+app.MapChecklists();
 
 // A screen asking who it is: 401 once its token is revoked (or never was), which sends it back to its approval QR code.
 app.MapGet("/device/me", async (HttpContext http, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>
@@ -399,9 +402,28 @@ class Changes
 }
 
 class Refresher(ElvantoClient elvanto, RunSheetCache cache, Progress progress, Changes changes, IConfiguration config,
-    ILogger<Refresher> log) : BackgroundService
+    IServiceScopeFactory scopes, ILogger<Refresher> log) : BackgroundService
 {
     static readonly TimeSpan Slow = TimeSpan.FromMinutes(1);
+    string _typesSeen = "";
+
+    // The service types Elvanto shows, kept so checklist templates can be made for them. Only when they change.
+    async Task RememberTypesAsync(Schedule sched, CancellationToken ct)
+    {
+        List<ServiceType> types = [.. sched.Roster.Select(r => r.Type).Append(sched.Current?.Type).OfType<ServiceType>().DistinctBy(t => t.Id).OrderBy(t => t.Id)];
+        string seen = string.Join('|', types.Select(t => t.Id + ":" + t.Name));
+        if (seen == _typesSeen) return;
+        try
+        {
+            using var scope = scopes.CreateScope();
+            await Checklists.RememberTypesAsync(scope.ServiceProvider.GetRequiredService<GSBC.ElvantoDisplay.Server.Data.DeskDbContext>(), types, ct);
+            _typesSeen = seen;
+        }
+        catch (Exception e) when (e is not OperationCanceledException)
+        {
+            log.LogWarning(e, "couldn't save the service types");
+        }
+    }
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
@@ -415,6 +437,7 @@ class Refresher(ElvantoClient elvanto, RunSheetCache cache, Progress progress, C
                 cache.Roster = sched.Roster;
                 cache.Current = sched.Current;
                 cache.Error = cache.Current == null ? "No upcoming service with a plan" : null;
+                await RememberTypesAsync(sched, ct);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {

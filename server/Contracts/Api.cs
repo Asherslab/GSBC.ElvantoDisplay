@@ -150,3 +150,61 @@ public sealed record ConnectAnswer(string Redirect);
 public sealed record ConnectionView(Guid Id, string ClientName, DateTimeOffset CreatedAt, DateTimeOffset? LastUsedAt);
 
 public sealed record ConnectionIdRequest(Guid Id);
+
+// --- Checklists (docs/desk.md, "Checklists") --------------------------------------------------------------------------
+
+/// <summary>A task's phase: before the service (setup) or after it (pack-down).</summary>
+public static class TaskPhases
+{
+    public const string Before = "before";
+    public const string After = "after";
+    public static readonly string[] All = [Before, After];
+}
+
+/// <summary>
+/// One task, in a template or resolved for a service. <c>DueMinutes</c>: due this many minutes after the start (negative:
+/// before it, -30 is "by T-30"); <c>Due</c> the time itself, for a service. <c>Extra</c>: added for one service only.
+/// <c>Skipped</c>: a template task turned off for this service (only in the services page's view). <c>State</c>: open, done or
+/// checked (done and checked by the Director); <c>ReopenedBy</c>: the Director sent it back.
+/// </summary>
+public sealed record TaskView(
+    Guid Id, Guid StationId, string Phase, int Order, string Title, string? Hint, string? Guide, int? DueMinutes, bool NeedsCheck,
+    bool Extra = false, bool Skipped = false, string State = "open", DateTimeOffset? Due = null,
+    DateTimeOffset? DoneAt = null, string? DoneBy = null, DateTimeOffset? CheckedAt = null, string? CheckedBy = null, string? ReopenedBy = null);
+
+public static class TaskStates
+{
+    public const string Open = "open";
+    public const string Done = "done";
+    public const string Checked = "checked";
+}
+
+public sealed record StationChecklist(Guid StationId, string Name, string Colour, StationKind Kind, IReadOnlyList<TaskView> Tasks);
+
+/// <summary>A service's checklists: its type's template with that service's changes, and the ticks so far.</summary>
+public sealed record ChecklistView(
+    string ServiceId, string ServiceName, DateTimeOffset Start, string? TypeId, string? TypeName,
+    IReadOnlyList<StationChecklist> Stations, IReadOnlyList<TaskView> ToCheck);
+
+public sealed record ServiceTypeView(string Id, string Name, IReadOnlyList<TaskView> Tasks);
+
+public sealed record TemplatesView(IReadOnlyList<ServiceTypeView> Types, IReadOnlyList<StationView> Stations);
+
+public sealed record UpcomingServiceView(string Id, string Name, DateTimeOffset Start, string? TypeId, string? TypeName, int Extras, int Skipped);
+
+/// <summary>A new task (no Id) or a change to one. A template's task names its ServiceTypeId; one service's extra its ServiceId.</summary>
+public sealed record TaskRequest(
+    Guid? Id, string? ServiceTypeId, string? ServiceId, Guid StationId, string Phase, string Title, string? Hint, string? Guide,
+    int? DueMinutes, bool NeedsCheck);
+
+public sealed record TaskIdRequest(Guid Id);
+
+/// <summary>Tasks in their new order (one station's, one phase's).</summary>
+public sealed record ReorderRequest(IReadOnlyList<Guid> Ids);
+
+public sealed record SkipRequest(string ServiceId, Guid TaskId, bool Skip);
+
+public sealed record TickRequest(string ServiceId, Guid TaskId, bool Done);
+
+/// <summary>The Director's answer to a done task that needs checking: checked, or reopened (sent back to the station).</summary>
+public sealed record CheckRequest(string ServiceId, Guid TaskId, bool Reopen);
