@@ -154,7 +154,7 @@ public static partial class DeviceFlow
             return Results.Ok(new PendingDeviceView(Show(code.UserCode), code.Mac, code.Firmware, code.CreatedAt, code.ExpiresAt, known));
         });
 
-        fleet.MapPost("/approve", async (ApproveDeviceRequest request, HttpContext http, DeskDbContext db, ILogger<DeviceCode> log) =>
+        fleet.MapPost("/approve", async (ApproveDeviceRequest request, HttpContext http, DeskDbContext db, FleetSignal signal, ILogger<DeviceCode> log) =>
         {
             string name = Names.Normalise(request.Name);
             if (Names.Problem(name) is { } problem)
@@ -183,6 +183,7 @@ public static partial class DeviceFlow
             code.DeviceId = device.Id;
             await db.SaveChangesAsync();
             log.LogInformation("screen {Name} ({Mac}) approved by {Person}", name, code.Mac, http.User.Identity?.Name);
+            signal.Signal();
             return Results.Ok((await DeviceViews(db, db.Devices.Where(d => d.Id == device.Id))).Single());
         });
 
@@ -212,10 +213,13 @@ public static partial class DeviceFlow
         });
 
         // The screen's token stops working at once; the screen shows its approval QR code again at its next request.
-        fleet.MapPost("/revoke", async (DeviceIdRequest request, DeskDbContext db) =>
-            await db.Devices.Where(d => d.Id == request.DeviceId)
-                .ExecuteUpdateAsync(s => s.SetProperty(d => d.TokenHash, (string?)null).SetProperty(d => d.RevokedAt, DateTimeOffset.UtcNow)) > 0
-                ? Results.Ok() : Results.NotFound());
+        fleet.MapPost("/revoke", async (DeviceIdRequest request, DeskDbContext db, FleetSignal signal) =>
+        {
+            int revoked = await db.Devices.Where(d => d.Id == request.DeviceId)
+                .ExecuteUpdateAsync(s => s.SetProperty(d => d.TokenHash, (string?)null).SetProperty(d => d.RevokedAt, DateTimeOffset.UtcNow));
+            signal.Signal();
+            return revoked > 0 ? Results.Ok() : Results.NotFound();
+        });
 
         fleet.MapPost("/remove", async (DeviceIdRequest request, DeskDbContext db) =>
             await db.Devices.Where(d => d.Id == request.DeviceId).ExecuteDeleteAsync() > 0 ? Results.Ok() : Results.NotFound());
@@ -224,10 +228,12 @@ public static partial class DeviceFlow
     private static async Task<List<DeviceView>> DeviceViews(DeskDbContext db, IQueryable<Device> devices)
     {
         Dictionary<Guid, string> people = await db.Users.ToDictionaryAsync(p => p.Id, p => p.DisplayName);
+        Dictionary<Guid, CommandView> commands = await DeviceCommands.LatestAsync(db, people);
         return [.. (await devices.ToListAsync()).Select(d => new DeviceView(d.Id, d.Name, d.Mac, d.StationId, d.Firmware, d.ApprovedAt,
             d.ApprovedBy is { } by && people.TryGetValue(by, out string? who) ? who : null, d.LastSeenAt, d.RevokedAt is not null,
             d.State is { } s ? new ScreenStateView(s.At, s.Channel, s.Path, s.Rssi, s.Ssid, s.UptimeSec, s.Reset, s.Sd, s.SdGb,
-                s.Heap, s.HeapLowest, s.HeapLargest, s.Psram) : null))];
+                s.Heap, s.HeapLowest, s.HeapLargest, s.Psram) : null,
+            d.Channel, commands.GetValueOrDefault(d.Id)))];
     }
 
     private static string? StationKindName(Station? station) => station?.Kind switch

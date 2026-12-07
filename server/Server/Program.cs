@@ -20,13 +20,15 @@
 //   GET  /events     server-sent events, so the displays need not poll: a `data:` line of
 //                    {"service", "done", "sheet", "fetched"} on connecting and whenever any of it changes
 //                    (sheet is the run sheet's version: fetch /display when it differs), else a ping
-//                    comment every 15 s
+//                    comment every 15 s. To an approved screen, also "cmds": [{"cmd", "id", "arg"}] when
+//                    something is asked of it (Devices/DeviceCommands.cs)
 //
 // Elvanto is fetched every minute, and every FAST_REFRESH_SECONDS (default 5) from an hour before the
 // service until every item is marked done or two hours past its estimated end, whichever is first.
 //
 //   POST /device/code, /device/token   a screen's enrolment (Devices/DeviceFlow.cs); GET /device/me its identity
 //   POST /device/state  an approved screen's report about itself, for the fleet page (Devices/DeviceReport.cs)
+//   POST /device/ack    a screen acknowledging a command it was sent in /events' `cmds` (Devices/DeviceCommands.cs)
 //   GET  /device/codes  {"salt", "print", "dev"}: salted SHA-256 of PRINT_PIN and DEV_PIN ("" if not set), so an
 //                    approved screen checks typed codes itself, without a ~2 s TLS handshake each time
 //   /api/...         the web UI's API (Accounts/Accounts.cs, Devices/DeviceFlow.cs); everything else is the web UI
@@ -49,6 +51,7 @@ var builder = WebApplication.CreateBuilder(args);
 var desk = DeskOptions.From(builder.Configuration);
 builder.AddDesk(desk);
 builder.AddDeviceFlow();
+builder.AddDeviceCommands();
 builder.Services.AddHttpClient<ElvantoClient>(c => c.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHttpClient<IppPrinter>(c => c.Timeout = TimeSpan.FromSeconds(60))
     // The printer's certificate is self-signed; this client only ever talks to it, on the LAN.
@@ -91,6 +94,7 @@ app.MapGet("/healthz", () => "ok");
 app.MapAccounts();
 app.MapDeviceFlow();
 app.MapDeviceReport();
+app.MapDeviceCommands();
 
 // A screen asking who it is: 401 once its token is revoked (or never was), which sends it back to its approval QR code.
 app.MapGet("/device/me", async (HttpContext http, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>
@@ -159,7 +163,8 @@ screens.MapPost("/progress", (ProgressState req, RunSheetCache cache, Progress p
 
 // Held open for as long as the display stays connected. Each wake (a change, or the ping interval) sends
 // the state if it differs from what this connection last sent, else a comment line as a keepalive.
-screens.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress progress, Changes changes, IConfiguration config, DeviceSeen seen) =>
+screens.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress progress, Changes changes, IConfiguration config, DeviceSeen seen,
+    FleetSignal fleet, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>
 {
     var ct = http.RequestAborted;
     var device = DeviceAuthentication.DeviceId(http.User);   // an approved screen: online for as long as this stream is open
@@ -169,19 +174,26 @@ screens.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress
     http.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
     int pinLength = config["PRINT_PIN"]?.Length ?? 0;
     string? last = null;
+    Dictionary<Guid, DateTimeOffset> sent = [];
     while (!ct.IsCancellationRequested)
     {
         var next = changes.Next;  // before reading the state, so a change in between still wakes us
+        var nextCommand = fleet.Next;
         var json = JsonSerializer.Serialize(StateJson(cache.Current, progress, pinLength));
         try
         {
-            await http.Response.WriteAsync(json != last ? $"data: {json}\n\n" : ": ping\n\n", ct);
+            // A command rides in the state line, which then goes even if the state hasn't changed.
+            var commands = device is { } id ? await DeviceCommands.DueAsync(db, id, sent, ct) : [];
+            var line = commands.Count > 0
+                ? $"data: {json[..^1]},\"cmds\":{JsonSerializer.Serialize(commands)}}}\n\n"
+                : json != last ? $"data: {json}\n\n" : ": ping\n\n";
+            await http.Response.WriteAsync(line, ct);
             await http.Response.Body.FlushAsync(ct);
         }
         catch (Exception e) when (e is OperationCanceledException or IOException) { break; }
         last = json;
         if (device is { } d) seen.Saw(d);
-        await Task.WhenAny(next, Task.Delay(TimeSpan.FromSeconds(15), ct));
+        await Task.WhenAny(next, nextCommand, Task.Delay(TimeSpan.FromSeconds(15), ct));
     }
 });
 

@@ -117,6 +117,42 @@ public sealed class Device
 
     /// <summary>Its last report about itself (<c>POST /device/state</c>); null until it sends one. Stored as JSON.</summary>
     public ScreenState? State { get; set; }
+
+    /// <summary>Which releases it installs (stable, beta, off), as set from the fleet page; null: whatever the screen has set itself.</summary>
+    public string? Channel { get; set; }
+}
+
+/// <summary>
+/// Something asked of a screen from the fleet page (identify, restart, set its channel, update now), sent down its event
+/// stream and acknowledged by it (<c>POST /device/ack</c>). Unacknowledged ones are sent again (a reconnect, or a minute
+/// on) until they expire: a restart asked for while a screen is off must not happen hours later.
+/// </summary>
+public sealed class DeviceCommand
+{
+    public Guid Id { get; set; }
+
+    public Guid DeviceId { get; set; }
+
+    /// <summary>One of <see cref="Contracts.ScreenCommands"/>.</summary>
+    public string Kind { get; set; } = "";
+
+    public string? Arg { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public Guid? CreatedBy { get; set; }
+
+    public DateTimeOffset ExpiresAt { get; set; }
+
+    /// <summary>When it last went down the screen's event stream.</summary>
+    public DateTimeOffset? SentAt { get; set; }
+
+    /// <summary>When the screen acknowledged it, with <see cref="Ok"/> and its words in <see cref="Result"/>.</summary>
+    public DateTimeOffset? DoneAt { get; set; }
+
+    public bool? Ok { get; set; }
+
+    public string? Result { get; set; }
 }
 
 /// <summary>A screen's report about itself, as <see cref="Contracts.ScreenStateView"/> describes it.</summary>
@@ -183,6 +219,7 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
     public DbSet<Station> Stations => Set<Station>();
     public DbSet<Device> Devices => Set<Device>();
     public DbSet<DeviceCode> DeviceCodes => Set<DeviceCode>();
+    public DbSet<DeviceCommand> DeviceCommands => Set<DeviceCommand>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
     protected override void OnModelCreating(ModelBuilder builder)
@@ -226,6 +263,12 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
             e.HasIndex(d => d.TokenHash).IsUnique();
             e.HasOne<Station>().WithMany().HasForeignKey(d => d.StationId).OnDelete(DeleteBehavior.SetNull);
             e.OwnsOne(d => d.State, s => s.ToJson());
+        });
+        builder.Entity<DeviceCommand>(e =>
+        {
+            e.ToTable("DeviceCommands");
+            e.HasOne<Device>().WithMany().HasForeignKey(c => c.DeviceId).OnDelete(DeleteBehavior.Cascade);
+            e.HasIndex(c => new { c.DeviceId, c.CreatedAt });
         });
         builder.Entity<DeviceCode>(e =>
         {

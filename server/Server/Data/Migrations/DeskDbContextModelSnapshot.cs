@@ -35,6 +35,9 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.Property<Guid?>("ApprovedBy")
                         .HasColumnType("uuid");
 
+                    b.Property<string>("Channel")
+                        .HasColumnType("text");
+
                     b.Property<string>("Firmware")
                         .HasColumnType("text");
 
@@ -116,6 +119,50 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.HasIndex("UserCode");
 
                     b.ToTable("DeviceCodes", (string)null);
+                });
+
+            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.DeviceCommand", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Arg")
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid?>("CreatedBy")
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("DeviceId")
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset?>("DoneAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Kind")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<bool?>("Ok")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Result")
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset?>("SentAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("DeviceId", "CreatedAt");
+
+                    b.ToTable("DeviceCommands", (string)null);
                 });
 
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.Invitation", b =>
@@ -481,6 +528,15 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                         });
 
                     b.Navigation("State");
+                });
+
+            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.DeviceCommand", b =>
+                {
+                    b.HasOne("GSBC.ElvantoDisplay.Server.Data.Device", null)
+                        .WithMany()
+                        .HasForeignKey("DeviceId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.PersonRole", b =>

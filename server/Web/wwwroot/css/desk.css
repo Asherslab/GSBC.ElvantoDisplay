@@ -281,7 +281,9 @@ button, input, select { font: inherit; color: inherit; }
 .sheet-heading { grid-template-columns: 72px 1fr; min-height: 40px; padding-top: 20px; font-size: var(--t-row); font-weight: 700; color: var(--bone); }
 .fleet-row { grid-template-columns: 12px minmax(0, 1fr) auto auto; }
 .fleet-row .health { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; white-space: normal; }
-.fleet-edit { grid-template-columns: minmax(0, 1fr) 200px auto; align-items: end; padding: 14px 0; }
+.fleet-edit { grid-template-columns: minmax(0, 1fr) 200px 200px auto; align-items: end; padding: 14px 0; }
+.fleet-row .detail.warn { color: var(--amber); }
+.fleet-row .actions { flex-wrap: wrap; }
 .person-row { grid-template-columns: minmax(0, 1fr) auto auto; }
 .invite-row { grid-template-columns: minmax(0, 1fr) auto; }
 .code-entry .btn { min-height: 44px; }

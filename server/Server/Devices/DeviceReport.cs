@@ -18,7 +18,7 @@ public static class DeviceReport
 
     public static void MapDeviceReport(this WebApplication app)
     {
-        app.MapPost("/device/state", async (StateReport report, HttpContext http, DeskDbContext db) =>
+        app.MapPost("/device/state", async (StateReport report, HttpContext http, DeskDbContext db, FleetSignal signal) =>
         {
             if (DeviceAuthentication.DeviceId(http.User) is not { } id || await db.Devices.FindAsync(id) is not { } device)
                 return Results.Unauthorized();
@@ -44,6 +44,7 @@ public static class DeviceReport
                 device.Firmware = fw;
             device.LastSeenAt = now;
             await db.SaveChangesAsync();
+            signal.Signal();
             return Results.NoContent();
         }).RequireAuthorization(p => p.AddAuthenticationSchemes(DeviceAuthentication.SchemeName).RequireAuthenticatedUser());
     }

@@ -43,10 +43,38 @@ public enum StationKind { Checklist, Overview }
 
 public sealed record StationView(Guid Id, string Name, StationKind Kind, int Order, string Colour);
 
-/// <summary>A screen as the fleet page lists it. <c>StationId</c> null: schedule only. <c>State</c>: its last report, if any.</summary>
+/// <summary>
+/// A screen as the fleet page lists it. <c>StationId</c> null: schedule only. <c>State</c>: its last report, if any.
+/// <c>Channel</c>: set from the fleet page (null: the screen's own). <c>LastCommand</c>: the latest thing asked of it.
+/// </summary>
 public sealed record DeviceView(
     Guid Id, string Name, string Mac, Guid? StationId, string? Firmware,
-    DateTimeOffset ApprovedAt, string? ApprovedBy, DateTimeOffset? LastSeenAt, bool Revoked, ScreenStateView? State = null);
+    DateTimeOffset ApprovedAt, string? ApprovedBy, DateTimeOffset? LastSeenAt, bool Revoked, ScreenStateView? State = null,
+    string? Channel = null, CommandView? LastCommand = null);
+
+/// <summary>What can be asked of a screen from the fleet page.</summary>
+public static class ScreenCommands
+{
+    /// <summary>Show its name full-screen for half a minute, to find it at the desk.</summary>
+    public const string Identify = "identify";
+
+    public const string Restart = "restart";
+
+    /// <summary>Arg: stable, beta or off. Also becomes the screen's channel on the server.</summary>
+    public const string Channel = "channel";
+
+    /// <summary>Install its update now, even during a service.</summary>
+    public const string Update = "update";
+
+    public static readonly string[] All = [Identify, Restart, Channel, Update];
+
+    public static readonly string[] Channels = ["stable", "beta", "off"];
+}
+
+public sealed record CommandRequest(IReadOnlyList<Guid> DeviceIds, string Kind, string? Arg);
+
+/// <summary>Status: waiting (not sent yet), sent, done, failed, expired.</summary>
+public sealed record CommandView(Guid Id, string Kind, string? Arg, DateTimeOffset CreatedAt, string? CreatedBy, string Status, string? Result, DateTimeOffset? DoneAt);
 
 /// <summary>
 /// What a screen last said about itself (it reports when its event stream connects and every few minutes after).
