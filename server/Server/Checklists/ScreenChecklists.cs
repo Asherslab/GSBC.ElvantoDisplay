@@ -14,60 +14,59 @@ namespace GSBC.ElvantoDisplay.Server.Checklists;
 /// ticked), and the Director's screen also checks or reopens other stations' tasks (<c>POST /device/check</c>).
 /// </summary>
 /// <remarks>
-/// The JSON is small and plain for the ESP32: ASCII text (its fonts), times as Unix seconds, short keys.
+/// The JSON is small and plain for the ESP32: ASCII text (its fonts), times as Unix seconds, short keys, colours as
+/// "#rrggbb". Every screen with a station gets one, even with no service on show ("service" empty) or no tasks: its
+/// tabs depend on it.
 /// <code>
-/// {"version", "service", "start", "station", "kind": "checklist"|"overview",
-///  "tasks": [{"id", "ph": "b"|"a", "t", "h", "g", "due", "chk", "st": "o"|"d"|"c", "by", "re"}],   its own tasks
-///  "stations": [{"name", "colour", "done", "total", "open": [{"id", "ph", "t", "due"}]}],          overview: the others
-///  "check": [{"id", "t", "station", "by"}]}                                                         overview: to check
+/// {"version", "service", "name", "start", "station", "colour", "kind": "checklist"|"overview",
+///  "tasks": [task],                                   its own
+///  "stations": [{"name", "colour", "tasks": [task]}], overview: every other station with tasks
+///  "check": [{"id", "t", "station", "by"}]}           overview: done, waiting for the Director's check
+/// task: {"id", "ph": "b"|"a", "t", "h", "g", "due", "chk", "st": "o"|"d"|"c", "by", "re"}
 /// </code>
-/// A task's "st" is never "c" on a checklist screen: the station never sees the Director's check.
+/// A station's screen never sees "c" on its own tasks: the station never sees the Director's check.
 /// </remarks>
 public static class ScreenChecklists
 {
     static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = null };
 
-    /// <summary>The screen's checklist and its version, or null: no station, no service on show, or no tasks.</summary>
+    /// <summary>The screen's checklist and its version, or null: it has no station.</summary>
     internal static async Task<(object Body, string Version)?> ForAsync(DeskDbContext db, RunSheetCache cache, Guid deviceId, CancellationToken ct = default)
     {
-        if (Checklists.Current(cache) is not { } service)
+        if (await db.Devices.AsNoTracking().Where(d => d.Id == deviceId).Select(d => d.StationId).FirstOrDefaultAsync(ct) is not { } stationId
+            || await db.Stations.AsNoTracking().FirstOrDefaultAsync(s => s.Id == stationId, ct) is not { } station)
             return null;
-        if (await db.Devices.AsNoTracking().Where(d => d.Id == deviceId).Select(d => d.StationId).FirstOrDefaultAsync(ct) is not { } stationId)
-            return null;
-        ChecklistView view = await Checklists.ResolveAsync(db, service);
-        if (view.Stations.FirstOrDefault(s => s.StationId == stationId) is not { } mine)
-            return null;
-        bool overview = mine.Kind == StationKind.Overview;
-        if (mine.Tasks.Count == 0 && (!overview || view.Stations.All(s => s.Tasks.Count == 0)))
-            return null;
-
-        static long Unix(DateTimeOffset? t) => t?.ToUnixTimeSeconds() ?? 0;
+        bool overview = station.Kind == StationKind.Overview;
         var body = new Dictionary<string, object?>
         {
-            ["service"] = service.Id,
-            ["start"] = service.Start.ToUnixTimeSeconds(),
-            ["station"] = Html.Ascii(mine.Name),
-            ["kind"] = overview ? "overview" : "checklist",
-            ["tasks"] = mine.Tasks.Select(t => new
+            ["service"] = "", ["name"] = "", ["start"] = 0L,
+            ["station"] = Html.Ascii(station.Name), ["colour"] = station.Colour, ["kind"] = overview ? "overview" : "checklist",
+            ["tasks"] = Array.Empty<object>(),
+        };
+        if (Checklists.Current(cache) is { } service)
+        {
+            ChecklistView view = await Checklists.ResolveAsync(db, service);
+            static long Unix(DateTimeOffset? t) => t?.ToUnixTimeSeconds() ?? 0;
+            object Task(TaskView t, bool seesCheck) => new
             {
                 id = t.Id, ph = t.Phase == TaskPhases.Before ? "b" : "a", t = t.Title, h = t.Hint ?? "", g = t.Guide ?? "", due = Unix(t.Due),
                 chk = t.NeedsCheck,
-                st = t.State == TaskStates.Open ? "o" : overview && t.State == TaskStates.Checked ? "c" : "d",
+                st = t.State == TaskStates.Open ? "o" : seesCheck && t.State == TaskStates.Checked ? "c" : "d",
                 by = Html.Ascii(t.DoneBy ?? ""), re = Html.Ascii(t.ReopenedBy ?? ""),
-            }).ToList(),
-        };
-        if (overview)
-        {
-            body["stations"] = view.Stations.Where(s => s.StationId != stationId && s.Tasks.Count > 0).Select(s => new
+            };
+            body["service"] = service.Id;
+            body["name"] = Html.Ascii(service.Name);
+            body["start"] = service.Start.ToUnixTimeSeconds();
+            body["tasks"] = view.Stations.FirstOrDefault(s => s.StationId == stationId)?.Tasks.Select(t => Task(t, overview)).ToList() ?? [];
+            if (overview)
             {
-                name = Html.Ascii(s.Name), colour = s.Colour,
-                done = s.Tasks.Count(t => t.State != TaskStates.Open), total = s.Tasks.Count,
-                open = s.Tasks.Where(t => t.State == TaskStates.Open).Select(t => new { id = t.Id, ph = t.Phase == TaskPhases.Before ? "b" : "a", t = t.Title, due = Unix(t.Due) }).ToList(),
-            }).ToList();
-            body["check"] = view.ToCheck.Select(t => new
-            {
-                id = t.Id, t = t.Title, station = Html.Ascii(view.Stations.First(s => s.StationId == t.StationId).Name), by = Html.Ascii(t.DoneBy ?? ""),
-            }).ToList();
+                body["stations"] = view.Stations.Where(s => s.StationId != stationId && s.Tasks.Count > 0)
+                    .Select(s => new { name = Html.Ascii(s.Name), colour = s.Colour, tasks = s.Tasks.Select(t => Task(t, true)).ToList() }).ToList();
+                body["check"] = view.ToCheck.Select(t => new
+                {
+                    id = t.Id, t = t.Title, station = Html.Ascii(view.Stations.First(s => s.StationId == t.StationId).Name), by = Html.Ascii(t.DoneBy ?? ""),
+                }).ToList();
+            }
         }
         string version = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(body, Json)))[..16];
         body = new Dictionary<string, object?> { ["version"] = version }.Concat(body).ToDictionary();
