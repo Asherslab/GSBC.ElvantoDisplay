@@ -42,10 +42,13 @@ public static class Accounts
                 o.DefaultScheme = Devices.DeviceAuthentication.Smart;
                 o.DefaultChallengeScheme = Devices.DeviceAuthentication.Smart;
             })
+            // An app's token on /mcp (Mcp/OAuth.cs) starts "mcp_".
             .AddPolicyScheme(Devices.DeviceAuthentication.Smart, null, o => o.ForwardDefaultSelector = c =>
-                c.Request.Headers.Authorization.ToString().StartsWith("Bearer ", StringComparison.Ordinal)
-                    ? Devices.DeviceAuthentication.SchemeName
-                    : IdentityConstants.ApplicationScheme)
+                c.Request.Headers.Authorization.ToString() is var auth && auth.StartsWith("Bearer " + Mcp.OAuth.Prefix, StringComparison.Ordinal)
+                    ? Mcp.OAuth.SchemeName
+                    : auth.StartsWith("Bearer ", StringComparison.Ordinal)
+                        ? Devices.DeviceAuthentication.SchemeName
+                        : IdentityConstants.ApplicationScheme)
             .AddScheme<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions, Devices.DeviceAuthentication>(Devices.DeviceAuthentication.SchemeName, null)
             .AddIdentityCookies();
 

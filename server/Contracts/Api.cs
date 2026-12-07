@@ -134,3 +134,19 @@ public sealed record LiveService(string Id, string Name, DateTimeOffset Start, s
 
 /// <summary>A run sheet item. When: before | during | after. Song: the verses or arrangement line under a song.</summary>
 public sealed record LiveItem(string Id, bool Heading, string When, string Title, string Song, string Notes, int DurationSec, DateTimeOffset Start);
+
+// --- Connecting an app (an MCP client such as Claude) to act as you: the /connect page ------------------------------------
+
+/// <summary>The app's sign-in request, as the server sealed it into the /connect page's address.</summary>
+public sealed record ConnectRequest(string Request);
+
+/// <summary>What the /connect page asks you about: the app's own name for itself, and where it sends you back to.</summary>
+public sealed record ConnectView(string ClientName, string ReturnsTo, bool OnThisComputer);
+
+/// <summary>Where the browser goes next: back to the app, with its code (or the refusal).</summary>
+public sealed record ConnectAnswer(string Redirect);
+
+/// <summary>An app connected as you.</summary>
+public sealed record ConnectionView(Guid Id, string ClientName, DateTimeOffset CreatedAt, DateTimeOffset? LastUsedAt);
+
+public sealed record ConnectionIdRequest(Guid Id);

@@ -206,6 +206,55 @@ public sealed class FleetSettings
     public string? HoldVersion { get; set; }
 }
 
+/// <summary>
+/// An app that signs people in to the MCP endpoint (Mcp/OAuth.cs): registered by the app itself (OAuth dynamic client
+/// registration), public (no secret: PKCE protects each sign-in), and only ever sent back to an address it registered.
+/// </summary>
+public sealed class OAuthClient
+{
+    public string Id { get; set; } = "";
+
+    public string Name { get; set; } = "";
+
+    public List<string> RedirectUris { get; set; } = [];
+
+    public DateTimeOffset CreatedAt { get; set; }
+}
+
+/// <summary>
+/// A person's yes to an app: first an authorization code (single use, minutes), then an access token (an hour) and a
+/// refresh token (renewed at each use, lapses after <see cref="Accounts.Tokens.Session"/> unused). Only hashes are stored.
+/// Removing the person or the grant ends the app's access at once.
+/// </summary>
+public sealed class OAuthGrant
+{
+    public Guid Id { get; set; }
+
+    public string ClientId { get; set; } = "";
+
+    public Guid PersonId { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset? LastUsedAt { get; set; }
+
+    public string? CodeHash { get; set; }
+
+    public string? CodeChallenge { get; set; }
+
+    public string RedirectUri { get; set; } = "";
+
+    public DateTimeOffset? CodeExpiresAt { get; set; }
+
+    public string? AccessHash { get; set; }
+
+    public DateTimeOffset? AccessExpiresAt { get; set; }
+
+    public string? RefreshHash { get; set; }
+
+    public DateTimeOffset? RefreshExpiresAt { get; set; }
+}
+
 public enum DeviceCodeStatus { Pending, Approved, Denied, Collected }
 
 /// <summary>
@@ -255,6 +304,8 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
     public DbSet<DeviceCommand> DeviceCommands => Set<DeviceCommand>();
     public DbSet<FirmwareImage> FirmwareImages => Set<FirmwareImage>();
     public DbSet<FleetSettings> FleetSettings => Set<FleetSettings>();
+    public DbSet<OAuthClient> OAuthClients => Set<OAuthClient>();
+    public DbSet<OAuthGrant> OAuthGrants => Set<OAuthGrant>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
     protected override void OnModelCreating(ModelBuilder builder)
@@ -316,6 +367,16 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
             e.ToTable("FleetSettings");
             e.Property(f => f.Id).ValueGeneratedNever();
             e.HasData(new FleetSettings());
+        });
+        builder.Entity<OAuthClient>(e => e.ToTable("OAuthClients"));
+        builder.Entity<OAuthGrant>(e =>
+        {
+            e.ToTable("OAuthGrants");
+            e.HasOne<OAuthClient>().WithMany().HasForeignKey(g => g.ClientId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne<Person>().WithMany().HasForeignKey(g => g.PersonId).OnDelete(DeleteBehavior.Cascade);
+            e.HasIndex(g => g.CodeHash).IsUnique();
+            e.HasIndex(g => g.AccessHash).IsUnique();
+            e.HasIndex(g => g.RefreshHash).IsUnique();
         });
         builder.Entity<DeviceCode>(e =>
         {
