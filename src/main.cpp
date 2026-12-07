@@ -674,8 +674,10 @@ static bool installUpdate(const uint8_t *img, int size) {
   return err == ESP_OK;
 }
 
-// Set by the developer menu to check now rather than wait for the next scheduled check.
+// Set by the developer menu, or the fleet page's "update now", to check now rather than wait for the next scheduled check.
 static volatile bool updateNow = false;
+// The fleet page's "update now" waiting for its outcome: acknowledged once the check has decided (see commands).
+static void ackUpdate(bool ok, const String &result);
 static String updateMsg;  // the last check's outcome, for the developer menu (under `lock`)
 
 static void setUpdateMsg(const String &m) {
@@ -736,6 +738,7 @@ static void checkForUpdate() {
     if (strcmp(a["name"] | "", "firmware.bin") == 0) url = a["browser_download_url"] | "";
   if (!url.length()) { setUpdateMsg(String(tag) + " has no firmware"); Serial.printf("update: %s has no firmware.bin\n", tag); return; }
   setUpdateMsg(String("Downloading ") + tag + "...");
+  ackUpdate(true, String("Installing ") + tag);  // said now: a successful install restarts without coming back here
 
   // Download into PSRAM in the background (the display is undisturbed), then copy to flash in one
   // short burst (~5 s) with the backlight off, so the glitching isn't seen. If that fails, fall
@@ -1010,6 +1013,10 @@ static void fetchTask(void *) {
       updateNow = false;
       lastUpdateCheck = millis();
       checkForUpdate();
+      xSemaphoreTake(lock, portMAX_DELAY);
+      String outcome = updateMsg;
+      xSemaphoreGive(lock);
+      ackUpdate(!outcome.startsWith("Check failed"), outcome);  // only if the fleet page asked
     }
     if (!tokenChecked) { tokenChecked = true; checkToken(); }
     if (enrolWanted) { enrol(); continue; }
@@ -1142,10 +1149,99 @@ static bool postState() {
   return code > 0 && code < 500;
 }
 
+// ---------- commands ----------
+// The fleet page asks things of a screen (identify, restart, set its update channel, update now); they arrive in the
+// events stream's state line as "cmds": [{"cmd", "id", "arg"}] and each is acknowledged (POST /device/ack) with what
+// came of it. The server sends an unacknowledged command again a minute later and on every reconnect, so one already
+// handled is only acknowledged again. A restart is acknowledged first and happens only if that got through: otherwise
+// the resend would restart it twice.
+
+struct Command { String kind, id, arg; };
+static std::vector<Command> commandsDue;  // from handleEvent; both run on the events task
+struct Handled { String id, result; bool ok = false; };
+static Handled handled[4];
+static int handledNext = 0;
+static String updateCommandId;  // under `lock`: an "update now" whose outcome is still to be acknowledged
+static volatile uint32_t identifyUntil = 0;
+static volatile bool identifyWanted = false;
+
+// True once the server has it (or no longer wants it: 404, the command expired).
+static bool postAck(const String &id, bool ok, const String &result) {
+  JsonDocument r;
+  r["id"] = id;
+  r["ok"] = ok;
+  r["result"] = result;
+  String body;
+  serializeJson(r, body);
+  WiFiClientSecure c;
+  int code = 0;
+  serverRequest(c, "POST", "/device/ack", body, code);
+  c.stop();
+  Serial.printf("command: %s acknowledged (%d): %s\n", id.c_str(), code, result.c_str());
+  return code == 204 || code == 404;
+}
+
+static void remember(const String &id, bool ok, const String &result) {
+  handled[handledNext] = {id, result, ok};
+  handledNext = (handledNext + 1) % 4;
+}
+
+static void ackUpdate(bool ok, const String &result) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  String id = updateCommandId;
+  updateCommandId = "";
+  xSemaphoreGive(lock);
+  if (!id.length()) return;
+  remember(id, ok, result);
+  postAck(id, ok, result);
+}
+
+static void runCommand(const Command &cmd) {
+  for (auto &h : handled)
+    if (h.id == cmd.id) { postAck(h.id, h.ok, h.result); return; }
+  Serial.printf("command: %s %s\n", cmd.kind.c_str(), cmd.arg.c_str());
+  if (cmd.kind == "identify") {
+    identifyUntil = millis() + 30000;
+    identifyWanted = true;
+    remember(cmd.id, true, "Shown for 30 s");
+    postAck(cmd.id, true, "Shown for 30 s");
+  } else if (cmd.kind == "restart") {
+    if (!postAck(cmd.id, true, "Restarting")) return;
+    flushStorage(3000);
+    esp_restart();
+  } else if (cmd.kind == "channel") {
+    bool ok = cmd.arg == "stable" || cmd.arg == "beta" || cmd.arg == "off";
+    if (ok) saveChannel(cmd.arg);
+    String result = ok ? "Updates: " + cmd.arg : "Unknown channel " + cmd.arg;
+    remember(cmd.id, ok, result);
+    postAck(cmd.id, ok, result);
+  } else if (cmd.kind == "update") {
+    // The fetch task checks, and acknowledges with the outcome (ackUpdate).
+    xSemaphoreTake(lock, portMAX_DELAY);
+    updateCommandId = cmd.id;
+    xSemaphoreGive(lock);
+    updateNow = true;
+    if (fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
+  } else {
+    remember(cmd.id, false, "This firmware doesn't know " + cmd.kind);
+    postAck(cmd.id, false, "This firmware doesn't know " + cmd.kind);
+  }
+}
+
+static void runCommands() {
+  while (!commandsDue.empty()) {
+    Command cmd = commandsDue.front();
+    commandsDue.erase(commandsDue.begin());
+    runCommand(cmd);
+  }
+}
+
 static void handleEvent(const String &line) {
   if (!line.startsWith("data:")) return;  // pings (": ping") and anything else
   JsonDocument d;
   if (deserializeJson(d, line.c_str() + 5)) return;
+  for (JsonObject c : d["cmds"].as<JsonArray>())
+    commandsDue.push_back({c["cmd"] | "", c["id"] | "", c["arg"] | ""});
   String sheet = d["sheet"] | "";
   time_t fetched = d["fetched"] | 0L;
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -1206,6 +1302,7 @@ static void eventsTask(void *) {
         if (ch == '\n') { handleEvent(line); line = ""; }
         else if (ch != '\r' && line.length() < 2048) line += (char)ch;
       }
+      runCommands();
       if (millis() - stateAt > stateWait) {
         stateWait = postState() ? STATE_MS : STATE_RETRY_MS;
         stateAt = millis();
@@ -1473,6 +1570,30 @@ static void message(const String &a, const String &b = "") {
   s.setFont(&fonts::FreeSans9pt7b);
   s.setTextColor(C_DIM);
   s.drawString(b, W / 2, VIEW_H / 2 + 18);
+  publishContent(contentCur ^ 1, VIEW_H);
+}
+
+// The fleet page's "identify": this screen's name, as big as it goes, so it can be found at the desk. A tap or 30 s
+// puts the run sheet back.
+static void drawIdentify() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  String name = screenName.length() ? screenName : String("This screen");
+  xSemaphoreGive(lock);
+  String station;
+  int open = name.lastIndexOf(" (");
+  if (open > 0 && name.endsWith(")")) { station = name.substring(open + 2, name.length() - 1); name = name.substring(0, open); }
+  LGFX_Sprite &s = newContent(VIEW_H);
+  s.fillRect(0, 0, W, VIEW_H, C_ACCENT);
+  s.setTextDatum(textdatum_t::middle_center);
+  s.setTextColor(C_BG);
+  s.setFont(&fonts::FreeSansBold24pt7b);
+  s.setTextSize(name.length() <= 10 ? 1.5f : 1.0f);
+  s.drawString(name, W / 2, VIEW_H / 2 - 30);
+  s.setTextSize(1);
+  s.setFont(&fonts::FreeSans18pt7b);
+  if (station.length()) s.drawString(station, W / 2, VIEW_H / 2 + 40);
+  s.setFont(&fonts::FreeSans12pt7b);
+  s.drawString("Found from the fleet page. Tap to close.", W / 2, VIEW_H - 40);
   publishContent(contentCur ^ 1, VIEW_H);
 }
 
@@ -3167,7 +3288,18 @@ void loop() {
 
   // While the print or roster screen is up, list changes wait until it closes (each redraws on closing).
   static bool rebuildLater = false;
-  bool overlay = printMode || rosterMode || devMode || enrolNow.active;
+  static bool identifying = false;
+  if (identifyWanted) {
+    identifyWanted = false;
+    if (!printMode && !rosterMode && !devMode && !enrolNow.active) {
+      identifying = true;
+      savedScroll = scrollY;
+      scrollY = 0;
+      velocity = 0;
+      drawIdentify();
+    }
+  }
+  bool overlay = printMode || rosterMode || devMode || enrolNow.active || identifying;
   if (overlay && rebuild) { rebuildLater = true; rebuild = false; }
   if (!overlay && (rebuild || rebuildLater || !haveContent)) {
     rebuildContent(now);
@@ -3241,12 +3373,19 @@ void loop() {
     else if (swiped >= 0) pageRoster(swipeDx < 0 ? 1 : -1);
   } else if (enrolNow.active) {
     // Nothing to tap: approving happens on a phone.
+  } else if (identifying) {
+    if (tap || (int32_t)(ms - identifyUntil) >= 0) {
+      identifying = false;
+      scrollY = savedScroll;
+      rebuildContent(now);
+      rebuildLater = false;
+    }
   } else {
     if (tap && ty < HEADER_H && tx >= W - 74) openPrint();
     else if (tap && ty < HEADER_H && tx >= W - 134) openRoster();
     else swipeItem(updateScroll(dt), now);
   }
-  if (printMode || rosterMode || devMode || enrolNow.active) lastTouchMs = ms;  // counts as in use; don't move the list under it
+  if (printMode || rosterMode || devMode || enrolNow.active || identifying) lastTouchMs = ms;  // counts as in use; don't move the list under it
   else updateFollow(ms, dt);
   publishScroll();
 
