@@ -18,7 +18,7 @@ namespace GSBC.ElvantoDisplay.Server.Checklists;
 /// <code>
 /// {"version", "service", "start", "station", "kind": "checklist"|"overview",
 ///  "tasks": [{"id", "ph": "b"|"a", "t", "h", "g", "due", "chk", "st": "o"|"d"|"c", "by", "re"}],   its own tasks
-///  "stations": [{"name", "colour", "done", "total", "open": [{"id", "t", "due"}]}],                overview: the others
+///  "stations": [{"name", "colour", "done", "total", "open": [{"id", "ph", "t", "due"}]}],          overview: the others
 ///  "check": [{"id", "t", "station", "by"}]}                                                         overview: to check
 /// </code>
 /// A task's "st" is never "c" on a checklist screen: the station never sees the Director's check.
@@ -62,7 +62,7 @@ public static class ScreenChecklists
             {
                 name = Html.Ascii(s.Name), colour = s.Colour,
                 done = s.Tasks.Count(t => t.State != TaskStates.Open), total = s.Tasks.Count,
-                open = s.Tasks.Where(t => t.State == TaskStates.Open).Select(t => new { id = t.Id, t = t.Title, due = Unix(t.Due) }).ToList(),
+                open = s.Tasks.Where(t => t.State == TaskStates.Open).Select(t => new { id = t.Id, ph = t.Phase == TaskPhases.Before ? "b" : "a", t = t.Title, due = Unix(t.Due) }).ToList(),
             }).ToList();
             body["check"] = view.ToCheck.Select(t => new
             {
