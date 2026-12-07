@@ -39,8 +39,8 @@
             </div>
             <div class="field">
                 <label for="wiki-slug">Address</label>
-                <input id="wiki-slug" value="@_slug" @oninput="e => { _slug = e.Value?.ToString(); _slugTouched = true; }" maxlength="60" spellcheck="false" autocomplete="off" />
-                <span class="hint">/wiki/@_slug</span>
+                <input id="wiki-slug" value="@_slug" @oninput="e => { _slug = e.Value?.ToString(); _slugTouched = true; }" maxlength="60" spellcheck="false" autocomplete="off" placeholder="mixer-before-the-service" />
+                <span class="hint">Made from the title: the page opens at /wiki/@(string.IsNullOrEmpty(_slug) ? "…" : _slug)</span>
             </div>
             <label class="check">
                 <input type="checkbox" @bind="_desk" />
@@ -55,12 +55,21 @@
             <div class="field">
                 <label for="wiki-body">Markdown</label>
                 <textarea id="wiki-body" value="@_body" @oninput="BodyChanged" spellcheck="true"
-                          placeholder="## Before the service&#10;&#10;1. Turn the desk on at the wall.&#10;2. Load scene **Sunday**."></textarea>
-                <span class="hint"># heading, **bold**, 1. numbered steps, - [ ] a tick list, [a link](https://…), | tables |</span>
+                          placeholder="@BodyExample"></textarea>
+                <span class="hint">## heading · **bold** · 1. steps · - [ ] tick list · [link](https://…) · tables with |</span>
             </div>
             <div class="field">
                 <span class="label">Preview</span>
-                <div class="wiki-body wiki-preview">@((MarkupString)_preview)</div>
+                <div class="wiki-body wiki-preview">
+                    @if (string.IsNullOrWhiteSpace(_body))
+                    {
+                        <p class="muted">The page appears here as you write it.</p>
+                    }
+                    else
+                    {
+                        @((MarkupString)_preview)
+                    }
+                </div>
             </div>
         </div>
 
@@ -128,6 +137,8 @@
     string _preview = "";
     bool _desk, _slugTouched, _busy, _removing, _loading = true;
     CancellationTokenSource? _previewDelay;
+
+    const string BodyExample = "## Before the service\n\n1. Turn the desk on at the wall.\n2. Load scene **Sunday**.";
 
     bool IsNew => Slug == "new";
     bool Editing => IsNew || Mode == "edit";
