@@ -46,11 +46,12 @@ public sealed record StationView(Guid Id, string Name, StationKind Kind, int Ord
 /// <summary>
 /// A screen as the fleet page lists it. <c>StationId</c> null: schedule only. <c>State</c>: its last report, if any.
 /// <c>Channel</c>: set from the fleet page (null: the screen's own). <c>LastCommand</c>: the latest thing asked of it.
+/// <c>Target</c>: the firmware it should run (its channel's release, or the hold), if the server has one for it.
 /// </summary>
 public sealed record DeviceView(
     Guid Id, string Name, string Mac, Guid? StationId, string? Firmware,
     DateTimeOffset ApprovedAt, string? ApprovedBy, DateTimeOffset? LastSeenAt, bool Revoked, ScreenStateView? State = null,
-    string? Channel = null, CommandView? LastCommand = null);
+    string? Channel = null, CommandView? LastCommand = null, string? Target = null);
 
 /// <summary>What can be asked of a screen from the fleet page.</summary>
 public static class ScreenCommands
@@ -95,6 +96,18 @@ public sealed record UserCodeRequest(string UserCode);
 public sealed record UpdateDeviceRequest(Guid DeviceId, string Name, Guid? StationId);
 public sealed record DeviceIdRequest(Guid DeviceId);
 public sealed record FleetView(IReadOnlyList<DeviceView> Devices, IReadOnlyList<StationView> Stations);
+
+/// <summary>
+/// The firmware the server hands out. Stable, Beta: the newest of each on GitHub. Hold: the version every screen is kept on,
+/// if any. Releases: GitHub's list, Ready once the server holds the image. ServiceLive: no update goes out unless asked for.
+/// </summary>
+public sealed record FirmwareView(string? Stable, string? Beta, string? Hold, IReadOnlyList<ReleaseView> Releases,
+    DateTimeOffset? CheckedAt, string? Problem, bool ServiceLive);
+
+public sealed record ReleaseView(string Version, bool Prerelease, DateTimeOffset PublishedAt, bool Ready);
+
+/// <summary>Version null: release the hold.</summary>
+public sealed record HoldRequest(string? Version);
 
 // --- Live ---------------------------------------------------------------------------------------------------------------
 

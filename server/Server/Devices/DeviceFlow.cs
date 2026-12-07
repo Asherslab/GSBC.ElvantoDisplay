@@ -138,11 +138,11 @@ public static partial class DeviceFlow
         // --- The person's half: the fleet --------------------------------------------------------------------------------
         RouteGroupBuilder fleet = app.MapGroup("/api/fleet").RequireAuthorization(Permissions.Policy(Permissions.Fleet));
 
-        fleet.MapGet("", async (DeskDbContext db) => Results.Ok(new FleetView(
-            await DeviceViews(db, db.Devices.OrderBy(d => d.Name)),
+        fleet.MapGet("", async (DeskDbContext db, Firmware.FirmwareReleases releases) => Results.Ok(new FleetView(
+            await DeviceViews(db, db.Devices.OrderBy(d => d.Name), releases),
             [.. (await db.Stations.OrderBy(s => s.Order).ToListAsync()).Select(s => new StationView(s.Id, s.Name, s.Kind, s.Order, s.Colour))])));
 
-        fleet.MapGet("/pending/{userCode}", async (string userCode, DeskDbContext db) =>
+        fleet.MapGet("/pending/{userCode}", async (string userCode, DeskDbContext db, Firmware.FirmwareReleases releases) =>
         {
             string normal = Normalise(userCode);
             DateTimeOffset now = DateTimeOffset.UtcNow;
@@ -150,11 +150,11 @@ public static partial class DeviceFlow
             if (code is null)
                 return Results.Json(new Problem("No screen is waiting with that code. Codes last 15 minutes: check the screen for its current one."),
                     statusCode: StatusCodes.Status404NotFound);
-            DeviceView? known = (await DeviceViews(db, db.Devices.Where(d => d.Mac == code.Mac))).FirstOrDefault();
+            DeviceView? known = (await DeviceViews(db, db.Devices.Where(d => d.Mac == code.Mac), releases)).FirstOrDefault();
             return Results.Ok(new PendingDeviceView(Show(code.UserCode), code.Mac, code.Firmware, code.CreatedAt, code.ExpiresAt, known));
         });
 
-        fleet.MapPost("/approve", async (ApproveDeviceRequest request, HttpContext http, DeskDbContext db, FleetSignal signal, ILogger<DeviceCode> log) =>
+        fleet.MapPost("/approve", async (ApproveDeviceRequest request, HttpContext http, DeskDbContext db, FleetSignal signal, Firmware.FirmwareReleases releases, ILogger<DeviceCode> log) =>
         {
             string name = Names.Normalise(request.Name);
             if (Names.Problem(name) is { } problem)
@@ -184,7 +184,7 @@ public static partial class DeviceFlow
             await db.SaveChangesAsync();
             log.LogInformation("screen {Name} ({Mac}) approved by {Person}", name, code.Mac, http.User.Identity?.Name);
             signal.Signal();
-            return Results.Ok((await DeviceViews(db, db.Devices.Where(d => d.Id == device.Id))).Single());
+            return Results.Ok((await DeviceViews(db, db.Devices.Where(d => d.Id == device.Id), releases)).Single());
         });
 
         fleet.MapPost("/deny", async (UserCodeRequest request, DeskDbContext db) =>
@@ -225,7 +225,7 @@ public static partial class DeviceFlow
             await db.Devices.Where(d => d.Id == request.DeviceId).ExecuteDeleteAsync() > 0 ? Results.Ok() : Results.NotFound());
     }
 
-    private static async Task<List<DeviceView>> DeviceViews(DeskDbContext db, IQueryable<Device> devices)
+    private static async Task<List<DeviceView>> DeviceViews(DeskDbContext db, IQueryable<Device> devices, Firmware.FirmwareReleases releases)
     {
         Dictionary<Guid, string> people = await db.Users.ToDictionaryAsync(p => p.Id, p => p.DisplayName);
         Dictionary<Guid, CommandView> commands = await DeviceCommands.LatestAsync(db, people);
@@ -233,7 +233,7 @@ public static partial class DeviceFlow
             d.ApprovedBy is { } by && people.TryGetValue(by, out string? who) ? who : null, d.LastSeenAt, d.RevokedAt is not null,
             d.State is { } s ? new ScreenStateView(s.At, s.Channel, s.Path, s.Rssi, s.Ssid, s.UptimeSec, s.Reset, s.Sd, s.SdGb,
                 s.Heap, s.HeapLowest, s.HeapLargest, s.Psram) : null,
-            d.Channel, commands.GetValueOrDefault(d.Id)))];
+            d.Channel, commands.GetValueOrDefault(d.Id), releases.Target(Firmware.FirmwareReleases.ChannelOf(d))?.Version))];
     }
 
     private static string? StationKindName(Station? station) => station?.Kind switch

@@ -1,5 +1,6 @@
 using System.Net.Http.Json;
 using GSBC.ElvantoDisplay.Server.Data;
+using GSBC.ElvantoDisplay.Server.Firmware;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -18,6 +19,10 @@ public sealed class DeskFactory : WebApplicationFactory<Program>, IAsyncLifetime
 {
     public const string PublicUrl = "https://desk.test";
     public const string PrintPin = "4821";
+    public const string WebhookSecret = "test-webhook-secret";
+
+    /// <summary>The releases the server sees, in place of GitHub's.</summary>
+    public FakeReleases Releases { get; } = new();
 
     readonly PostgreSqlContainer _db = new PostgreSqlBuilder().WithImage("postgres:17-alpine").Build();
 
@@ -40,8 +45,13 @@ public sealed class DeskFactory : WebApplicationFactory<Program>, IAsyncLifetime
         builder.UseSetting("PUBLIC_URL", PublicUrl);
         builder.UseSetting("ELVANTO_KEY", "test");
         builder.UseSetting("PRINT_PIN", PrintPin);
+        builder.UseSetting("GITHUB_WEBHOOK_SECRET", WebhookSecret);
         builder.UseSetting("ConnectionStrings:desk", _db.GetConnectionString());
-        builder.ConfigureServices(s => s.AddTransient<IStartupFilter, SignInRoute>());
+        builder.ConfigureServices(s =>
+        {
+            s.AddTransient<IStartupFilter, SignInRoute>();
+            s.AddSingleton<IReleaseSource>(Releases);   // never GitHub
+        });
     }
 
     /// <summary>A client on the public address, cookies kept, redirects not followed.</summary>
@@ -93,4 +103,24 @@ static class Should
     public static void ShouldBeTrue(this bool value) => Assert.True(value);
 
     public static async Task<T> JsonAsync<T>(this HttpResponseMessage response) => (await response.Content.ReadFromJsonAsync<T>())!;
+}
+
+/// <summary>GitHub's releases, as a test sets them. Bytes: each release's firmware.bin.</summary>
+public sealed class FakeReleases : IReleaseSource
+{
+    public List<Release> List { get; } = [];
+    public Dictionary<string, byte[]> Bytes { get; } = [];
+
+    public Release Add(string version, bool prerelease, DateTimeOffset published, bool wrongDigest = false)
+    {
+        byte[] bytes = System.Security.Cryptography.RandomNumberGenerator.GetBytes(4096);
+        string sha = wrongDigest ? new string('0', 64) : Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(bytes));
+        Release r = new(version, prerelease, published, $"https://example.test/{version}/firmware.bin", bytes.Length, sha);
+        lock (List) { List.Add(r); Bytes[version] = bytes; }
+        return r;
+    }
+
+    public Task<List<Release>> ListAsync(CancellationToken ct) { lock (List) return Task.FromResult(List.ToList()); }
+
+    public Task<byte[]> DownloadAsync(Release release, CancellationToken ct) { lock (List) return Task.FromResult(Bytes[release.Version]); }
 }

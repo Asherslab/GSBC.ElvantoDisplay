@@ -73,7 +73,7 @@
                             <i class="chip @(st is null ? "none" : "")" style="@Glass.Style(st?.Colour)" aria-hidden="true"></i>
                             <div>
                                 <div class="title">@d.Name</div>
-                                <div class="detail">@(st?.Name ?? "Schedule only") · @d.Mac@(d.Firmware is { } fw ? $" · {fw}" : "")@(d.State?.Channel is { } ch and not "stable" ? $" ({ch})" : "")</div>
+                                <div class="detail">@(st?.Name ?? "Schedule only") · @d.Mac@(d.Firmware is { } fw ? $" · {fw}" : "")@(Behind(d) ? $" → {d.Target}" : "")@(Channel(d) is var ch and not "stable" ? $" ({ch})" : "")</div>
                                 @if (d.State is { } s)
                                 {
                                     <div class="detail health">
@@ -118,6 +118,11 @@
                                 }
                                 else
                                 {
+                                    @if (!d.Revoked && Behind(d))
+                                    {
+                                        <button class="btn quiet" @onclick="() => CommandAsync(d, ScreenCommands.Update)" disabled="@_busy"
+                                                title="Installs @d.Target now, even during a service">Update</button>
+                                    }
                                     @if (!d.Revoked)
                                     {
                                         <button class="btn quiet" @onclick="() => CommandAsync(d, ScreenCommands.Identify)" disabled="@_busy"
@@ -149,6 +154,51 @@
             </div>
         </section>
         <section>
+            <h2 class="h2"><span>Firmware</span></h2>
+            @if (_firmware is { } firmware)
+            {
+                <p class="lede">
+                    Stable @(firmware.Stable ?? "none") · Beta @(firmware.Beta ?? "none")<br />
+                    <span class="muted">@(firmware.CheckedAt is { } at ? $"Checked GitHub {When.Ago(at, DateTimeOffset.UtcNow)}" : "Not checked yet")</span>
+                </p>
+                @if (firmware.Problem is { } p)
+                {
+                    <p class="lede warn">@p</p>
+                }
+                <div class="field">
+                    <label for="hold">Hold every screen on</label>
+                    <select id="hold" value="@(firmware.Hold ?? "")" @onchange="HoldAsync" disabled="@_busy">
+                        <option value="">Nothing: each follows its channel</option>
+                        @foreach (ReleaseView r in firmware.Releases)
+                        {
+                            <option value="@r.Version">@r.Version@(r.Prerelease ? " (beta)" : "")</option>
+                        }
+                        @if (firmware.Hold is { } h && !firmware.Releases.Any(r => r.Version == h))
+                        {
+                            <option value="@h">@h (no longer on GitHub)</option>
+                        }
+                    </select>
+                </div>
+                <div class="actions-line">
+                    <button class="btn quiet" @onclick="CheckAsync" disabled="@_busy">Check now</button>
+                    @if (_updatingAll)
+                    {
+                        <button class="btn quiet" @onclick="() => _updatingAll = false">Keep</button>
+                        <button class="btn primary" @onclick="UpdateAllAsync" disabled="@_busy">Update @BehindOnline().Count</button>
+                    }
+                    else if (BehindOnline().Count > 0)
+                    {
+                        <button class="btn quiet" @onclick="() => _updatingAll = true">Update all...</button>
+                    }
+                </div>
+                @if (_updatingAll)
+                {
+                    <p class="lede">@(firmware.ServiceLive ? "A service is on: these screens restart while it runs. " : "")Each screen installs its version and restarts, about a minute each.</p>
+                }
+                <p class="lede">Screens update themselves outside services. Update one here to do it now.</p>
+            }
+        </section>
+        <section>
             <h2 class="h2"><span>Revoking</span></h2>
             <p class="lede">A revoked screen stops getting the run sheet at once and shows its QR code again. Approve it again to bring it back; it gets a new token.</p>
         </section>
@@ -157,6 +207,8 @@
 
 @code {
     FleetView? _fleet;
+    FirmwareView? _firmware;
+    bool _updatingAll;
     string? _problem, _code, _editName;
     Guid? _editing, _confirming, _restarting;
     string _editStation = "", _editChannel = "stable";
@@ -184,6 +236,8 @@
             Result<FleetView> r = await Api.GetAsync<FleetView>("api/fleet");
             _fleet = r.Value ?? _fleet;
             _problem = r.Problem;
+            Result<FirmwareView> f = await Api.GetAsync<FirmwareView>("api/fleet/firmware");
+            _firmware = f.Value ?? _firmware;
         }
         finally { _loading.Release(); }
     }
@@ -200,6 +254,39 @@
         Result<bool> r = await Api.PostAsync("api/fleet/command", new CommandRequest([d.Id], kind, arg));
         _busy = false;
         _restarting = null;
+        if (!r.Ok) Snackbar.Add(r.Problem!, Severity.Error);
+        await LoadAsync();
+    }
+
+    static string Channel(DeviceView d) => d.Channel ?? d.State?.Channel ?? "stable";
+
+    static bool Behind(DeviceView d) => d.Target is { } t && d.Firmware != t;
+
+    List<DeviceView> BehindOnline() => _fleet?.Devices.Where(d => !d.Revoked && Online(d) && Behind(d)).ToList() ?? [];
+
+    async Task HoldAsync(ChangeEventArgs e)
+    {
+        _busy = true;
+        string? version = e.Value as string is { Length: > 0 } v ? v : null;
+        Result<bool> r = await Api.PostAsync("api/fleet/firmware/hold", new HoldRequest(version));
+        _busy = false;
+        if (!r.Ok) Snackbar.Add(r.Problem!, Severity.Error);
+        else Snackbar.Add(version is null ? "Each screen follows its channel again." : $"Every screen goes to {version} outside services.", Severity.Normal);
+        await LoadAsync();
+    }
+
+    async Task CheckAsync()
+    {
+        Result<bool> r = await Api.PostAsync("api/fleet/firmware/check", new { });
+        if (!r.Ok) Snackbar.Add(r.Problem!, Severity.Error);
+    }
+
+    async Task UpdateAllAsync()
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/fleet/command", new CommandRequest([.. BehindOnline().Select(d => d.Id)], ScreenCommands.Update, null));
+        _busy = false;
+        _updatingAll = false;
         if (!r.Ok) Snackbar.Add(r.Problem!, Severity.Error);
         await LoadAsync();
     }
@@ -303,7 +390,7 @@
         _editing = d.Id;
         _editName = d.Name;
         _editStation = d.StationId?.ToString() ?? "";
-        _editChannel = d.Channel ?? d.State?.Channel ?? "stable";
+        _editChannel = Channel(d);
         _confirming = null;
         _restarting = null;
     }
@@ -320,7 +407,7 @@
             return;
         }
         // The channel is a command too: the screen keeps its own copy, for when it can't reach the server.
-        if (_editChannel != (d.Channel ?? d.State?.Channel ?? "stable"))
+        if (_editChannel != Channel(d))
         {
             Result<bool> c = await Api.PostAsync("api/fleet/command", new CommandRequest([d.Id], ScreenCommands.Channel, _editChannel));
             if (!c.Ok) Snackbar.Add(c.Problem!, Severity.Error);
