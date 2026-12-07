@@ -914,10 +914,52 @@ static void enrol() {
   }
 }
 
+// The print and developer codes, as the server's salted hashes (GET /device/codes), so a typed code is checked here
+// at once instead of costing a ~2 s TLS handshake. Fetched with the roster (every 10 minutes); held in memory only.
+// Only an approved screen gets them; one without falls back to asking the server each time.
+struct Codes { String salt, print, dev; bool known = false; };
+static Codes codes;  // under `lock`
+static uint32_t codesAtMs = 0;
+
+static String saltedHash(const String &salt, const String &code) {
+  String in = salt + ":" + code;
+  uint8_t out[32];
+  mbedtls_sha256((const unsigned char *)in.c_str(), in.length(), out, 0);
+  char hex[65];
+  for (int i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", out[i]);
+  return String(hex);
+}
+
+static Codes currentCodes() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  Codes c = codes;
+  xSemaphoreGive(lock);
+  return c;
+}
+
+static void refreshCodes() {
+  if (!currentToken().length() || (codes.known && millis() - codesAtMs < 10 * 60000UL)) return;
+  WiFiClientSecure c;
+  int st = 0;
+  JsonDocument d;
+  bool ok = serverRequest(c, "GET", "/device/codes", "", st) && st == 200 && !deserializeJson(d, c);
+  c.stop();
+  if (!ok) { Serial.printf("codes: fetch failed (%d)\n", st); return; }
+  xSemaphoreTake(lock, portMAX_DELAY);
+  codes.salt = d["salt"] | "";
+  codes.print = d["print"] | "";
+  codes.dev = d["dev"] | "";
+  codes.known = codes.salt.length() > 0;
+  codesAtMs = millis();
+  xSemaphoreGive(lock);
+}
+
 // At boot, with a token: who the server says this screen is. A refused token is forgotten (serverRequest), so the
 // next screen request enrols.
 static void checkToken() {
-  if (!currentToken().length()) return;
+  // No token: enrol now, though on site the server still answers without one (REQUIRE_DEVICE_AUTH off), so every
+  // screen is approved before tokens are required.
+  if (!currentToken().length()) { enrolWanted = true; return; }
   WiFiClientSecure c;
   int st = 0;
   JsonDocument d;
@@ -991,7 +1033,7 @@ static void fetchTask(void *) {
     }
     xSemaphoreGive(lock);
     Serial.printf("fetch: %s %s\n", ok ? "ok" : "FAIL", err.c_str());
-    if (ok) refreshRoster();
+    if (ok) { refreshRoster(); refreshCodes(); }
     // Failures (often a truncated response) retry soon; a version change from the stream wakes it early.
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(!ok ? 5000 : linkState == LINK_UP ? PLAN_POLL_LINKED_MS : PLAN_POLL_MS));
   }
@@ -1866,6 +1908,11 @@ static const char *KEYS = "123456789C0<";  // C = clear, < = delete
 static Btn keyBtn(int i) { return {60 + (i % 3) * 124, 262 + (i / 3) * 80, 112, 70}; }
 
 static bool printMode = false;
+static int printFails = 0;
+static uint32_t printLockedUntil = 0;
+static volatile bool printBusy = false, printDone = false;
+static String printJob, printResult;  // the request body; the outcome (under `lock`)
+static bool printResultOk = false;
 static String pinEntry, printMsg;
 static uint8_t printMsgColor = C_DIM;
 static int printCopies = 1;
@@ -1929,6 +1976,7 @@ static void drawPrintScreen() {
 
 static void openPrint() {
   printMode = true;
+  printDone = false;  // an outcome from before it was last closed
   pinEntry = "";
   printMsg = "";
   printMsgColor = C_DIM;
@@ -1948,7 +1996,66 @@ static void closePrint(time_t now) {
   rebuildContent(now);
 }
 
+// A print whose code was checked here goes to the server from a task of its own, so the screen stays usable
+// meanwhile; loop() shows the result when it comes (printDone).
+
+static void printTask(void *) {
+  WiFiClientSecure c;
+  int status = 0;
+  JsonDocument res;
+  bool sent = serverRequest(c, "POST", "/print", printJob, status);
+  if (sent) deserializeJson(res, c);
+  c.stop();
+  bool ok = sent && status == 200 && (res["ok"] | false);
+  xSemaphoreTake(lock, portMAX_DELAY);
+  printResult = sent ? String(res["message"] | (ok ? "Printing" : "Print failed")) : String("Server unreachable");
+  printResultOk = ok;
+  printJob = "";
+  xSemaphoreGive(lock);
+  Serial.printf("print: %s\n", printResult.c_str());
+  printDone = true;
+  printBusy = false;
+  vTaskDelete(nullptr);
+}
+
+// Checks the code against the server's hash, then sends the job in the background. False: no hashes, so ask the
+// server the old way.
+static bool printLocally() {
+  Codes k = currentCodes();
+  if (!k.known) return false;
+  if (!k.print.length()) printMsg = "Printing is not set up";
+  else if (millis() < printLockedUntil) printMsg = "Too many wrong codes, try again later";
+  else if (saltedHash(k.salt, pinEntry) != k.print) {
+    printMsg = "Wrong code";
+    if (++printFails >= 5) { printLockedUntil = millis() + 10 * 60 * 1000; printFails = 0; }
+  } else {
+    printFails = 0;
+    JsonDocument req;
+    req["pin"] = pinEntry;
+    req["copies"] = printCopies;
+    String body;
+    serializeJson(req, body);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    printJob = body;
+    xSemaphoreGive(lock);
+    printBusy = true;
+    printDone = false;
+    xTaskCreatePinnedToCore(printTask, "print", 8192, nullptr, 1, nullptr, 0);
+    printMsg = "Sending to the printer...";
+    printMsgColor = C_DIM;
+    pinEntry = "";
+    drawPrintScreen();
+    return true;
+  }
+  printMsgColor = C_ERR;
+  pinEntry = "";
+  Serial.printf("print: %s\n", printMsg.c_str());
+  drawPrintScreen();
+  return true;
+}
+
 static void sendPrint() {
+  if (printLocally()) return;
   printMsg = "Sending...";
   printMsgColor = C_DIM;
   drawPrintScreen();
@@ -1975,7 +2082,7 @@ static void sendPrint() {
 // Handles a tap on the print screen (content coordinates). Returns true if it should close.
 static bool printTap(int px, int py) {
   printIdleMs = millis();
-  if (printCloseAt) return false;
+  if (printCloseAt || printBusy) return false;
   if (B_CANCEL.hit(px, py)) return true;
   if (B_MINUS.hit(px, py) && printCopies > 1) printCopies--;
   else if (B_PLUS.hit(px, py) && printCopies < 20) printCopies++;
@@ -2753,6 +2860,21 @@ static void markUnlocked() {
 }
 
 static void sendDevUnlock() {
+  // With the server's hash, at once; the code is also remembered for unlocking offline.
+  Codes k = currentCodes();
+  if (k.known && k.dev.length()) {
+    if (millis() < devLockedUntil) devMsg = "Too many wrong codes, try again later";
+    else if (saltedHash(k.salt, devPin) == k.dev) { rememberDevCode(devPin); markUnlocked(); }
+    else {
+      devMsg = "Wrong code";
+      if (++devFails >= 5) { devLockedUntil = millis() + 10 * 60 * 1000; devFails = 0; }
+    }
+    if (!devUnlocked) devMsgColor = C_ERR;
+    Serial.printf("dev: unlock %s\n", devUnlocked ? "ok" : devMsg.c_str());
+    devPin = "";
+    drawDevScreen();
+    return;
+  }
   devMsg = "Checking...";
   devMsgColor = C_DIM;
   drawDevScreen();
@@ -3038,6 +3160,15 @@ void loop() {
       enrolDrawn = false;  // closing redraws the run sheet; the enrolment page goes back over it
     }
   } else if (printMode) {
+    if (printDone) {
+      printDone = false;
+      xSemaphoreTake(lock, portMAX_DELAY);
+      printMsg = printResult;
+      printMsgColor = printResultOk ? C_ACCENT : C_ERR;
+      if (printResultOk) printCloseAt = millis() + 3000;
+      xSemaphoreGive(lock);
+      drawPrintScreen();
+    }
     bool close = tap && ty >= HEADER_H && printTap(tx, ty - HEADER_H);
     if (close || millis() - printIdleMs > 60000 || (printCloseAt && millis() > printCloseAt)) {
       closePrint(now);
