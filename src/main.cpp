@@ -1272,10 +1272,15 @@ static bool postAck(const String &id, bool ok, const String &result) {
   r["result"] = result;
   String body;
   serializeJson(r, body);
-  WiFiClientSecure c;
+  // A command often arrives as the stream connects, while the fetch task holds another connection: the handshake
+  // then runs out of internal RAM (code 0). Try again shortly rather than wait a minute for the server's resend.
   int code = 0;
-  serverRequest(c, "POST", "/device/ack", body, code);
-  c.stop();
+  for (int attempt = 0; attempt < 3 && code == 0; attempt++) {
+    if (attempt) vTaskDelay(pdMS_TO_TICKS(2000));
+    WiFiClientSecure c;
+    serverRequest(c, "POST", "/device/ack", body, code);
+    c.stop();
+  }
   Serial.printf("command: %s acknowledged (%d): %s\n", id.c_str(), code, result.c_str());
   return code == 204 || code == 404;
 }
