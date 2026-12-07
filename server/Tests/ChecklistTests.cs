@@ -164,7 +164,8 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
         Assert.Equal("overview", overview.GetProperty("kind").GetString());
         Assert.Equal("Desk scene loaded", Assert.Single(overview.GetProperty("check").EnumerateArray()).GetProperty("t").GetString());
         JsonElement presenter = overview.GetProperty("stations").EnumerateArray().Single(s => s.GetProperty("name").GetString() == "Presenter PC");
-        Assert.Equal("Slides open", Assert.Single(presenter.GetProperty("open").EnumerateArray()).GetProperty("t").GetString());
+        JsonElement open = Assert.Single(presenter.GetProperty("tasks").EnumerateArray());
+        Assert.Equal(("Slides open", "o"), (open.GetProperty("t").GetString(), open.GetProperty("st").GetString()));
         Assert.Equal(HttpStatusCode.NoContent, (await Screen(director, HttpMethod.Post, "/device/check", new { service = today, task = scene.Id, reopen = false })).StatusCode);
         // The station never sees the check: still "d" on the Mixer.
         Assert.Equal("d", (await (await Screen(mixer, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>()).GetProperty("tasks")[0].GetProperty("st").GetString());
@@ -173,6 +174,21 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
         // The Director's screen ticks another station's task.
         Assert.Equal(HttpStatusCode.NoContent, (await Screen(director, HttpMethod.Post, "/device/tick", new { service = today, task = slides.Id, done = true })).StatusCode);
         Assert.Equal("Director", State(await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>(), slides.Id).DoneBy);
+    }
+
+    [Fact]
+    public async Task Every_screen_with_a_station_has_a_checklist_and_one_without_has_none()
+    {
+        await ServicesAsync();
+        HttpClient admin = await desk.SignedInAsync(Permissions.Fleet);
+        string livestream = await EnrolAndApprove(admin, "aa:bb:cc:00:10:03", "Livestream screen " + Sunday.Id, new Guid("2f1c0b8e-6a4d-4c7e-9b1a-000000000003"));
+        string foyer = await EnrolAndApprove(admin, "aa:bb:cc:00:10:04", "Foyer screen " + Sunday.Id, null);
+
+        JsonElement list = await (await Screen(livestream, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>();
+        Assert.Equal(("Livestream", "checklist"), (list.GetProperty("station").GetString(), list.GetProperty("kind").GetString()));
+        Assert.StartsWith("#", list.GetProperty("colour").GetString());
+        Assert.Equal(HttpStatusCode.NoContent, (await Screen(foyer, HttpMethod.Get, "/device/checklist")).StatusCode);
+        Assert.Equal("", await EventsVersionAsync(foyer));
     }
 
     Task<HttpResponseMessage> Screen(string token, HttpMethod method, string path, object? body = null)
@@ -192,7 +208,7 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
         return JsonDocument.Parse(line["data: ".Length..]).RootElement.GetProperty("cl").GetString()!;
     }
 
-    async Task<string> EnrolAndApprove(HttpClient admin, string mac, string name, Guid station)
+    async Task<string> EnrolAndApprove(HttpClient admin, string mac, string name, Guid? station)
     {
         HttpClient screen = desk.Client();
         JsonElement code = await (await screen.PostAsJsonAsync("/device/code", new { mac, firmware = "1.4.2" })).JsonAsync<JsonElement>();
