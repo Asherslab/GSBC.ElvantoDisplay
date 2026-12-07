@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Http.Headers;
+using System.Text.Json;
 using System.Net.Http.Json;
 using GSBC.ElvantoDisplay.Contracts;
 using GSBC.ElvantoDisplay.Server;
@@ -121,6 +123,82 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
             new TaskRequest(null, Sunday.Id, null, Mixer, TaskPhases.Before, "Anything", null, null, null, false))).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await Post(nobody, "/api/checklists/tick", new TickRequest(today, Guid.NewGuid(), true))).StatusCode);
         Assert.Equal(HttpStatusCode.OK, (await nobody.GetAsync("/api/checklists/templates")).StatusCode);
+    }
+
+    static readonly Guid Director = new("2f1c0b8e-6a4d-4c7e-9b1a-000000000004");
+    static readonly Guid Presenter = new("2f1c0b8e-6a4d-4c7e-9b1a-000000000001");
+
+    [Fact]
+    public async Task A_station_screen_gets_its_checklist_ticks_it_and_the_director_checks_it()
+    {
+        (string today, _) = await ServicesAsync();
+        HttpClient editor = await desk.SignedInAsync(Permissions.Tasks, Permissions.Fleet);
+        TaskView scene = await (await Post(editor, "/api/checklists/tasks",
+            new TaskRequest(null, Sunday.Id, null, Mixer, TaskPhases.Before, "Desk scene loaded", "Scene 4: Sunday.", null, -20, true))).JsonAsync<TaskView>();
+        TaskView slides = await (await Post(editor, "/api/checklists/tasks",
+            new TaskRequest(null, Sunday.Id, null, Presenter, TaskPhases.Before, "Slides open", null, null, null, false))).JsonAsync<TaskView>();
+        string mixer = await EnrolAndApprove(editor, "aa:bb:cc:00:10:01", "Mixer screen " + Sunday.Id, Mixer);
+        string director = await EnrolAndApprove(editor, "aa:bb:cc:00:10:02", "Director screen " + Sunday.Id, Director);
+
+        // Its own tasks only, and the version /events carries.
+        JsonElement list = await (await Screen(mixer, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>();
+        JsonElement task = Assert.Single(list.GetProperty("tasks").EnumerateArray());
+        Assert.Equal(("checklist", "Desk scene loaded", "o", "b"), (list.GetProperty("kind").GetString(), task.GetProperty("t").GetString(),
+            task.GetProperty("st").GetString(), task.GetProperty("ph").GetString()));
+        Assert.Equal(list.GetProperty("start").GetInt64() - 20 * 60, task.GetProperty("due").GetInt64());
+        Assert.Equal(list.GetProperty("version").GetString(), await EventsVersionAsync(mixer));
+
+        // Ticked (queued offline five minutes ago): done, as the Mixer, at that time; the version moves on.
+        long at = DateTimeOffset.UtcNow.AddMinutes(-5).ToUnixTimeSeconds();
+        Assert.Equal(HttpStatusCode.NoContent, (await Screen(mixer, HttpMethod.Post, "/device/tick", new { service = today, task = scene.Id, done = true, at })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await Screen(mixer, HttpMethod.Post, "/device/tick", new { service = today, task = slides.Id, done = true })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await Screen(mixer, HttpMethod.Post, "/device/check", new { service = today, task = scene.Id, reopen = false })).StatusCode);
+        JsonElement after = await (await Screen(mixer, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>();
+        Assert.NotEqual(list.GetProperty("version").GetString(), after.GetProperty("version").GetString());
+        Assert.Equal(("d", "Mixer"), (after.GetProperty("tasks")[0].GetProperty("st").GetString(), after.GetProperty("tasks")[0].GetProperty("by").GetString()));
+        ChecklistView web = await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>();
+        Assert.Equal(at, State(web, scene.Id).DoneAt!.Value.ToUnixTimeSeconds());
+
+        // The Director's screen: every other station's progress, and the task to check, which it checks.
+        JsonElement overview = await (await Screen(director, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>();
+        Assert.Equal("overview", overview.GetProperty("kind").GetString());
+        Assert.Equal("Desk scene loaded", Assert.Single(overview.GetProperty("check").EnumerateArray()).GetProperty("t").GetString());
+        JsonElement presenter = overview.GetProperty("stations").EnumerateArray().Single(s => s.GetProperty("name").GetString() == "Presenter PC");
+        Assert.Equal("Slides open", Assert.Single(presenter.GetProperty("open").EnumerateArray()).GetProperty("t").GetString());
+        Assert.Equal(HttpStatusCode.NoContent, (await Screen(director, HttpMethod.Post, "/device/check", new { service = today, task = scene.Id, reopen = false })).StatusCode);
+        // The station never sees the check: still "d" on the Mixer.
+        Assert.Equal("d", (await (await Screen(mixer, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>()).GetProperty("tasks")[0].GetProperty("st").GetString());
+        Assert.Equal(TaskStates.Checked, State(await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>(), scene.Id).State);
+
+        // The Director's screen ticks another station's task.
+        Assert.Equal(HttpStatusCode.NoContent, (await Screen(director, HttpMethod.Post, "/device/tick", new { service = today, task = slides.Id, done = true })).StatusCode);
+        Assert.Equal("Director", State(await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>(), slides.Id).DoneBy);
+    }
+
+    Task<HttpResponseMessage> Screen(string token, HttpMethod method, string path, object? body = null)
+    {
+        var request = new HttpRequestMessage(method, path) { Content = body is null ? null : JsonContent.Create(body) };
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        return desk.Client().SendAsync(request);
+    }
+
+    async Task<string> EventsVersionAsync(string token)
+    {
+        var events = new HttpRequestMessage(HttpMethod.Get, "/events");
+        events.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using HttpResponseMessage stream = await desk.Client().SendAsync(events, HttpCompletionOption.ResponseHeadersRead);
+        using var reader = new StreamReader(await stream.Content.ReadAsStreamAsync());
+        string line = (await reader.ReadLineAsync())!;
+        return JsonDocument.Parse(line["data: ".Length..]).RootElement.GetProperty("cl").GetString()!;
+    }
+
+    async Task<string> EnrolAndApprove(HttpClient admin, string mac, string name, Guid station)
+    {
+        HttpClient screen = desk.Client();
+        JsonElement code = await (await screen.PostAsJsonAsync("/device/code", new { mac, firmware = "1.4.2" })).JsonAsync<JsonElement>();
+        (await Post(admin, "/api/fleet/approve", new ApproveDeviceRequest(code.GetProperty("user_code").GetString()!, name[..Math.Min(40, name.Length)], station))).EnsureSuccessStatusCode();
+        JsonElement token = await (await screen.PostAsJsonAsync("/device/token", new { device_code = code.GetProperty("device_code").GetString() })).JsonAsync<JsonElement>();
+        return token.GetProperty("access_token").GetString()!;
     }
 
     static TaskView State(ChecklistView view, Guid id) => view.Stations.SelectMany(s => s.Tasks).Single(t => t.Id == id);

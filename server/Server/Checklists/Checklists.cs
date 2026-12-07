@@ -63,11 +63,14 @@ public static class Checklists
     /// Ticks a task done, or un-ticks it (which clears a check too). The Director ticking a flagged task themselves makes it
     /// done and checked at once: one pair of eyes, and recorded as such.
     /// </summary>
-    public static async Task TickAsync(DeskDbContext db, string serviceId, ChecklistTask task, bool done, string who, bool director)
+    /// <remarks><paramref name="at"/>: when it happened, for a tick a screen queued while offline (within the last 12 hours).</remarks>
+    public static async Task TickAsync(DeskDbContext db, string serviceId, ChecklistTask task, bool done, string who, bool director, DateTimeOffset? at = null)
     {
         TaskTick tick = await db.TaskTicks.FindAsync(serviceId, task.Id)
             ?? db.TaskTicks.Add(new TaskTick { ServiceId = serviceId, TaskId = task.Id }).Entity;
         DateTimeOffset now = DateTimeOffset.UtcNow;
+        if (at is { } when && when < now && now - when < TimeSpan.FromHours(12))
+            now = when;
         tick.Title = task.Title;
         tick.StationId = task.StationId;
         if (done)

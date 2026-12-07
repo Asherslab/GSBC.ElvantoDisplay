@@ -22,13 +22,15 @@
 //                    (sheet is the run sheet's version: fetch /display when it differs), else a ping
 //                    comment every 15 s. To an approved screen, also "fw": the version it should install now
 //                    ("" for none: up to date, updates off, or a service on), and "cmds": [{"cmd", "id", "arg"}] when
-//                    something is asked of it (Devices/DeviceCommands.cs)
+//                    something is asked of it (Devices/DeviceCommands.cs), and "cl": its checklist's version ("" for none):
+//                    when it differs from its copy's, it fetches GET /device/checklist (Checklists/ScreenChecklists.cs)
 //
 // Elvanto is fetched every minute, and every FAST_REFRESH_SECONDS (default 5) from an hour before the
 // service until every item is marked done or two hours past its estimated end, whichever is first.
 //
 //   POST /device/code, /device/token   a screen's enrolment (Devices/DeviceFlow.cs); GET /device/me its identity
 //   POST /device/state  an approved screen's report about itself, for the fleet page (Devices/DeviceReport.cs)
+//   GET  /device/checklist, POST /device/tick, /device/check   a station screen's checklist (Checklists/ScreenChecklists.cs)
 //   POST /device/ack    a screen acknowledging a command it was sent in /events' `cmds` (Devices/DeviceCommands.cs)
 //   GET  /device/update what an approved screen should install, if anything; GET /firmware/<sha256>.bin the image
 //                    (Firmware/FirmwareReleases.cs)
@@ -109,6 +111,7 @@ app.MapDeviceCommands();
 app.MapFirmware();
 app.MapMcpEndpoint();
 app.MapChecklists();
+app.MapScreenChecklists();
 
 // A screen asking who it is: 401 once its token is revoked (or never was), which sends it back to its approval QR code.
 app.MapGet("/device/me", async (HttpContext http, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>
@@ -202,6 +205,9 @@ screens.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress
             {
                 var offer = releases.Decide(FirmwareReleases.ChannelOf(row), running, false, ServiceWindow.Live(cache.Current, progress, DateTimeOffset.UtcNow));
                 json = $"{json[..^1]},\"fw\":{JsonSerializer.Serialize(offer.Image?.Version ?? "")}}}";
+                // Its checklist's version ("" for none): when it differs from its copy's, it fetches /device/checklist.
+                var checklist = await ScreenChecklists.ForAsync(db, cache, screen, ct);
+                json = $"{json[..^1]},\"cl\":{JsonSerializer.Serialize(checklist?.Version ?? "")}}}";
             }
             // A command rides in the state line, which then goes even if the state hasn't changed.
             var commands = device is { } id ? await DeviceCommands.DueAsync(db, id, sent, ct) : [];
