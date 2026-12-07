@@ -126,6 +126,22 @@ boot. A screen that loses it shows the QR code again; approving it keeps its fle
 
 `PRINT_PIN` stays: an approved screen still sits on an open desk.
 
+### Apps: MCP with OAuth
+
+An app such as Claude Code can act as a person through `/mcp` (streamable HTTP, stateless; built 2026-12-07,
+`server/Server/Mcp/`). The server is its own OAuth 2.1 authorization server, as the MCP authorization spec lays
+out, so the app needs only the address: a 401 points it at `/.well-known/oauth-protected-resource`, it
+registers itself (dynamic client registration: public clients, PKCE S256, redirects https or http on
+localhost), and the browser lands on the web UI's **/connect** page, where the person signs in with their
+passkey and says yes. The app gets an access token (an hour, prefixed `mcp_`) and a refresh token (renewed
+at each use, 30 days unused); only hashes are stored. It acts as that person: each tool checks their
+permissions at the call, and the tokens open `/mcp` only, never the web UI's API. **/connect** also lists the
+apps connected as you and disconnects them; removing the person ends them too.
+
+Tools, all needing `fleet.manage`: list screens, identify, restart, update now, set the channel, show
+firmware, check GitHub now, hold the fleet. Left out on purpose: approving, revoking or removing screens,
+and WiFi (the password would pass through the app).
+
 ### Wiki and signed links
 
 Guides are wiki pages with permissions. A screen's QR code is a **signed link** to one page: read-only, about

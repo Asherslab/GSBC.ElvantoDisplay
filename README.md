@@ -135,6 +135,20 @@ server answers through it, else back to the old one; the password is forgotten o
 (`"cmds"`), is acknowledged with its outcome (`POST /device/ack`), and is sent again until it is, or expires
 after 10 minutes. The page updates itself as reports and acknowledgements come in.
 
+## Claude (MCP)
+
+The server has an MCP endpoint, `https://production.baptist.com.au/mcp`, so Claude Code (or another MCP app) can
+see the fleet and act on it as you: list screens, identify, restart, update now, set the update channel, show
+firmware and hold the fleet on a version. Add it once:
+
+```sh
+claude mcp add --transport http --scope user desk https://production.baptist.com.au/mcp
+```
+
+then run `/mcp` in Claude Code and pick **desk** to sign in: the browser opens Desk's **Connect** page, you sign
+in with your passkey and say yes. The app can do what your roles allow, nothing more; the **Apps** link at the top
+of Desk lists the apps connected as you and disconnects them (docs/desk.md, "Apps: MCP with OAuth").
+
 ## Developer menu
 
 Hold the clock (top right) for 3 s and enter the developer code: the server's `DEV_PIN`. A
