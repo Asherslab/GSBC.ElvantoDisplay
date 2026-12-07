@@ -44,6 +44,17 @@ public sealed class DeskTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.True(r.Headers.CacheControl?.NoStore);
     }
 
+    [Theory]
+    [InlineData("/display")]
+    [InlineData("/roster")]
+    [InlineData("/print.pdf")]
+    public async Task The_screens_endpoints_never_answer_the_internet_without_a_token(string path)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.Add("CF-Connecting-IP", "203.0.113.7");
+        Assert.Equal(HttpStatusCode.Unauthorized, (await desk.Client().SendAsync(request)).StatusCode);
+    }
+
     // --- Cross-site requests -----------------------------------------------------------------------------------------------
 
     [Fact]

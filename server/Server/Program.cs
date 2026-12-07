@@ -94,11 +94,18 @@ app.MapGet("/device/me", async (HttpContext http, GSBC.ElvantoDisplay.Server.Dat
         ? Results.Json(new { device_id = d.Id, name = d.Name, station = d.StationId is { } s ? (await db.Stations.FindAsync(s))?.Name : null })
         : Results.Unauthorized()).RequireAuthorization(p => p.AddAuthenticationSchemes(DeviceAuthentication.SchemeName).RequireAuthenticatedUser());
 
-// The screens' endpoints: a screen's token or a signed-in person, or (REQUIRE_DEVICE_AUTH off) anyone, as before.
+// The screens' endpoints: a screen's token or a signed-in person. With REQUIRE_DEVICE_AUTH off (until every screen
+// enrols), also anyone on the LAN, as before, but never from the internet: the run sheet, roster (people's names)
+// and printing aren't public. Cloudflare sets CF-Connecting-IP on everything it forwards, and the tunnel is the
+// only way in from outside, so a request without it came from the LAN.
 var screens = app.MapGroup("").AddEndpointFilter(async (context, next) =>
-    !desk.RequireDeviceAuth || context.HttpContext.User.Identity?.IsAuthenticated == true
+{
+    var http = context.HttpContext;
+    bool fromInternet = http.Request.Headers.ContainsKey("CF-Connecting-IP");
+    return http.User.Identity?.IsAuthenticated == true || (!desk.RequireDeviceAuth && !fromInternet)
         ? await next(context)
-        : Results.Json(new { error = "This screen needs approving: it has no token, or its token was revoked." }, statusCode: 401));
+        : Results.Json(new { error = "This screen needs approving: it has no token, or its token was revoked." }, statusCode: 401);
+});
 
 screens.MapGet("/display", async (DateTimeOffset? at, RunSheetCache cache, ElvantoClient elvanto, IConfiguration config, CancellationToken ct) =>
     (at is { } t ? await elvanto.FetchCurrentAsync(t, ct) : cache.Current) is { } s
