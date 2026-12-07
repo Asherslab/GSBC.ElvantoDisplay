@@ -227,6 +227,12 @@ stateless; gsbc.argo's comments and README say otherwise today and change with i
    card while offline, sent with the time it was ticked) and the Director's screen checks with POST
    /device/check. The Director's overview shows only outstanding tasks per station (no full list yet); undo
    is tapping the box again. Claude (MCP) can read and edit checklists too.*
-4. **Wiki:** pages, permissions, signed links.
+4. **Wiki:** pages, permissions, signed links. *Built 2026-12-08 (server and web only). As built: Markdown
+   pages by address (/wiki/{slug}), rendered on the server with raw HTML off and script links dropped; every
+   save kept as a revision (the editor brings one back), and a save from a stale copy refused rather than
+   overwriting. Permissions wiki.read and wiki.edit, no spaces yet. A task's guide is a wiki page or an https
+   address; a page's guide reaches the screen as /g/{token}, a 43-character HMAC token (page, expiry) made
+   per 6-hour window and lasting 12 to 18 hours, opened only while the page is marked "may be opened from the
+   desk". No firmware change: the screen already shows "g" as a QR code. Claude (MCP) can read and write pages.*
 5. **Later:** ChurchApp sign-in; cues tied to run sheet items (for example "start recording" under the
    Sermon item on the Livestream screen).
