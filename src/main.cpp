@@ -20,6 +20,7 @@
 #include <HTTPUpdate.h>
 #include <esp_ota_ops.h>
 #include <mbedtls/sha256.h>
+#include <lgfx/utility/lgfx_qrcode.h>
 #if __has_include("secrets.h")
 #include "secrets.h"  // local builds only: the config for a screen that has none (see loadConfig)
 #endif
@@ -31,9 +32,9 @@
 static const char *OTA_REPO = "Asherslab/GSBC.ElvantoDisplay";
 static const uint32_t OTA_CHECK_MS = 6 * 3600 * 1000UL;
 
-// WiFi credentials and the server's address, read from /config.json (SD card, else internal flash).
+// WiFi credentials and the server's LAN address, read from /config.json (SD card, else internal flash).
 static const char *DEFAULT_SERVER = "192.168.3.150";        // the on-site k3s node
-static const char *DEFAULT_HOST = "elvanto-display.adp.au";  // its ingress host (LAN only)
+static const char *DEFAULT_HOST = "elvanto-display.adp.au";  // its old plain-HTTP host (kept in config.json, no longer used)
 // channel: which GitHub releases to install. "stable" (the latest release), "beta" (the newest
 // release of any kind, pre-releases from other branches included) or "off" (never update).
 struct Config { String ssid, pass, server, host, channel = "stable"; };
@@ -94,24 +95,99 @@ static SemaphoreHandle_t lock;
 static bool rosterMode = false;  // the roster screen is up (see openRoster)
 
 // ---------- server ----------
-// The run sheet comes from the on-site server (server/ in this repo), which does the Elvanto work.
-// Plain HTTP to the node's IP with the ingress Host header, so no DNS and no TLS here; Arduino's
-// HTTPClient won't let the Host header be overridden, hence the hand-written request.
+// The server (server/ in this repo) is production.baptist.com.au, always over TLS with its certificate checked
+// against ESP-IDF's built-in root store. Nobody here controls the building's DNS, so on site the screen connects to
+// the node's IP (conf.server, 192.168.3.150) and names the host for TLS (SNI); anywhere else that fails and it goes
+// through Cloudflare's tunnel by name. The way that last worked is tried first; while on the tunnel, the LAN is tried
+// again every LAN_RETRY_MS. HTTP/1.0 with Connection: close, so there are no chunked bodies to undo; Arduino's
+// HTTPClient won't connect to an IP under another name, hence the hand-written request.
+//
+// Each request carries this screen's token (see "enrolment"). A 401 means the server wants one it hasn't got (none
+// yet, or it was revoked), and the screen enrols. Wrong print or developer codes are 403, never 401.
 
-// Sends a request and leaves `c` positioned at the response body.
-static bool serverRequest(WiFiClient &c, const char *method, const char *path, const String &body, int &status) {
+static const char *PUBLIC_HOST = "production.baptist.com.au";
+static const uint32_t LAN_RETRY_MS = 5 * 60000UL;
+static volatile bool viaTunnel = false;
+static volatile uint32_t tunnelSinceMs = 0;
+static String deviceToken;                  // under `lock`; empty until this screen is approved
+static volatile bool enrolWanted = false;   // the server asked for a token: the fetch task enrols
+static TaskHandle_t fetchTaskHandle = nullptr;
+static void forgetToken();
+
+static String currentToken() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  String t = deviceToken;
+  xSemaphoreGive(lock);
+  return t;
+}
+
+// One TLS handshake at a time: each takes ~40 KB of internal RAM at its peak, and three at once (fetch, events and
+// a WiFi switch's check) ran out.
+static SemaphoreHandle_t tlsGate;  // made in setup()
+
+static bool connectServerNow(WiFiClientSecure &c);
+static bool connectServer(WiFiClientSecure &c) {
+  xSemaphoreTake(tlsGate, portMAX_DELAY);
+  bool ok = connectServerNow(c);
+  xSemaphoreGive(tlsGate);
+  if (!ok) Serial.printf("server: no connection (heap %u, largest %u)\n", ESP.getFreeHeap(), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+  return ok;
+}
+
+static bool connectServerNow(WiFiClientSecure &c) {
+  c.useBuiltinCACertBundle();
+  c.setHandshakeTimeout(15);  // seconds
+  IPAddress ip;
+  bool tryLan = ip.fromString(conf.server) && (!viaTunnel || millis() - tunnelSinceMs > LAN_RETRY_MS);
+  if (tryLan) {
+    c.setConnectionTimeout(3000);
+    if (c.connect(ip, 443, PUBLIC_HOST, nullptr, nullptr, nullptr)) {
+      if (viaTunnel) Serial.println("server: on the LAN");
+      viaTunnel = false;
+      return true;
+    }
+    c.stop();
+  }
+  c.setConnectionTimeout(10000);
+  if (!c.connect(PUBLIC_HOST, 443)) return false;
+  if (!viaTunnel) Serial.println("server: through the tunnel");
+  if (!viaTunnel || tryLan) tunnelSinceMs = millis();
+  viaTunnel = true;
+  return true;
+}
+
+// Sends a request and leaves `c` positioned at the response body. withToken false: enrolment's own requests.
+// stream: HTTP/1.1, for /events. Cloudflare holds back a streamed body from an HTTP/1.0 client (it can't be chunked),
+// so the stream is asked for as 1.1 and `chunked` says whether the reader must undo chunking.
+static bool serverRequest(WiFiClientSecure &c, const char *method, const char *path, const String &body, int &status,
+                          bool withToken = true, bool stream = false, bool *chunked = nullptr) {
+  if (chunked) *chunked = false;
   status = 0;
-  if (!c.connect(conf.server.c_str(), 80, 5000)) return false;
+  uint32_t t0 = millis();
+  if (!connectServer(c)) return false;
+  uint32_t tConn = millis();
   c.setTimeout(10000);
-  c.printf("%s %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n", method, path, conf.host.c_str());
-  if (body.length()) c.printf("Content-Type: application/json\r\nContent-Length: %u\r\n", (unsigned)body.length());
-  c.print("\r\n");
-  c.print(body);
+  String token = withToken ? currentToken() : String();
+  String req = String(method) + " " + path + (stream ? " HTTP/1.1" : " HTTP/1.0") + "\r\nHost: " + PUBLIC_HOST + "\r\nConnection: close\r\n" +
+               "User-Agent: GSBC.ElvantoDisplay/" + (*FW_VERSION ? FW_VERSION : "local") + "\r\n";
+  if (token.length()) req += "Authorization: Bearer " + token + "\r\n";
+  if (body.length()) req += "Content-Type: application/json\r\nContent-Length: " + String(body.length()) + "\r\n";
+  req += "\r\n" + body;
+  c.print(req);
   String line = c.readStringUntil('\n');  // "HTTP/1.1 200 OK"
   if (line.length() > 12) status = line.substring(9, 12).toInt();
   while (c.connected() || c.available()) {
     line = c.readStringUntil('\n');
     if (line.length() <= 1) break;  // blank line ends the headers
+    line.toLowerCase();
+    if (chunked && line.startsWith("transfer-encoding:") && line.indexOf("chunked") > 0) *chunked = true;
+  }
+  Serial.printf("server: %s %s %d, connect %u ms, answer %u ms\n", method, path, status, tConn - t0, millis() - tConn);
+  if (status == 401 && withToken) {
+    if (token.length()) forgetToken();  // revoked, or this screen was removed from the fleet
+    if (!enrolWanted) Serial.printf("server: %s wants an approved screen, enrolling\n", path);
+    enrolWanted = true;
+    if (fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
   }
   return status > 0;
 }
@@ -145,12 +221,13 @@ static bool planFromJson(JsonDocument &d, Plan &p, time_t &fetched) {
 static volatile int pinLength = 0;
 
 static bool fetchPlan(Plan &out, time_t &fetched, String &err) {
-  WiFiClient c;
+  WiFiClientSecure c;
   int status;
   if (!serverRequest(c, "GET", "/display", "", status)) { err = "Server unreachable"; return false; }
   JsonDocument d;
   DeserializationError e = deserializeJson(d, c);
   c.stop();
+  if (status == 401) { err = "Waiting for approval"; return false; }
   if (status != 200) { err = String("Server: ") + (d["error"] | "error"); return false; }
   if (e) { err = String("JSON ") + e.c_str(); return false; }
   pinLength = d["pin_length"] | 0;
@@ -695,11 +772,169 @@ static void checkForUpdate() {
   resyncWanted = true;  // the flash writes will have upset the panel
 }
 
+// ---------- enrolment ----------
+// A screen the server doesn't know (no token, or a revoked one) enrols: it asks for a code (POST /device/code),
+// shows it with a QR code of the approve link, and asks for its token (POST /device/token) every few seconds until
+// someone with the fleet permission approves it on their phone. RFC 8628's device flow. The fetch task runs it.
+//
+// The token is kept in internal flash (/devtoken), written once per approval, and read once at boot: not on the SD
+// card (which can be taken out and read elsewhere) and not in config.json (which is copied to and from the card).
+// A flash write stalls the panel, so afterFlashWrite() resyncs it.
+
+static const char *TOKEN_FILE = "/devtoken";
+
+struct Enrol {
+  bool active = false;
+  String code, url, note;
+  uint8_t noteColor = 0;
+};
+static Enrol enrolState;               // under `lock`; drawn by loop()
+static volatile bool enrolChanged = false;
+static String screenName;              // as approved, for the developer menu (under `lock`)
+
+static void loadToken() {
+  if (!haveFlashFs) return;
+  File f = LittleFS.open(TOKEN_FILE, "r");
+  if (!f) return;
+  String t = f.readString();
+  f.close();
+  t.trim();
+  deviceToken = t;
+  Serial.printf("enrol: token %s\n", t.length() ? "found" : "file empty");
+}
+
+static void saveToken(const String &t) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  deviceToken = t;
+  xSemaphoreGive(lock);
+  if (!haveFlashFs) return;
+  File f = LittleFS.open(TOKEN_FILE, "w");
+  if (f) { f.print(t); f.close(); }
+  afterFlashWrite();
+}
+
+static void forgetToken() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  bool had = deviceToken.length() > 0;
+  deviceToken = "";
+  xSemaphoreGive(lock);
+  if (!had) return;
+  Serial.println("enrol: token refused by the server, forgotten");
+  if (haveFlashFs && LittleFS.exists(TOKEN_FILE)) {
+    LittleFS.remove(TOKEN_FILE);
+    afterFlashWrite();
+  }
+}
+
+static void showEnrol(bool active, const String &code, const String &url, const String &note, uint8_t color) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  enrolState.active = active;
+  enrolState.code = code;
+  enrolState.url = url;
+  enrolState.note = note;
+  enrolState.noteColor = color;
+  enrolChanged = true;
+  xSemaphoreGive(lock);
+}
+
+static bool postDevice(const char *path, const String &body, JsonDocument &res, int &status) {
+  WiFiClientSecure c;
+  bool ok = serverRequest(c, "POST", path, body, status, false) && !deserializeJson(res, c);
+  c.stop();
+  return ok;
+}
+
+static TaskHandle_t eventsTaskHandle = nullptr;
+
+// One code, from asking for it until it is approved, turned away or expires. Returns with enrolWanted still set
+// unless the screen was approved; the fetch task then calls it again for a new code.
+static void enrol() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  status = "Waiting for approval";
+  xSemaphoreGive(lock);
+  JsonDocument req;
+  req["mac"] = WiFi.macAddress();
+  req["firmware"] = *FW_VERSION ? FW_VERSION : "local build";
+  String body;
+  serializeJson(req, body);
+  JsonDocument res;
+  int code = 0;
+  if (!postDevice("/device/code", body, res, code) || code != 200) {
+    Serial.printf("enrol: asking for a code failed (%d)\n", code);
+    showEnrol(true, "", "", "Can't reach the server for a code. Trying again...", C_ERR);
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(15000));
+    return;
+  }
+  String deviceCode = res["device_code"] | "", userCode = res["user_code"] | "", url = res["verification_uri_complete"] | "";
+  uint32_t interval = (res["interval"] | 5) * 1000UL, expires = millis() + (res["expires_in"] | 900) * 1000UL;
+  Serial.printf("enrol: showing code %s\n", userCode.c_str());
+  showEnrol(true, userCode, url, "Waiting for approval", C_DIM);
+
+  JsonDocument poll;
+  poll["device_code"] = deviceCode;
+  String pollBody;
+  serializeJson(poll, pollBody);
+  bool unreachable = false;
+  while ((int32_t)(millis() - expires) < 0) {
+    vTaskDelay(pdMS_TO_TICKS(interval));
+    if (WiFi.status() != WL_CONNECTED) continue;
+    JsonDocument r;
+    int st = 0;
+    if (!postDevice("/device/token", pollBody, r, st)) {
+      if (!unreachable) showEnrol(true, userCode, url, "Server unreachable, still trying", C_ERR);
+      unreachable = true;
+      continue;
+    }
+    if (unreachable) showEnrol(true, userCode, url, "Waiting for approval", C_DIM);
+    unreachable = false;
+    String err = r["error"] | "";
+    if (st == 200 && r["access_token"].is<const char *>()) {
+      saveToken(r["access_token"].as<String>());
+      String name = r["name"] | "", station = r["station"] | "";
+      xSemaphoreTake(lock, portMAX_DELAY);
+      screenName = station.length() ? name + " (" + station + ")" : name;
+      status = "";
+      xSemaphoreGive(lock);
+      Serial.printf("enrol: approved as %s\n", name.c_str());
+      enrolWanted = false;
+      showEnrol(false, "", "", "", C_DIM);
+      if (eventsTaskHandle) xTaskNotifyGive(eventsTaskHandle);
+      return;
+    }
+    if (err == "authorization_pending") continue;
+    if (err == "slow_down") { interval += 5000; continue; }
+    if (err == "access_denied") {
+      Serial.println("enrol: turned away");
+      showEnrol(true, "", "", "Turned away. A new code in a minute.", C_ERR);
+      vTaskDelay(pdMS_TO_TICKS(60000));
+      return;
+    }
+    Serial.printf("enrol: code ended (%s)\n", err.c_str());
+    return;  // expired_token, invalid_grant: a new code
+  }
+}
+
+// At boot, with a token: who the server says this screen is. A refused token is forgotten (serverRequest), so the
+// next screen request enrols.
+static void checkToken() {
+  if (!currentToken().length()) return;
+  WiFiClientSecure c;
+  int st = 0;
+  JsonDocument d;
+  bool ok = serverRequest(c, "GET", "/device/me", "", st) && st == 200 && !deserializeJson(d, c);
+  c.stop();
+  if (!ok) { Serial.printf("enrol: token check %d\n", st); return; }
+  String name = d["name"] | "", station = d["station"] | "";
+  xSemaphoreTake(lock, portMAX_DELAY);
+  screenName = station.length() ? name + " (" + station + ")" : name;
+  xSemaphoreGive(lock);
+  Serial.printf("enrol: this is %s\n", name.c_str());
+}
+
 // The run sheet is fetched when the events stream says the server has a different version (it wakes
 // this task), and otherwise every PLAN_POLL_MS as a fallback: often while the stream is down, rarely
 // while it is up.
 static const uint32_t PLAN_POLL_MS = 60000, PLAN_POLL_LINKED_MS = 15 * 60000UL;
-static TaskHandle_t fetchTaskHandle = nullptr;
 static String sheetLoaded;  // the version of the last plan fetched (under `lock`)
 enum Link : uint8_t { LINK_DOWN, LINK_TRYING, LINK_UP };
 static volatile Link linkState = LINK_DOWN;  // the events stream, for the header's link icon
@@ -707,9 +942,11 @@ static volatile Link linkState = LINK_DOWN;  // the events stream, for the heade
 // WiFi alone rather than reconnecting (which would cut the scan or the attempt short).
 static volatile bool wifiHold = false;
 
+static void refreshRoster();
+
 static void fetchTask(void *) {
   uint32_t lastUpdateCheck = 0;
-  bool updateChecked = false;
+  bool updateChecked = false, tokenChecked = false;
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
       if (wifiHold) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
@@ -730,6 +967,8 @@ static void fetchTask(void *) {
       lastUpdateCheck = millis();
       checkForUpdate();
     }
+    if (!tokenChecked) { tokenChecked = true; checkToken(); }
+    if (enrolWanted) { enrol(); continue; }
     Plan p;
     time_t fetched = 0;
     String err;
@@ -752,6 +991,7 @@ static void fetchTask(void *) {
     }
     xSemaphoreGive(lock);
     Serial.printf("fetch: %s %s\n", ok ? "ok" : "FAIL", err.c_str());
+    if (ok) refreshRoster();
     // Failures (often a truncated response) retry soon; a version change from the stream wakes it early.
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(!ok ? 5000 : linkState == LINK_UP ? PLAN_POLL_LINKED_MS : PLAN_POLL_MS));
   }
@@ -769,7 +1009,6 @@ static void fetchTask(void *) {
 // connection has quietly died: reconnect.
 
 static const uint32_t STALE_MS = 40000, RETRY_MAX_MS = 30000;
-static TaskHandle_t eventsTaskHandle = nullptr;
 // Shared with the events task (under `lock`).
 static String postService, postDone;  // a local swipe still to send
 static bool postPending = false;
@@ -798,7 +1037,7 @@ static bool postSwipe() {
   xSemaphoreGive(lock);
   if (!post) return true;
 
-  WiFiClient c;
+  WiFiClientSecure c;
   int code;
   JsonDocument d;
   // 409: the server's service has moved on; its reply is still the current state.
@@ -836,23 +1075,27 @@ static void eventsTask(void *) {
     }
     postSwipe();
     linkState = LINK_TRYING;
-    WiFiClient c;
+    WiFiClientSecure c;
     int code;
-    if (!serverRequest(c, "GET", "/events", "", code) || code != 200) {
+    bool chunked = false;
+    if (!serverRequest(c, "GET", "/events", "", code, true, true, &chunked) || code != 200) {
       c.stop();
       linkState = LINK_DOWN;
       Serial.printf("events: connect failed (%d), retry in %u s\n", code, retryMs / 1000);
-      // A swipe wakes it early (it is posted at the top of the loop); otherwise back off.
       uint32_t t0 = millis();
-      while (millis() - t0 < retryMs && !postPending) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(retryMs));
+      // A swipe or an approval (enrol) wakes it early; otherwise back off.
+      while (millis() - t0 < retryMs && !postPending)
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(retryMs))) { retryMs = 500; break; }
       retryMs = min(retryMs * 2, RETRY_MAX_MS);
       continue;
     }
     linkState = LINK_UP;
     retryMs = 1000;
-    Serial.println("events: connected");
+    Serial.printf("events: connected%s (heap %u, largest %u)\n", chunked ? ", chunked" : "", ESP.getFreeHeap(),
+                  heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     uint32_t heard = millis(), postFailedMs = 0;
-    String line;
+    String line, size;
+    long chunkLeft = chunked ? -1 : LONG_MAX;  // -1: reading a chunk's size line; -2: the CRLF after a chunk
     while (c.connected() || c.available()) {
       if (postPending && (!postFailedMs || millis() - postFailedMs > 1000))
         postFailedMs = postSwipe() ? 0 : (millis() | 1);
@@ -860,6 +1103,15 @@ static void eventsTask(void *) {
         int ch = c.read();
         if (ch < 0) break;
         heard = millis();
+        if (chunkLeft == -1 || chunkLeft == -2) {  // chunk framing, not the stream's own bytes
+          if (ch != '\n') { if (chunkLeft == -1 && ch != '\r') size += (char)ch; continue; }
+          if (chunkLeft == -2) { chunkLeft = -1; continue; }
+          chunkLeft = strtol(size.c_str(), nullptr, 16);
+          size = "";
+          if (chunkLeft == 0) { c.stop(); break; }  // the server ended the stream
+          continue;
+        }
+        if (chunked && --chunkLeft == 0) chunkLeft = -2;
         if (ch == '\n') { handleEvent(line); line = ""; }
         else if (ch != '\r' && line.length() < 2048) line += (char)ch;
       }
@@ -1126,6 +1378,46 @@ static void message(const String &a, const String &b = "") {
   s.setFont(&fonts::FreeSans9pt7b);
   s.setTextColor(C_DIM);
   s.drawString(b, W / 2, VIEW_H / 2 + 18);
+  publishContent(contentCur ^ 1, VIEW_H);
+}
+
+// The enrolment page: a QR code of the approve link (dark modules on a light square, as phone cameras expect), the
+// address to type instead, the code itself, and how it's going.
+static void drawEnrol(const Enrol &e) {
+  LGFX_Sprite &s = newContent(VIEW_H);
+  s.setTextDatum(textdatum_t::top_center);
+  s.setFont(&fonts::FreeSansBold18pt7b);
+  s.setTextColor(C_TEXT);
+  s.drawString("Approve this screen", W / 2, 28);
+  int y = 86;
+  if (e.url.length()) {
+    static uint8_t modules[512];
+    QRCode qr;
+    bool made = false;
+    for (uint8_t v = 5; v <= 8 && !made; v++)
+      made = lgfx_qrcode_getBufferSize(v) <= sizeof modules && lgfx_qrcode_initText(&qr, modules, v, ECC_MEDIUM, e.url.c_str()) == 0;
+    if (made) {
+      const int quiet = 4, side = 360;
+      int scale = side / (qr.size + 2 * quiet), px = scale * (qr.size + 2 * quiet), x0 = (W - px) / 2;
+      s.fillRect(x0, y, px, px, C_TEXT);
+      for (int my = 0; my < qr.size; my++)
+        for (int mx = 0; mx < qr.size; mx++)
+          if (lgfx_qrcode_getModule(&qr, mx, my)) s.fillRect(x0 + (quiet + mx) * scale, y + (quiet + my) * scale, scale, scale, C_BG);
+      y += px + 22;
+    }
+    s.setFont(&fonts::FreeSans12pt7b);
+    s.setTextColor(C_DIM);
+    s.drawString("Scan it with your phone, or open", W / 2, y);
+    s.setTextColor(C_TEXT);
+    s.drawString(String(PUBLIC_HOST) + "/approve", W / 2, y + 30);
+    s.setFont(&fonts::FreeSansBold24pt7b);
+    s.setTextColor(C_ACCENT);
+    s.drawString(e.code, W / 2, y + 72);
+    y += 140;
+  }
+  s.setFont(&fonts::FreeSans12pt7b);
+  s.setTextColor(e.noteColor);
+  s.drawString(e.note, W / 2, y);
   publishContent(contentCur ^ 1, VIEW_H);
 }
 
@@ -1665,7 +1957,7 @@ static void sendPrint() {
   req["copies"] = printCopies;
   String body;
   serializeJson(req, body);
-  WiFiClient c;
+  WiFiClientSecure c;
   int status;
   JsonDocument res;
   bool sent = serverRequest(c, "POST", "/print", body, status);
@@ -1718,15 +2010,52 @@ static const uint32_t ROSTER_IDLE_MS = 120000;
 static const Btn B_PREV{12, 16, 64, 56}, B_NEXT{W - 76, 16, 64, 56};
 static Btn rosterClose{20, 0, W - 40, 62};  // placed under the list
 
-static bool fetchRoster(String &err) {
-  roster.clear();
-  WiFiClient c;
+// The roster as the server last sent it: raw JSON in PSRAM (under `lock`), refreshed by the fetch task every
+// ROSTER_REFRESH_MS so the people icon opens it at once. A request through the tunnel spends ~2 s on the TLS
+// handshake alone, and the screen can't be touched meanwhile.
+static const uint32_t ROSTER_REFRESH_MS = 10 * 60000UL, ROSTER_STALE_MS = 60 * 60000UL;
+static const size_t ROSTER_MAX = 32 * 1024;
+static char *rosterJson = nullptr;  // ROSTER_MAX bytes of PSRAM, once there is a copy
+static size_t rosterLen = 0;
+static uint32_t rosterAtMs = 0;
+
+// Fetches the roster into rosterJson. From the fetch task, and from openRoster when there's no recent copy.
+static bool downloadRoster(String &err) {
+  WiFiClientSecure c;
   int status;
   if (!serverRequest(c, "GET", "/roster", "", status)) { err = "Server unreachable"; return false; }
-  JsonDocument d;
-  DeserializationError e = deserializeJson(d, c);
+  char *buf = (char *)heap_caps_malloc(ROSTER_MAX, MALLOC_CAP_SPIRAM);
+  if (!buf) { c.stop(); err = "Out of memory"; return false; }
+  size_t n = 0;
+  uint32_t t0 = millis();
+  while ((c.connected() || c.available()) && n < ROSTER_MAX && millis() - t0 < 10000) {
+    int a = c.available();
+    if (a > 0) n += c.read((uint8_t *)buf + n, std::min((size_t)a, ROSTER_MAX - n));
+    else vTaskDelay(pdMS_TO_TICKS(5));
+  }
   c.stop();
-  if (status != 200) { err = String("Server: ") + (d["error"] | "error"); return false; }
+  if (status != 200) {
+    JsonDocument d;
+    deserializeJson(d, (const char *)buf, n);
+    err = String("Server: ") + (d["error"] | "error");
+    free(buf);
+    return false;
+  }
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (!rosterJson) rosterJson = (char *)heap_caps_malloc(ROSTER_MAX, MALLOC_CAP_SPIRAM);
+  if (rosterJson) { memcpy(rosterJson, buf, n); rosterLen = n; rosterAtMs = millis(); }
+  xSemaphoreGive(lock);
+  free(buf);
+  return true;
+}
+
+// Fills `roster` from the saved copy.
+static bool parseRoster(String &err) {
+  roster.clear();
+  JsonDocument d;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  DeserializationError e = rosterLen ? deserializeJson(d, (const char *)rosterJson, rosterLen) : DeserializationError::EmptyInput;
+  xSemaphoreGive(lock);
   if (e) { err = String("JSON ") + e.c_str(); return false; }
   for (JsonObject o : d["services"].as<JsonArray>()) {
     RosterSvc svc;
@@ -1738,6 +2067,13 @@ static bool fetchRoster(String &err) {
   }
   if (roster.empty()) { err = "No services in the next three weeks"; return false; }
   return true;
+}
+
+// The fetch task's half: keeps the saved copy fresh.
+static void refreshRoster() {
+  if (rosterLen && millis() - rosterAtMs < ROSTER_REFRESH_MS) return;
+  String err;
+  if (!downloadRoster(err)) Serial.printf("roster: refresh failed: %s\n", err.c_str());
 }
 
 static void arrow(LGFX_Sprite &s, const Btn &b, bool left, bool on) {
@@ -1845,11 +2181,21 @@ static void openRoster() {
   savedScroll = scrollY;
   scrollY = 0;
   velocity = 0;
-  message("Loading roster", "");
   rosterIdx = 0;
   rosterErr = "";
-  if (!fetchRoster(rosterErr)) Serial.printf("roster: %s\n", rosterErr.c_str());
-  else Serial.printf("roster: %d services\n", (int)roster.size());
+  // The saved copy if there is a recent one (the fetch task keeps it fresh); else fetch it now. A failed fetch
+  // still shows an older copy.
+  xSemaphoreTake(lock, portMAX_DELAY);
+  bool fresh = rosterLen && millis() - rosterAtMs < ROSTER_STALE_MS;
+  xSemaphoreGive(lock);
+  String err;
+  if (!fresh) {
+    message("Loading roster", "");
+    if (!downloadRoster(err) && !rosterLen) rosterErr = err;
+  }
+  if (!rosterErr.length()) parseRoster(rosterErr);
+  if (rosterErr.length()) Serial.printf("roster: %s\n", rosterErr.c_str());
+  else Serial.printf("roster: %d services%s\n", (int)roster.size(), fresh ? " (saved copy)" : "");
   drawRoster();
 }
 
@@ -1874,6 +2220,7 @@ static void pageRoster(int d) {
 void setup() {
   Serial.begin(115200);
   lock = xSemaphoreCreateMutex();
+  tlsGate = xSemaphoreCreateMutex();
   Serial.printf("PSRAM %u free %u, heap free %u\n", ESP.getPsramSize(), ESP.getFreePsram(), ESP.getFreeHeap());
 
   buildLut();
@@ -1892,6 +2239,7 @@ void setup() {
   // Show the saved schedule (if any) while WiFi and the first fetch happen.
   bool cached = false;
   initStorage();
+  loadToken();
   if (!loadConfig()) {
     message("No configuration", "Put config.json on the SD card");
     Serial.println("config: none found");
@@ -2085,7 +2433,7 @@ static void startSwitch(const String &ssid, const String &pass) {
 // Called from devPoll while switching: saves the new network once the server answers through it,
 // else goes back to the previous one.
 static bool serverAnswers() {
-  WiFiClient c;
+  WiFiClientSecure c;
   int status = 0;
   bool ok = serverRequest(c, "GET", "/healthz", "", status) && status == 200;
   c.stop();
@@ -2211,6 +2559,7 @@ static void drawDevMain(LGFX_Sprite &s) {
   Link lk = linkState;
   xSemaphoreTake(lock, portMAX_DELAY);
   String storage = storageInfo;  // from the storage task
+  String approvedAs = screenName;
   xSemaphoreGive(lock);
   std::vector<String> lines = {
     (*FW_VERSION ? String("Firmware v") + FW_VERSION : String("Firmware: local build")) + "    up " + fmtUptime(millis() / 1000),
@@ -2220,7 +2569,9 @@ static void drawDevMain(LGFX_Sprite &s) {
     up ? "Access point " + WiFi.BSSIDstr() : String(""),
     up ? "IP " + WiFi.localIP().toString() + "    gateway " + WiFi.gatewayIP().toString() : String(""),
     "MAC " + WiFi.macAddress(),
-    "Server " + conf.server + "    link " + (lk == LINK_UP ? "up" : lk == LINK_TRYING ? "connecting" : "DOWN"),
+    String("Server ") + (viaTunnel ? "via the tunnel" : "on the LAN (" + conf.server + ")") + "    link " +
+      (lk == LINK_UP ? "up" : lk == LINK_TRYING ? "connecting" : "DOWN"),
+    "Screen: " + (approvedAs.length() ? approvedAs : currentToken().length() ? String("approved") : String("not approved")),
     "Run sheet from the server at " + (lastOk ? fmtTime(lastOk, true) : String("never")),
     storage,
     "Memory free: " + String(ESP.getFreeHeap() / 1024) + " KB (lowest " + String(ESP.getMinFreeHeap() / 1024) +
@@ -2409,12 +2760,16 @@ static void sendDevUnlock() {
   req["pin"] = devPin;
   String body;
   serializeJson(req, body);
-  WiFiClient c;
+  WiFiClientSecure c;
   int status = 0;
   JsonDocument res;
   bool sent = WiFi.status() == WL_CONNECTED && serverRequest(c, "POST", "/dev/unlock", body, status);
   if (sent) deserializeJson(res, c);
   c.stop();
+  // Off site, a screen not yet approved isn't let in (401): check the code offline, as with no server, so the
+  // WiFi can still be changed.
+  bool unapproved = sent && status == 401;
+  if (unapproved) sent = false;
   if (sent) {
     bool ok = status == 200 && (res["ok"] | false);
     if (ok) { rememberDevCode(devPin); markUnlocked(); }
@@ -2424,8 +2779,8 @@ static void sendDevUnlock() {
     // No server: check the code this screen last had accepted, with a lockout of its own.
     String saved = readDevHash();
     if (millis() < devLockedUntil) devMsg = "Too many wrong codes, try again later";
-    else if (!saved.length()) devMsg = "Server unreachable (and never unlocked online)";
-    else if (devHash(devPin) == saved) { markUnlocked(); devMsg = "Server unreachable: unlocked offline"; }
+    else if (!saved.length()) devMsg = unapproved ? "Approve this screen first (it was never unlocked on site)" : "Server unreachable (and never unlocked online)";
+    else if (devHash(devPin) == saved) { markUnlocked(); devMsg = unapproved ? "Screen not approved yet: unlocked offline" : "Server unreachable: unlocked offline"; }
     else {
       devMsg = "Wrong code (offline check)";
       if (++devFails >= 5) { devLockedUntil = millis() + 10 * 60 * 1000; devFails = 0; }
@@ -2613,10 +2968,23 @@ void loop() {
     doneId = serverDone;
   }
   st = status;
+  // Enrolment's page stands in for the run sheet until the screen is approved (the developer menu still opens
+  // over it, for changing the WiFi).
+  static Enrol enrolNow;
+  static bool enrolDrawn = false;
+  if (enrolChanged) {
+    enrolChanged = false;
+    bool was = enrolNow.active;
+    enrolNow = enrolState;
+    enrolDrawn = false;
+    if (was && !enrolNow.active) rebuild = true;
+  }
   xSemaphoreGive(lock);
   if (haveContent && doneIndex() != doneIdx) rebuild = true;
 
-  if (!haveContent && plan.items.empty()) {
+  if (enrolNow.active && !devMode && !enrolDrawn) { drawEnrol(enrolNow); enrolDrawn = true; }
+
+  if (!haveContent && plan.items.empty() && !enrolNow.active) {
     if (ms - lastHeaderMs > 1000) { lastHeaderMs = ms; if (st.length()) message("Waiting for server", st); }
     delay(30);
     return;
@@ -2624,7 +2992,7 @@ void loop() {
 
   // While the print or roster screen is up, list changes wait until it closes (each redraws on closing).
   static bool rebuildLater = false;
-  bool overlay = printMode || rosterMode || devMode;
+  bool overlay = printMode || rosterMode || devMode || enrolNow.active;
   if (overlay && rebuild) { rebuildLater = true; rebuild = false; }
   if (!overlay && (rebuild || rebuildLater || !haveContent)) {
     rebuildContent(now);
@@ -2667,6 +3035,7 @@ void loop() {
     if (close || millis() - devIdleMs > 120000) {
       closeDev(now);
       rebuildLater = false;
+      enrolDrawn = false;  // closing redraws the run sheet; the enrolment page goes back over it
     }
   } else if (printMode) {
     bool close = tap && ty >= HEADER_H && printTap(tx, ty - HEADER_H);
@@ -2686,12 +3055,14 @@ void loop() {
     } else if (tap && ty >= HEADER_H && B_PREV.hit(tx, cy)) pageRoster(-1);
     else if (tap && ty >= HEADER_H && B_NEXT.hit(tx, cy)) pageRoster(1);
     else if (swiped >= 0) pageRoster(swipeDx < 0 ? 1 : -1);
+  } else if (enrolNow.active) {
+    // Nothing to tap: approving happens on a phone.
   } else {
     if (tap && ty < HEADER_H && tx >= W - 74) openPrint();
     else if (tap && ty < HEADER_H && tx >= W - 134) openRoster();
     else swipeItem(updateScroll(dt), now);
   }
-  if (printMode || rosterMode || devMode) lastTouchMs = ms;  // counts as in use; don't move the list under it
+  if (printMode || rosterMode || devMode || enrolNow.active) lastTouchMs = ms;  // counts as in use; don't move the list under it
   else updateFollow(ms, dt);
   publishScroll();
 

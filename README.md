@@ -28,6 +28,22 @@ the server pushes it to every display over the events stream, so it shows on the
 
 ## Connection to the server
 
+The server is `production.baptist.com.au`, always over TLS, its certificate checked against ESP-IDF's built-in
+root store. On site a display connects to the node's IP (`192.168.3.150`, the `server` in `config.json`) and
+names the host for TLS, since nobody here controls the building's DNS; anywhere else that fails and it goes
+through the Cloudflare tunnel by name, trying the LAN again every 5 minutes. The developer menu shows which.
+A TLS handshake costs the ESP32 1.3 to 1.8 s (elliptic-curve maths in software), so nothing the screen waits on
+opens a connection when it can avoid it.
+
+### Approving a screen
+
+Every request carries the screen's token. A screen without one, or whose token was revoked, shows **Approve
+this screen** with a QR code and a code (`BCDF-GHJK`): scan it with a phone signed in to the web UI (or type
+the code on its Fleet page), pick a name and station, and approve; the screen carries on within seconds. The
+token is kept in internal flash only (`/devtoken`), never on the card or in `config.json`, and survives
+updates. Until every screen is approved the server also answers token-less screens on the LAN
+(`REQUIRE_DEVICE_AUTH` off), never from the internet.
+
 Each display holds one long-lived `GET /events` connection (server-sent events). The server sends
 `{"service", "done", "sheet", "fetched"}` on connecting and whenever any of it changes, and a ping
 comment every 15 seconds. `sheet` is the run sheet's version: when it differs from the display's
@@ -47,9 +63,10 @@ goes back to the current item too.
 Tap the people icon in the header (left of the printer) to see who is rostered: the service on show
 first, then every service with a plan in the next three weeks. Page between them with the arrows or
 a sideways swipe; tap the icon or Close to go back (it also closes itself after 2 minutes untouched).
-Everyone Elvanto has on the service is listed whatever their reply, grouped by sub-department. It is
-fetched from the server (`GET /roster`) each time it opens, and the server refreshes it with the run
-sheet every minute.
+Everyone Elvanto has on the service is listed whatever their reply, grouped by sub-department. The
+display fetches it from the server (`GET /roster`) in the background every 10 minutes and opens that copy
+at once (fetching first only if it is over an hour old); the server refreshes it with the run sheet every
+minute.
 
 ## Configuration
 
@@ -98,7 +115,7 @@ channel when it isn't Stable.
 ## Developer menu
 
 Hold the clock (top right) for 3 s and enter the developer code: the server's `DEV_PIN`. A
-screen that can't reach the server checks the code against the last one the server accepted on that
+screen that can't reach the server, or isn't approved yet and is off site, checks the code against the last one the server accepted on that
 screen (a hash in internal flash), so each screen must be unlocked once while online first. Wrong
 codes lock out for 10 minutes after 5 tries, on the server and offline alike.
 

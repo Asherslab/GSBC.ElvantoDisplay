@@ -115,6 +115,9 @@ The RFC 8628 shape, without an OAuth server:
 2. A signed-in person scans it, sees the screen's MAC and the code, picks a station and a name, and approves.
 3. The screen polls until it gets its token.
 
+A screen enrols whenever the server answers it 401 (no token, or a revoked one): it forgets any token it had
+and shows the QR code until approved. Wrong print or developer codes are 403, never 401.
+
 The token is random, stored hashed on the server, never expires (it must never run out during a service) and
 is revoked per screen from the fleet page. It is kept in **internal flash only**, in its own LittleFS file,
 not in `config.json`, which is mirrored to the removable card. A copied token would work from the internet
@@ -139,7 +142,13 @@ There is no control over on-site DNS, so the screen does split DNS itself:
 3. Remember which worked; while on the tunnel, retry the LAN every few minutes. The fleet config holds both
    addresses.
 
-- Certificates: ESP-IDF's built-in root bundle (`setCACertBundle`), which covers Let's Encrypt on the LAN and
+- Requests are HTTP/1.0 with `Connection: close` (no chunking to undo), except `/events`: Cloudflare holds
+  back a streamed body from an HTTP/1.0 client, so the stream is HTTP/1.1 and the screen undoes the chunking.
+- One TLS handshake at a time: each takes ~40 KB of internal RAM at its peak, and ~40 KB is free with the
+  event stream open. A handshake costs 1.3 to 1.8 s on the ESP32-S3 (no ECC hardware), so the roster is
+  prefetched. If checklists need instant two-way traffic, move the screens' protocol onto one WebSocket in
+  place of the event stream: one handshake per boot, no extra RAM.
+- Certificates: ESP-IDF's built-in root bundle (`useBuiltinCACertBundle`), which covers Let's Encrypt on the LAN and
   Cloudflare's edge. No more `setInsecure()`.
 - Wait for NTP before the first TLS connection (certificate dates); run from the saved run sheet meanwhile.
 - gsbc.argo: the LAN ingress gets a `tls:` block and the cert-manager annotation (DNS-01, as `accounting`
