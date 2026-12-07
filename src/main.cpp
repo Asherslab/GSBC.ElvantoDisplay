@@ -49,15 +49,20 @@ static Config conf;
 
 // Sprites are drawn in portrait (rotation 1) but stored in the panel's native landscape layout:
 // portrait (x, y) lands at native (width-1-y, x), so each portrait column is one native row.
-static LGFX_Sprite contentSpr[2], headerSpr[2], meas;
-static int contentCur = 0, headerCur = 0;
+static LGFX_Sprite contentSpr[2], headerSpr[2], tabsSpr[2], meas;
+static int contentCur = 0, headerCur = 0, tabsCur = 0;
 
-static const int W = 480, H = 800, HEADER_H = 136;
-static const int VIEW_H = H - HEADER_H;
+static const int W = 480, H = 800, HEADER_H = 136, TABS_H = 52;
+// A station's screen has tabs above the header (Schedule | Checklist, or Schedule | Overview), and its content is
+// that much shorter: VIEW_H is the content's height as things stand, tabsH the tabs' (0 or TABS_H). See setTabs.
+static int tabsH = 0;
+static int VIEW_H = H - HEADER_H;
+static inline int topH() { return tabsH + HEADER_H; }
 static const int TEXT_X = 20;  // left edge of item text (clear of the current-item bar)
 
 // Sprites are 4-bit palette images: these are palette indices, expanded to RGB565 by onBounce().
-enum : uint8_t { C_BG, C_HEADER, C_TEXT, C_DIM, C_FAINT, C_ACCENT, C_SONG, C_RULE, C_HEADING, C_LIVE, C_ERR, C_OK, C_WARN };
+enum : uint8_t { C_BG, C_HEADER, C_TEXT, C_DIM, C_FAINT, C_ACCENT, C_SONG, C_RULE, C_HEADING, C_LIVE, C_ERR, C_OK, C_WARN,
+                 C_ST0, C_ST1, C_ST2 };  // the last three: stations' colours (stationColour)
 static const uint8_t PALETTE[][3] = {
   {14, 17, 22}, {22, 27, 34}, {236, 239, 244}, {150, 158, 170}, {80, 88, 100}, {255, 184, 64},
   {120, 190, 255}, {38, 44, 54}, {30, 36, 46}, {48, 40, 22}, {255, 120, 100}, {90, 205, 120}, {240, 210, 70},
@@ -1854,14 +1859,24 @@ static void rebuildContent(time_t now) {
 }
 
 static void publishHeader(int next);
-static void drawBadge(LGFX_Sprite &header, time_t now);
+struct Checklist;
+static String clHeaderTitle(), clHeaderWhen();
+static String clStatusLine(time_t now, uint8_t &color);
 
 static void drawHeader(time_t now, const String &st) {
   int next = headerCur ^ 1;
   LGFX_Sprite &header = headerSpr[next];
   header.fillScreen(C_HEADER);
   header.setTextDatum(textdatum_t::top_left);
-  if (plan.items.empty()) {
+  if (checklistMode) {
+    // The checklist tab's header: the station, then the service.
+    header.setFont(&fonts::FreeSansBold18pt7b);
+    header.setTextColor(C_TEXT);
+    header.drawString(clHeaderTitle(), 16, 18);
+    header.setFont(&fonts::FreeSans12pt7b);
+    header.setTextColor(C_ACCENT);
+    header.drawString(clHeaderWhen(), 16, 62);
+  } else if (plan.items.empty()) {
     header.setFont(&fonts::FreeSansBold18pt7b);
     header.setTextColor(C_TEXT);
     header.drawString("Run Sheet", 16, 18);
@@ -1894,7 +1909,11 @@ static void drawHeader(time_t now, const String &st) {
   header.setFont(&fonts::FreeSans9pt7b);
   String line;
   if (st.length()) { header.setTextColor(C_ERR); line = st; }
-  else {
+  else if (checklistMode) {
+    uint8_t color;
+    line = clStatusLine(now, color);
+    header.setTextColor(color);
+  } else {
     header.setTextColor(C_DIM);
     int n = 0; for (auto &x : plan.items) if (!x.heading) n++;
     line = String(n) + " items";
@@ -1926,7 +1945,8 @@ static void drawHeader(time_t now, const String &st) {
     header.fillTriangle(sx, sy, sx + 4, sy, sx, sy + 4, C_HEADER);  // clipped corner
     for (int i = 0; i < 3; i++) header.drawFastVLine(sx + 5 + 2 * i, sy + 1, 4, C_HEADER);  // contacts
   }
-  // People icon (tap for the roster), left of the printer; lit while the roster is up.
+  // People icon (tap for the roster), left of the printer; lit while the roster is up. The schedule's only.
+  if (checklistMode) { header.drawFastHLine(0, HEADER_H - 1, W, C_RULE); publishHeader(next); return; }
   int ix = W - 112;
   uint8_t back = rosterMode ? C_ACCENT : C_DIM, front = rosterMode ? C_ACCENT : C_TEXT;
   header.fillCircle(ix + 24, 69, 6, back);
@@ -1940,7 +1960,6 @@ static void drawHeader(time_t now, const String &st) {
   header.drawRect(pxl + 8, pyt, 22, 10, C_DIM);            // paper in
   header.fillRoundRect(pxl, pyt + 10, 38, 18, 4, C_DIM);   // body
   header.fillRect(pxl + 8, pyt + 22, 22, 14, C_TEXT);      // paper out
-  drawBadge(header, now);
   header.drawFastHLine(0, HEADER_H - 1, W, C_RULE);
   publishHeader(next);
 }
@@ -2031,6 +2050,9 @@ struct Frame {
   int srcX = 0;                      // native column (pixel) shown at the top of the view
   const uint8_t *header = nullptr;   // 4-bit native rows, `hstride` bytes each
   int hstride = 0;
+  int viewH = H - HEADER_H;          // the content's height; the tabs fill what the header leaves
+  const uint8_t *tabs = nullptr;     // 4-bit native rows, `tstride` bytes each
+  int tstride = 0;
   int bar0 = -1, bar1 = -1;          // scrollbar span, native columns
   // An item being swiped: view columns sh0..sh1 (even) come from `shift` rows over, so it moves
   // sideways; what it uncovers is filled with palette colour `fill`.
@@ -2104,8 +2126,9 @@ static bool IRAM_ATTR onBounceImpl(void *buf, int pos_px, int len_bytes) {
   uint16_t *dst = (uint16_t *)buf;
   int row = pos_px / H, rows = len_bytes / (H * 2);
   for (int r = 0; r < rows; r++, row++, dst += H) {
-    if (!active.content) memset(dst, 0, VIEW_H * 2);
-    else if (!active.shift) expand4(dst, active.content + row * active.stride, active.srcX, VIEW_H);
+    const int vh = active.viewH;
+    if (!active.content) memset(dst, 0, vh * 2);
+    else if (!active.shift) expand4(dst, active.content + row * active.stride, active.srcX, vh);
     else {
       // Same number of pixels as the plain case, just three runs, so it costs the same.
       const uint8_t *src = active.content + row * active.stride;
@@ -2116,12 +2139,16 @@ static bool IRAM_ATTR onBounceImpl(void *buf, int pos_px, int len_bytes) {
         uint32_t f = lut2[active.fill * 17], *d = (uint32_t *)(dst + a);
         for (int i = 0; i < (b - a) / 2; i++) d[i] = f;
       }
-      expand4(dst + b, src, active.srcX + b, VIEW_H - b);
+      expand4(dst + b, src, active.srcX + b, vh - b);
     }
     if (row >= W - 5 && row < W - 2)
       for (int x = active.bar0; x >= 0 && x < active.bar1; x++) dst[x] = barColor;
-    if (active.header) expand4(dst + VIEW_H, active.header + row * active.hstride, 0, HEADER_H);
-    else memset(dst + VIEW_H, 0, HEADER_H * 2);
+    if (active.header) expand4(dst + vh, active.header + row * active.hstride, 0, HEADER_H);
+    else memset(dst + vh, 0, HEADER_H * 2);
+    if (vh + HEADER_H < H) {
+      if (active.tabs) expand4(dst + vh + HEADER_H, active.tabs + row * active.tstride, 0, H - vh - HEADER_H);
+      else memset(dst + vh + HEADER_H, 0, (H - vh - HEADER_H) * 2);
+    }
   }
   return false;
 }
@@ -2285,10 +2312,19 @@ static void publishContent(int next, int h) {
   pending.content = (const uint8_t *)contentSpr[next].getBuffer();
   pending.stride = contentSpr[next].bufferLength() / W;
   pending.srcX = contentH - VIEW_H - ((int)scrollY & ~1);  // must match the new stride in the same frame
+  pending.viewH = VIEW_H;  // as do the view's height (setTabs) and the content drawn for it
   pending.bar0 = pending.bar1 = -1;
   setShift(pending, (int)scrollY & ~1);
   portEXIT_CRITICAL(&frameMux);
   waitFrame();  // the old sprite may be reused after this
+}
+
+static void publishTabs(int next) {
+  portENTER_CRITICAL(&frameMux);
+  pending.tabs = (const uint8_t *)tabsSpr[next].getBuffer();
+  pending.tstride = tabsSpr[next].bufferLength() / W;
+  portEXIT_CRITICAL(&frameMux);
+  tabsCur = next;
 }
 
 static void publishHeader(int next) {
@@ -2300,7 +2336,7 @@ static void publishHeader(int next) {
 }
 
 static void publishScroll() {
-  // Portrait row HEADER_H + v shows content row scrollY + v, which is native column
+  // Portrait row topH() + v shows content row scrollY + v, which is native column
   // (contentH - 1 - scrollY - v); the view's native columns run 0..VIEW_H-1 bottom-up.
   int s = (int)scrollY & ~1;  // even: whole bytes of the 4-bit rows (fast path in expand4)
   int bar0 = -1, bar1 = -1;
@@ -2345,8 +2381,8 @@ static int updateScroll(float dt) {
       if (dy > 12 && dy >= dx) g = SCROLL;              // picks up the movement so far
       else if (dx > 20 && dx > 2 * dy) {
         g = SWIPE;
-        int i = itemAt((int)scrollY + sy - HEADER_H);
-        dragItem = !rosterMode && !checklistMode && sy >= HEADER_H && i >= 0 && !plan.items[i].heading ? i : -1;
+        int i = itemAt((int)scrollY + sy - topH());
+        dragItem = !rosterMode && !checklistMode && sy >= topH() && i >= 0 && !plan.items[i].heading ? i : -1;
       }
     }
     if (g == SCROLL) {
@@ -2361,7 +2397,7 @@ static int updateScroll(float dt) {
       dragFill = abs(lastX - sx) >= SWIPE_PX ? C_LIVE : C_BG;  // tinted: letting go will act
     }
   } else if (g != NONE) {
-    if (g == SWIPE && abs(lastX - sx) >= SWIPE_PX && sy >= HEADER_H) { swipe = (int)scrollY + sy - HEADER_H; swipeDx = lastX - sx; }
+    if (g == SWIPE && abs(lastX - sx) >= SWIPE_PX && sy >= topH()) { swipe = (int)scrollY + sy - topH(); swipeDx = lastX - sx; }
     g = NONE;
   } else if (fabsf(velocity) > 5) {
     scrollY += velocity * dt;
@@ -2881,28 +2917,53 @@ static void pageRoster(int d) {
 }
 
 // ---------- checklists: screen ----------
-// The checklist screen opens from the header's badge ("3 left"; amber when a task is due within CL_SOON_S, red
-// when one is overdue), and by itself when the screen is left alone in the before or after phase (clWantsScreen).
-// Tap a box to tick (again to undo); tap a task with a hint or guide for its detail sheet. The Director's screen
-// shows the tasks to check (Check, Reopen), each other station's outstanding tasks (tickable), then its own.
+// A station's screen has two tabs above the header: Schedule (the run sheet with its roster and printing, as every
+// screen has) and Checklist, or Overview on the Director's. The checklist tab has its own header (the station, the
+// service, what's left) and cards: on a station's screen one for before the service and one for after; on the
+// Director's, the tasks to check, a card per station (its outstanding tasks; tap its name for all of them) and its
+// own tasks. Tap a box to tick (again to undo); tap a task with a hint or guide for its detail sheet.
+//
+// Left alone for RETURN_IDLE_MS, the screen goes to the checklist tab from CL_BEFORE_S before the start while
+// before-tasks are open, and once the last item is swiped done while after-tasks are; else to the schedule.
 
 struct ClTask { String id, title, hint, guide, by, reopened; bool before = true, needsCheck = false; time_t due = 0; char st = 'o'; };
-struct ClOpen { String id, title; bool before = true; time_t due = 0; };
-struct ClStation { String name; int done = 0, total = 0; std::vector<ClOpen> open; };
+struct ClStation { String name; uint8_t colour = C_ACCENT; std::vector<ClTask> tasks; };
 struct ClCheck { String id, title, station, by; };
 struct Checklist {
-  String service, station;
+  String service, name, station;
   bool overview = false;
   time_t start = 0;
+  uint8_t colour = C_ACCENT;
   std::vector<ClTask> tasks;
   std::vector<ClStation> stations;
   std::vector<ClCheck> check;
 };
 static Checklist cl;               // UI loop only
-static bool haveChecklist = false;
+static bool haveChecklist = false;  // this screen has a station (so it has tabs)
 static std::vector<ClAction> clShown;  // clQueue as of the last draw: what this screen has ticked but the server not yet shown
+static std::vector<String> clExpanded;  // station cards showing all their tasks
 static const long CL_SOON_S = 10 * 60, CL_BEFORE_S = 90 * 60;
-static const Btn B_BADGE{W - 150, 100, 134, 30};  // in the header
+
+// Stations' colours (from the web UI) go in the palette's last three entries.
+static uint8_t stationColour(int slot, const String &hex) {
+  if (slot > 2 || hex.length() != 7 || hex[0] != '#') return C_ACCENT;
+  long v = strtol(hex.c_str() + 1, nullptr, 16);
+  uint16_t c = lgfx::color565((v >> 16) & 255, (v >> 8) & 255, v & 255);
+  pal565[C_ST0 + slot] = (c >> 8) | (c << 8);
+  for (int b = 0; b < 256; b++) lut2[b] = pal565[b >> 4] | (uint32_t)pal565[b & 15] << 16;
+  return C_ST0 + slot;
+}
+
+static ClTask taskFromJson(JsonObject o) {
+  ClTask t;
+  t.id = o["id"] | ""; t.title = o["t"] | ""; t.hint = o["h"] | ""; t.guide = o["g"] | "";
+  t.by = o["by"] | ""; t.reopened = o["re"] | "";
+  t.before = String(o["ph"] | "b") == "b";
+  t.needsCheck = o["chk"] | false;
+  t.due = o["due"] | 0L;
+  t.st = (o["st"] | "o")[0];
+  return t;
+}
 
 static void parseChecklist() {
   cl = Checklist();
@@ -2913,24 +2974,18 @@ static void parseChecklist() {
   haveChecklist = !e;
   if (e) return;
   cl.service = d["service"] | "";
+  cl.name = d["name"] | "";
   cl.station = d["station"] | "";
   cl.overview = String(d["kind"] | "") == "overview";
   cl.start = d["start"] | 0L;
-  for (JsonObject o : d["tasks"].as<JsonArray>()) {
-    ClTask t;
-    t.id = o["id"] | ""; t.title = o["t"] | ""; t.hint = o["h"] | ""; t.guide = o["g"] | "";
-    t.by = o["by"] | ""; t.reopened = o["re"] | "";
-    t.before = String(o["ph"] | "b") == "b";
-    t.needsCheck = o["chk"] | false;
-    t.due = o["due"] | 0L;
-    t.st = (o["st"] | "o")[0];
-    cl.tasks.push_back(t);
-  }
+  int slot = 0;
+  cl.colour = cl.overview ? C_DIM : stationColour(slot++, d["colour"] | "");
+  for (JsonObject o : d["tasks"].as<JsonArray>()) cl.tasks.push_back(taskFromJson(o));
   for (JsonObject o : d["stations"].as<JsonArray>()) {
     ClStation st;
-    st.name = o["name"] | ""; st.done = o["done"] | 0; st.total = o["total"] | 0;
-    for (JsonObject x : o["open"].as<JsonArray>())
-      st.open.push_back({x["id"] | "", x["t"] | "", String(x["ph"] | "b") == "b", x["due"] | 0L});
+    st.name = o["name"] | "";
+    st.colour = stationColour(slot++, o["colour"] | "");
+    for (JsonObject x : o["tasks"].as<JsonArray>()) st.tasks.push_back(taskFromJson(x));
     cl.stations.push_back(st);
   }
   for (JsonObject o : d["check"].as<JsonArray>())
@@ -2944,10 +2999,10 @@ static void snapshotQueue() {
 }
 
 // A task as this screen shows it: the server's state, unless it has been ticked or reopened here since.
-static bool clDone(const String &id, char server) {
-  bool done = server != 'o';
+static bool clDone(const ClTask &t) {
+  bool done = t.st != 'o';
   for (auto &a : clShown)
-    if (a.task == id && a.service == cl.service) {
+    if (a.task == t.id && a.service == cl.service) {
       if (a.kind == 't') done = a.done;
       else if (a.kind == 'r') done = false;
     }
@@ -2961,6 +3016,12 @@ static bool clHandled(const String &id) {
   return false;
 }
 
+static int clTotal() {
+  int n = cl.tasks.size();
+  for (auto &st : cl.stations) n += st.tasks.size();
+  return n;
+}
+
 // What's left: this screen's open tasks, and on the Director's, the tasks to check. Late: one of them (or, on the
 // Director's, any station's) is overdue; soon: one is due within CL_SOON_S.
 static int clLeft(time_t now, bool &late, bool &soon) {
@@ -2968,32 +3029,54 @@ static int clLeft(time_t now, bool &late, bool &soon) {
   int left = 0;
   auto due = [&](time_t t) { if (!t) return; if (now > t) late = true; else if (t - now < CL_SOON_S) soon = true; };
   for (auto &t : cl.tasks)
-    if (!clDone(t.id, t.st)) { left++; due(t.due); }
+    if (!clDone(t)) { left++; due(t.due); }
   if (cl.overview) {
     for (auto &c : cl.check) if (!clHandled(c.id)) left++;
     for (auto &st : cl.stations)
-      for (auto &o : st.open) if (!clDone(o.id, 'o')) due(o.due);
+      for (auto &t : st.tasks) if (!clDone(t)) due(t.due);
   }
   return left;
 }
 
+// The checklist header's status line and its colour (drawHeader).
+static String clStatusLine(time_t now, uint8_t &color) {
+  snapshotQueue();
+  bool late, soon;
+  int left = clLeft(now, late, soon);
+  if (!cl.service.length()) { color = C_DIM; return "No service on show"; }
+  if (!clTotal()) { color = C_DIM; return "Nothing to do for this service"; }
+  color = left ? (late ? C_ERR : soon ? C_WARN : C_TEXT) : C_OK;
+  return left ? String(left) + (cl.overview && !cl.tasks.empty() ? " left for you" : " left") : String("All done");
+}
+
+static String clHeaderTitle() { return cl.station; }
+static String clHeaderWhen() {
+  if (!cl.service.length()) return "No service on show";
+  struct tm l;
+  localtime_r(&cl.start, &l);
+  char b[40];
+  strftime(b, sizeof b, "%a %e %b", &l);
+  return String(b) + "   " + fmtTime(cl.start, true);
+}
+
 // The last item of the run sheet is swiped done (for this checklist's service).
 static bool serviceOver() {
-  return cl.service == plan.service && doneIdx >= 0 && liveIndex(doneIdx) < 0;
+  return cl.service.length() && cl.service == plan.service && doneIdx >= 0 && liveIndex(doneIdx) < 0;
 }
 
 // Where this screen goes when left alone: the checklist from CL_BEFORE_S before the start until the start while
-// it has before-tasks open, and once the service is over while it has after-tasks open; else the run sheet.
+// it has before-tasks open, and once the service is over while it has after-tasks open; else the schedule.
 static bool clWantsScreen(time_t now) {
-  if (!haveChecklist || time(nullptr) < 1700000000) return false;
+  if (!haveChecklist || !cl.service.length() || time(nullptr) < 1700000000) return false;
+  snapshotQueue();
   bool before = now >= cl.start - CL_BEFORE_S && now < cl.start, after = serviceOver();
   if (!before && !after) return false;
   for (auto &t : cl.tasks)
-    if (t.before == before && !clDone(t.id, t.st)) return true;
+    if (t.before == before && !clDone(t)) return true;
   if (!cl.overview) return false;
   for (auto &c : cl.check) if (!clHandled(c.id)) return true;
   for (auto &st : cl.stations)
-    for (auto &o : st.open) if (o.before == before && !clDone(o.id, 'o')) return true;
+    for (auto &t : st.tasks) if (t.before == before && !clDone(t)) return true;
   return false;
 }
 
@@ -3016,13 +3099,16 @@ static void clQueueAction(char kind, const String &task, bool done) {
   Serial.printf("checklist: %c %s%s\n", kind, task.c_str(), kind == 't' ? (done ? " done" : " open") : "");
 }
 
-enum ClHitKind : uint8_t { CH_TICK, CH_DETAIL, CH_CHECK, CH_REOPEN, CH_CLOSE, CH_BACK };
+enum ClHitKind : uint8_t { CH_TICK, CH_DETAIL, CH_CHECK, CH_REOPEN, CH_BACK, CH_EXPAND };
 struct ClHit { int x0, y0, x1, y1; ClHitKind kind; String task; bool done; };
 static std::vector<ClHit> clHits;
-static String clDetail;  // the task whose detail sheet is up ("" for the list)
+static String clDetail;  // the task whose detail sheet is up ("" for the cards)
 static uint32_t clIdleMs = 0;
-static float savedClScroll = 0;  // the list's scroll while a detail sheet is up
-static Btn clClose{20, 0, W - 40, 62};
+static float savedClScroll = 0;  // the cards' scroll while a detail sheet is up
+
+// Cards: inset from the edges, a strip of the station's colour down the left, a header with the name, a count and
+// a progress bar.
+static const int CX = 12, CW = W - 24, CR = 14, CARD_GAP = 14;
 
 static void tickBox(LGFX_Sprite &s, int x, int y, bool done) {
   if (done) {
@@ -3037,159 +3123,230 @@ static void tickBox(LGFX_Sprite &s, int x, int y, bool done) {
   }
 }
 
-static void band(LGFX_Sprite *s, int y, const String &title, const String &right) {
-  if (!s) return;
-  s->fillRect(0, y, W, 46, C_HEADING);
-  s->setFont(&fonts::FreeSans9pt7b);
-  s->setTextColor(C_ACCENT);
-  String t = title; t.toUpperCase();
-  s->drawString(t, 16, y + 15);
-  if (right.length()) {
-    s->setTextColor(C_DIM);
-    s->setTextDatum(textdatum_t::top_right);
-    s->drawString(right, W - 16, y + 15);
-    s->setTextDatum(textdatum_t::top_left);
-  }
+static String dueText(time_t due) { return due ? "by " + fmtTime(due, true) : String(); }
+static uint8_t dueColour(time_t due, bool done, time_t now) {
+  return done ? C_FAINT : now > due ? C_ERR : due - now < CL_SOON_S ? C_WARN : C_DIM;
 }
 
-// One task: its box, title and a line of notes. Returns the row's height.
-static int clRow(LGFX_Sprite *s, int y, const String &id, const String &title, bool done, time_t due, const String &note,
-                 uint8_t noteColor, bool more, time_t now) {
+// One task in a card: its box, title and a line of notes. Returns the row's height.
+static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uint8_t noteColor, bool rule, time_t now) {
   const auto *fTitle = &fonts::FreeSans12pt7b, *fSmall = &fonts::FreeSans9pt7b;
-  const int tx = 76, tw = W - tx - (more ? 44 : 16);
-  auto lines = wrap(title, fTitle, tw);
-  String when = due ? "by " + fmtTime(due, true) : String();
+  bool done = clDone(t), more = t.hint.length() || t.guide.length();
+  const int bx = CX + 16, tx = CX + 72, right = CX + CW - (more ? 44 : 16);
+  auto lines = wrap(t.title, fTitle, right - tx);
+  String when = dueText(t.due);
   bool notes = when.length() || note.length();
-  int h = max(68, 14 + (int)lines.size() * 30 + (notes ? 24 : 0) + 12);
+  int h = max(66, 14 + (int)lines.size() * 30 + (notes ? 24 : 0) + 10);
   if (s) {
-    tickBox(*s, 20, y + 14, done);
-    int ty = y + 16;
+    tickBox(*s, bx, y + (h - 40) / 2, done);
+    int ty = y + 15;
     s->setFont(fTitle);
     s->setTextColor(done ? C_FAINT : C_TEXT);
     for (auto &l : lines) { s->drawString(l, tx, ty); ty += 30; }
     s->setFont(fSmall);
     int nx = tx;
     if (when.length()) {
-      s->setTextColor(done ? C_FAINT : now > due ? C_ERR : due - now < CL_SOON_S ? C_WARN : C_DIM);
+      s->setTextColor(dueColour(t.due, done, now));
       s->drawString(when, nx, ty + 2);
       meas.setFont(fSmall);
       nx += meas.textWidth(when) + 14;
     }
     if (note.length()) { s->setTextColor(noteColor); s->drawString(note, nx, ty + 2); }
-    if (more) s->fillTriangle(W - 30, y + h / 2 - 9, W - 30, y + h / 2 + 9, W - 20, y + h / 2, C_DIM);
-    s->drawFastHLine(16, y + h - 1, W - 32, C_RULE);
-    clHits.push_back({0, y, tx - 4, y + h, CH_TICK, id, done});
-    if (more) clHits.push_back({tx - 4, y, W, y + h, CH_DETAIL, id, done});
+    if (more) s->fillTriangle(CX + CW - 30, y + h / 2 - 9, CX + CW - 30, y + h / 2 + 9, CX + CW - 20, y + h / 2, C_DIM);
+    if (rule) s->drawFastHLine(tx, y + h - 1, CX + CW - 16 - tx, C_RULE);
+    clHits.push_back({0, y, tx - 4, y + h, CH_TICK, t.id, done});
+    if (more) clHits.push_back({tx - 4, y, W, y + h, CH_DETAIL, t.id, done});
   }
   return h;
 }
 
-static int ownTasks(LGFX_Sprite *s, int y, bool before, time_t now) {
-  int n = 0, done = 0;
-  for (auto &t : cl.tasks) if (t.before == before) { n++; if (clDone(t.id, t.st)) done++; }
-  if (!n) return y;
-  band(s, y, before ? (cl.overview ? "Your tasks before" : "Before the service") : (cl.overview ? "Your tasks after" : "After the service"),
-       String(done) + " of " + n);
-  y += 46;
-  for (auto &t : cl.tasks) {
-    if (t.before != before) continue;
-    bool d = clDone(t.id, t.st);
-    String note;
-    uint8_t color = C_DIM;
-    if (!d && t.reopened.length()) { note = "Reopened by " + t.reopened; color = C_WARN; }
-    else if (d && t.by.length()) note = (t.st == 'c' ? "Checked, done by " : "Done by ") + t.by;
-    else if (t.needsCheck) note = "Director checks";
-    y += clRow(s, y, t.id, t.title, d, t.due, note, color, t.hint.length() || t.guide.length(), now);
+static String taskNote(const ClTask &t, bool done, uint8_t &color) {
+  color = C_DIM;
+  if (!done && t.reopened.length()) { color = C_WARN; return "Reopened by " + t.reopened; }
+  if (done && t.by.length()) return (t.st == 'c' ? "Checked, done by " : "Done by ") + t.by;
+  if (t.needsCheck && !cl.overview) return "Director checks";
+  return "";
+}
+
+// A card: measured with body(nullptr, y), then drawn behind body(s, y). Returns where the next card goes.
+template <typename Body>
+static int card(LGFX_Sprite *s, int y, uint8_t colour, const String &title, const String &count, int done, int total,
+                int expand, Body body) {
+  const int headH = total ? 60 : 52;
+  int end = body(nullptr, y + headH) + 8;
+  if (s) {
+    s->fillRoundRect(CX, y, CW, end - y, CR, C_HEADER);
+    s->fillRect(CX, y + CR, 6, end - y - 2 * CR, colour);
+    s->setFont(&fonts::FreeSansBold12pt7b);
+    s->setTextColor(C_TEXT);
+    s->drawString(title, CX + 22, y + 14);
+    int rx = CX + CW - 16;
+    if (expand >= 0) {  // a chevron: down when showing everything
+      int cx = rx - 8, cy = y + 24;
+      if (expand) s->fillTriangle(cx - 8, cy - 4, cx + 8, cy - 4, cx, cy + 5, C_DIM);
+      else s->fillTriangle(cx - 4, cy - 8, cx - 4, cy + 8, cx + 5, cy, C_DIM);
+      rx -= 28;
+    }
+    s->setFont(&fonts::FreeSans9pt7b);
+    s->setTextColor(C_DIM);
+    s->setTextDatum(textdatum_t::top_right);
+    s->drawString(count, rx, y + 18);
+    s->setTextDatum(textdatum_t::top_left);
+    if (total) {
+      int bx = CX + 22, bw = CW - 38;
+      s->fillRoundRect(bx, y + 46, bw, 6, 3, C_RULE);
+      if (done) s->fillRoundRect(bx, y + 46, max(6, bw * done / total), 6, 3, done == total ? C_OK : colour);
+    }
+    if (expand >= 0) clHits.push_back({CX, y, CX + CW, y + headH, CH_EXPAND, title, false});
+    body(s, y + headH);
+  }
+  return end + CARD_GAP;
+}
+
+static bool expanded(const String &name) {
+  for (auto &n : clExpanded) if (n == name) return true;
+  return false;
+}
+
+// A station's (or this screen's) tasks of one phase, or both (phase 0: before, 1: after, 2: both, labelled).
+static int taskRows(LGFX_Sprite *s, int y, const std::vector<ClTask> &tasks, int phase, bool openOnly, time_t now) {
+  bool both = phase == 2;
+  for (int ph = 0; ph < 2; ph++) {
+    if (!both && ph != phase) continue;
+    std::vector<const ClTask *> rows;
+    for (auto &t : tasks)
+      if (t.before == (ph == 0) && (!openOnly || t.st == 'o')) rows.push_back(&t);
+    if (rows.empty()) continue;
+    bool label = both;
+    if (both) {
+      bool other = false;
+      for (auto &t : tasks) if (t.before != (ph == 0) && (!openOnly || t.st == 'o')) other = true;
+      label = other;
+    }
+    if (label) {
+      if (s) {
+        s->setFont(&fonts::FreeSans9pt7b);
+        s->setTextColor(C_ACCENT);
+        s->drawString(ph == 0 ? "BEFORE" : "AFTER", CX + 22, y + 6);
+      }
+      y += 28;
+    }
+    for (size_t i = 0; i < rows.size(); i++) {
+      uint8_t color;
+      String note = taskNote(*rows[i], clDone(*rows[i]), color);
+      y += clRow(s, y, *rows[i], note, color, i + 1 < rows.size(), now);
+    }
   }
   return y;
+}
+
+static int countDone(const std::vector<ClTask> &tasks, int phase) {
+  int n = 0;
+  for (auto &t : tasks) if ((phase == 2 || t.before == (phase == 0)) && clDone(t)) n++;
+  return n;
+}
+static int countAll(const std::vector<ClTask> &tasks, int phase) {
+  int n = 0;
+  for (auto &t : tasks) if (phase == 2 || t.before == (phase == 0)) n++;
+  return n;
+}
+
+static void centred(LGFX_Sprite *s, int y, const String &a, const String &b) {
+  if (!s) return;
+  s->setTextDatum(textdatum_t::top_center);
+  s->setFont(&fonts::FreeSansBold12pt7b);
+  s->setTextColor(C_TEXT);
+  s->drawString(a, W / 2, y);
+  s->setFont(&fonts::FreeSans9pt7b);
+  s->setTextColor(C_DIM);
+  s->drawString(b, W / 2, y + 36);
+  s->setTextDatum(textdatum_t::top_left);
 }
 
 // One pass to measure (s == nullptr), another to draw.
 static int checklistLayout(LGFX_Sprite *s, time_t now) {
   clHits.clear();
-  int y = 0;
-  if (s) {
-    s->setFont(&fonts::FreeSansBold18pt7b);
-    s->setTextColor(C_TEXT);
-    s->drawString(cl.station, 20, 20);
-    bool late, soon;
-    int left = clLeft(now, late, soon);
-    s->setFont(&fonts::FreeSans12pt7b);
-    s->setTextColor(left ? (late ? C_ERR : soon ? C_WARN : C_ACCENT) : C_OK);
-    String sub = left ? String(left) + " left" : String("All done");
-    if (cl.start) sub += "   -   service " + fmtTime(cl.start, true);
-    s->drawString(sub, 20, 62);
-  }
-  y = 100;
+  int y = 14;
+  if (!cl.service.length()) { centred(s, 120, "No service on show", "The checklist comes with the next service."); return 260; }
+  if (!clTotal()) { centred(s, 120, "Nothing to do for this service", "Tasks are set on the Checklists page."); return 260; }
   if (cl.overview) {
     int pending = 0;
     for (auto &c : cl.check) if (!clHandled(c.id)) pending++;
-    if (pending) {
-      band(s, y, "To check", String(pending));
-      y += 46;
-      const Btn ok{W - 212, 0, 96, 48}, re{W - 108, 0, 92, 48};
-      for (auto &c : cl.check) {
-        if (clHandled(c.id)) continue;
-        auto lines = wrap(c.title, &fonts::FreeSans12pt7b, ok.x - 36);
-        int h = max(76, 14 + (int)lines.size() * 30 + 24 + 12);
-        if (s) {
-          int ty = y + 14;
-          s->setFont(&fonts::FreeSans12pt7b);
-          s->setTextColor(C_TEXT);
-          for (auto &l : lines) { s->drawString(l, 20, ty); ty += 30; }
-          s->setFont(&fonts::FreeSans9pt7b);
-          s->setTextColor(C_DIM);
-          s->drawString(c.station + (c.by.length() && c.by != c.station ? " - done by " + c.by : String()), 20, ty + 2);
-          Btn a = ok, b = re;
-          a.y = b.y = y + (h - 48) / 2;
-          button(*s, a, "Check", C_OK, C_BG, &fonts::FreeSansBold9pt7b);
-          button(*s, b, "Reopen", C_HEADING, C_TEXT, &fonts::FreeSansBold9pt7b);
-          s->setTextDatum(textdatum_t::top_left);
-          s->drawFastHLine(16, y + h - 1, W - 32, C_RULE);
-          clHits.push_back({a.x, y, a.x + a.w, y + h, CH_CHECK, c.id, true});
-          clHits.push_back({b.x, y, W, y + h, CH_REOPEN, c.id, true});
+    if (pending)
+      y = card(s, y, C_WARN, "To check", String(pending), 0, 0, -1, [&](LGFX_Sprite *c, int ry) {
+        int i = 0;
+        for (auto &k : cl.check) {
+          if (clHandled(k.id)) continue;
+          const int bw = 92, bx2 = CX + CW - 16 - bw, bx1 = bx2 - 8 - bw, tx = CX + 22;
+          auto lines = wrap(k.title, &fonts::FreeSans12pt7b, bx1 - 10 - tx);
+          int h = max(74, 14 + (int)lines.size() * 30 + 24 + 10);
+          if (c) {
+            int ty = ry + 14;
+            c->setFont(&fonts::FreeSans12pt7b);
+            c->setTextColor(C_TEXT);
+            for (auto &l : lines) { c->drawString(l, tx, ty); ty += 30; }
+            c->setFont(&fonts::FreeSans9pt7b);
+            c->setTextColor(C_DIM);
+            c->drawString(k.station + (k.by.length() && k.by != k.station ? " - by " + k.by : String()), tx, ty + 2);
+            Btn ok{bx1, ry + (h - 46) / 2, bw, 46}, re{bx2, ry + (h - 46) / 2, bw, 46};
+            button(*c, ok, "Check", C_OK, C_BG, &fonts::FreeSansBold9pt7b);
+            button(*c, re, "Reopen", C_RULE, C_TEXT, &fonts::FreeSansBold9pt7b);
+            c->setTextDatum(textdatum_t::top_left);
+            if (++i < pending) c->drawFastHLine(tx, ry + h - 1, CX + CW - 16 - tx, C_RULE);
+            clHits.push_back({ok.x, ry, ok.x + ok.w, ry + h, CH_CHECK, k.id, true});
+            clHits.push_back({re.x, ry, W, ry + h, CH_REOPEN, k.id, true});
+          }
+          ry += h;
         }
-        y += h;
-      }
-    }
+        return ry;
+      });
     for (auto &st : cl.stations) {
-      band(s, y, st.name, String(st.done) + " of " + st.total);
-      y += 46;
-      if (s) {
-        s->fillRect(0, y, W, 6, C_RULE);
-        if (st.total) s->fillRect(0, y, W * st.done / st.total, 6, st.done == st.total ? C_OK : C_ACCENT);
-      }
-      y += 6;
-      if (st.open.empty()) {
-        if (s) {
-          s->setFont(&fonts::FreeSans9pt7b);
-          s->setTextColor(C_OK);
-          s->drawString("All done", 76, y + 16);
+      bool all = expanded(st.name);
+      int done = countDone(st.tasks, 2), total = st.tasks.size();
+      y = card(s, y, st.colour, st.name, String(done) + " of " + total, done, total, all, [&](LGFX_Sprite *c, int ry) {
+        bool open = false;
+        for (auto &t : st.tasks) if (t.st == 'o') open = true;
+        if (!all && !open) {
+          if (c) {
+            c->setFont(&fonts::FreeSans9pt7b);
+            c->setTextColor(C_OK);
+            c->drawString("All done", CX + 22, ry + 8);
+          }
+          return ry + 34;
         }
-        y += 50;
-      }
-      for (auto &o : st.open)
-        y += clRow(s, y, o.id, o.title, clDone(o.id, 'o'), o.due, o.before ? "" : "after", C_DIM, false, now);
+        return taskRows(c, ry, st.tasks, 2, !all, now);
+      });
+    }
+    if (!cl.tasks.empty()) {
+      int done = countDone(cl.tasks, 2), total = cl.tasks.size();
+      y = card(s, y, C_DIM, "Your tasks", String(done) + " of " + total, done, total, -1,
+               [&](LGFX_Sprite *c, int ry) { return taskRows(c, ry, cl.tasks, 2, false, now); });
+    }
+  } else {
+    for (int ph = 0; ph < 2; ph++) {
+      int total = countAll(cl.tasks, ph);
+      if (!total) continue;
+      int done = countDone(cl.tasks, ph);
+      y = card(s, y, cl.colour, ph == 0 ? "Before the service" : "After the service", String(done) + " of " + total, done, total, -1,
+               [&](LGFX_Sprite *c, int ry) { return taskRows(c, ry, cl.tasks, ph, false, now); });
     }
   }
-  y = ownTasks(s, y, true, now);
-  y = ownTasks(s, y, false, now);
-  clClose.y = y + 24;
-  if (s) {
-    button(*s, clClose, "Close", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
-    s->setTextDatum(textdatum_t::top_left);
-    clHits.push_back({clClose.x, clClose.y, clClose.x + clClose.w, clClose.y + clClose.h, CH_CLOSE, "", false});
-  }
-  return clClose.y + clClose.h + 24;
+  return y + 10;
+}
+
+static const ClTask *findTask(const String &id) {
+  for (auto &t : cl.tasks) if (t.id == id) return &t;
+  for (auto &st : cl.stations)
+    for (auto &t : st.tasks) if (t.id == id) return &t;
+  return nullptr;
 }
 
 // A task's detail sheet: its title, hint, and a QR code of its guide.
 static int detailLayout(LGFX_Sprite *s, time_t now) {
   clHits.clear();
-  const ClTask *t = nullptr;
-  for (auto &x : cl.tasks) if (x.id == clDetail) t = &x;
+  const ClTask *t = findTask(clDetail);
   if (!t) return 0;
-  bool done = clDone(t->id, t->st);
+  bool done = clDone(*t);
   int y = 20;
   for (auto &l : wrap(t->title, &fonts::FreeSansBold18pt7b, W - 40)) {
     if (s) { s->setFont(&fonts::FreeSansBold18pt7b); s->setTextColor(C_TEXT); s->drawString(l, 20, y); }
@@ -3202,10 +3359,11 @@ static int detailLayout(LGFX_Sprite *s, time_t now) {
   }
   if (t->due) y += 40;
   y += 10;
-  for (auto &l : wrap(t->hint, &fonts::FreeSans12pt7b, W - 40)) {
-    if (s) { s->setFont(&fonts::FreeSans12pt7b); s->setTextColor(C_TEXT); s->drawString(l, 20, y); }
-    y += 30;
-  }
+  if (t->hint.length())
+    for (auto &l : wrap(t->hint, &fonts::FreeSans12pt7b, W - 40)) {
+      if (s) { s->setFont(&fonts::FreeSans12pt7b); s->setTextColor(C_TEXT); s->drawString(l, 20, y); }
+      y += 30;
+    }
   if (t->guide.length()) {
     static uint8_t modules[512];
     QRCode qr;
@@ -3214,7 +3372,7 @@ static int detailLayout(LGFX_Sprite *s, time_t now) {
       made = lgfx_qrcode_getBufferSize(v) <= sizeof modules && lgfx_qrcode_initText(&qr, modules, v, ECC_MEDIUM, t->guide.c_str()) == 0;
     if (made) {
       y += 20;
-      const int quiet = 4, side = 260;
+      const int quiet = 4, side = 240;
       int scale = side / (qr.size + 2 * quiet), px = scale * (qr.size + 2 * quiet), x0 = (W - px) / 2;
       if (s) {
         s->fillRect(x0, y, px, px, C_TEXT);
@@ -3272,46 +3430,81 @@ static void closeChecklist(time_t now) {
   rebuildContent(now);
 }
 
-// The header's checklist button: a box and what's left, lit while the checklist is up.
-static void drawBadge(LGFX_Sprite &header, time_t now) {
-  if (!haveChecklist) return;
+// The tabs: Schedule, and Checklist (Overview on the Director's) with what's left: red when a task is overdue, amber
+// when one is due soon, a tick when all is done. The one showing is lit.
+static void drawTabs(time_t now) {
+  int next = tabsCur ^ 1;
+  LGFX_Sprite &t = tabsSpr[next];
+  t.fillScreen(C_BG);
+  const int half = W / 2;
+  bool right = checklistMode;
+  t.fillRect(right ? half : 0, 0, half, TABS_H, C_HEADER);
+  t.fillRect(right ? half : 0, TABS_H - 4, half, 4, C_ACCENT);
+  t.drawFastVLine(half, 10, TABS_H - 20, C_RULE);
+  t.setFont(&fonts::FreeSansBold12pt7b);
+  t.setTextDatum(textdatum_t::middle_center);
+  t.setTextColor(right ? C_DIM : C_TEXT);
+  t.drawString("Schedule", half / 2, TABS_H / 2 - 2);
+  String label = cl.overview ? "Overview" : "Checklist";
   snapshotQueue();
   bool late, soon;
   int left = clLeft(now, late, soon);
-  const Btn &b = B_BADGE;
-  uint8_t bg = checklistMode ? C_ACCENT : !left ? C_HEADING : late ? C_ERR : soon ? C_WARN : C_HEADING;
-  uint8_t fg = checklistMode || (left && (late || soon)) ? C_BG : !left ? C_OK : C_TEXT;
-  header.fillRoundRect(b.x, b.y, b.w, b.h, 8, bg);
-  header.drawRoundRect(b.x + 10, b.y + 7, 16, 16, 3, fg);
-  if (!left) {
-    header.drawLine(b.x + 13, b.y + 15, b.x + 17, b.y + 19, fg);
-    header.drawLine(b.x + 17, b.y + 19, b.x + 23, b.y + 11, fg);
+  bool any = cl.service.length() && clTotal();
+  meas.setFont(&fonts::FreeSansBold12pt7b);
+  int lw = meas.textWidth(label), pw = any ? 40 : 0, x0 = half + (half - lw - (pw ? pw + 10 : 0)) / 2;
+  t.setTextDatum(textdatum_t::middle_left);
+  t.setTextColor(right ? C_TEXT : C_DIM);
+  t.drawString(label, x0, TABS_H / 2 - 2);
+  if (any) {
+    int px = x0 + lw + 10, py = TABS_H / 2 - 14;
+    uint8_t bg = !left ? C_OK : late ? C_ERR : soon ? C_WARN : C_RULE, fg = left && !late && !soon ? C_TEXT : C_BG;
+    t.fillRoundRect(px, py, pw, 26, 13, bg);
+    if (left) {
+      t.setFont(&fonts::FreeSansBold9pt7b);
+      t.setTextColor(fg);
+      t.setTextDatum(textdatum_t::middle_center);
+      t.drawString(String(left), px + pw / 2, py + 13);
+    } else {
+      for (int k = 0; k < 2; k++) {
+        t.drawLine(px + 12, py + 13 + k, px + 18, py + 19 + k, C_BG);
+        t.drawLine(px + 18, py + 19 + k, px + 29, py + 7 + k, C_BG);
+      }
+    }
   }
-  header.setFont(&fonts::FreeSansBold9pt7b);
-  header.setTextColor(fg);
-  header.setTextDatum(textdatum_t::middle_left);
-  header.drawString(left ? String(left) + " left" : String("All done"), b.x + 36, b.y + b.h / 2);
-  header.setTextDatum(textdatum_t::top_left);
+  t.setTextDatum(textdatum_t::top_left);
+  publishTabs(next);
 }
 
-// A tap at content y. Returns true to close the checklist.
-static bool checklistTap(int x, int cy) {
+// Shows or hides the tabs: the content gets shorter or taller, so whatever is up is drawn again for it.
+static void setTabs(bool on) {
+  tabsH = on ? TABS_H : 0;
+  VIEW_H = H - HEADER_H - tabsH;
+  if (on) drawTabs(time(nullptr));
+  Serial.printf("tabs: %s\n", on ? "shown" : "hidden");
+}
+
+// A tap at content y.
+static void checklistTap(int x, int cy) {
   for (auto &hit : clHits) {
     if (x < hit.x0 || x >= hit.x1 || cy < hit.y0 || cy >= hit.y1) continue;
     switch (hit.kind) {
-      case CH_CLOSE: return true;
-      case CH_BACK: clDetail = ""; break;
+      case CH_BACK: clDetail = ""; scrollY = savedClScroll; break;
       case CH_DETAIL: clDetail = hit.task; savedClScroll = scrollY; scrollY = 0; break;
       case CH_TICK: clQueueAction('t', hit.task, !hit.done); break;
       case CH_CHECK: clQueueAction('c', hit.task, true); break;
       case CH_REOPEN: clQueueAction('r', hit.task, false); break;
+      case CH_EXPAND: {
+        bool was = false;
+        for (size_t i = 0; i < clExpanded.size(); i++)
+          if (clExpanded[i] == hit.task) { clExpanded.erase(clExpanded.begin() + i); was = true; break; }
+        if (!was) clExpanded.push_back(hit.task);
+        break;
+      }
     }
-    if (hit.kind == CH_BACK) scrollY = savedClScroll;
     velocity = 0;
     drawChecklist();
-    return false;
+    return;
   }
-  return false;
 }
 
 // ---------- main ----------
@@ -3329,6 +3522,12 @@ void setup() {
     h.setColorDepth(lgfx::palette_4bit);
     h.createSprite(HEADER_H, W);
     h.setRotation(1);
+  }
+  for (auto &t : tabsSpr) {
+    t.setPsram(true);
+    t.setColorDepth(lgfx::palette_4bit);
+    t.createSprite(TABS_H, W);
+    t.setRotation(1);
   }
 
   initPanel();
@@ -4104,6 +4303,17 @@ void loop() {
     lastHeaderMs = 0;
     clRedraw = checklistMode;
   }
+  bool wantTabs = haveChecklist && !printMode && !devMode && !enrolNow.active;
+  if (wantTabs != (tabsH > 0)) {
+    setTabs(wantTabs);
+    if (checklistMode) drawChecklist();
+    else if (printMode) drawPrintScreen();
+    else if (devMode) drawDevScreen();
+    else if (rosterMode) drawRoster();
+    else if (enrolNow.active) enrolDrawn = false;
+    else if (haveContent) rebuildContent(now);
+    clRedraw = false;
+  }
 
   if (enrolNow.active && !devMode && !enrolDrawn) { drawEnrol(enrolNow); enrolDrawn = true; }
 
@@ -4140,6 +4350,7 @@ void loop() {
     lastHeaderMs = ms;
     headerRoster = rosterMode;
     headerChecklist = checklistMode;
+    if (tabsH) drawTabs(now);
     drawHeader(now, st);
   }
 
@@ -4159,13 +4370,27 @@ void loop() {
   // Holding the clock for 3 s opens the developer menu.
   static uint32_t holdStart = 0;
   static bool holdFired = false;
-  bool onClock = touchDown && touchPortraitX(touchY) >= W - 130 && H - 1 - touchX < 60;
+  int clockY = H - 1 - touchX - tabsH;
+  bool onClock = touchDown && touchPortraitX(touchY) >= W - 130 && clockY >= 0 && clockY < 60;
   if (!onClock) { holdStart = 0; holdFired = false; }
   else if (!holdStart) holdStart = ms | 1;
   else if (!holdFired && ms - holdStart > 3000 && !devMode && !printMode && !rosterMode && !checklistMode) { holdFired = true; openDev(); }
 
+  // The tabs: Schedule closes the checklist (or the roster over it); Checklist opens it, or goes back to its cards.
+  if (tap && tabsH && ty < tabsH) {
+    tap = false;
+    if (tx < W / 2) {
+      if (checklistMode) { closeChecklist(now); rebuildLater = false; }
+    } else if (!identifying) {
+      if (rosterMode) { rosterMode = false; roster.clear(); scrollY = savedScroll; }
+      if (!checklistMode) openChecklist();
+      else if (clDetail.length()) { clDetail = ""; scrollY = savedClScroll; drawChecklist(); }
+      clIdleMs = ms;
+    }
+  }
+
   if (devMode) {
-    bool close = tap && ty >= HEADER_H && devTap(tx, ty - HEADER_H);
+    bool close = tap && ty >= topH() && devTap(tx, ty - topH());
     if (!close) devPoll();
     if (close || millis() - devIdleMs > 120000) {
       closeDev(now);
@@ -4182,31 +4407,31 @@ void loop() {
       xSemaphoreGive(lock);
       drawPrintScreen();
     }
-    bool close = tap && ty >= HEADER_H && printTap(tx, ty - HEADER_H);
+    bool close = tap && ty >= topH() && printTap(tx, ty - topH());
     if (close || millis() - printIdleMs > 60000 || (printCloseAt && millis() > printCloseAt)) {
       closePrint(now);
       rebuildLater = false;
     }
   } else if (rosterMode) {
     // Taps in content coordinates (the roster scrolls); a sideways swipe pages.
-    int cy = ty - HEADER_H + (int)scrollY;
+    int cy = ty - topH() + (int)scrollY, hy = ty - tabsH;
     int swiped = updateScroll(dt);  // every pass, so it sees each touch end
     if (touchDown) rosterIdleMs = ms;
-    bool close = tap && ((ty < HEADER_H && tx >= W - 134 && tx < W - 74) || (ty >= HEADER_H && rosterClose.hit(tx, cy)));
+    bool close = tap && ((hy >= 0 && hy < HEADER_H && tx >= W - 134 && tx < W - 74) || (ty >= topH() && rosterClose.hit(tx, cy)));
     if (close || ms - rosterIdleMs > ROSTER_IDLE_MS) {
       closeRoster(now);
       rebuildLater = false;
-    } else if (tap && ty >= HEADER_H && B_PREV.hit(tx, cy)) pageRoster(-1);
-    else if (tap && ty >= HEADER_H && B_NEXT.hit(tx, cy)) pageRoster(1);
+    } else if (tap && ty >= topH() && B_PREV.hit(tx, cy)) pageRoster(-1);
+    else if (tap && ty >= topH() && B_NEXT.hit(tx, cy)) pageRoster(1);
     else if (swiped >= 0) pageRoster(swipeDx < 0 ? 1 : -1);
   } else if (checklistMode) {
     // Taps in content coordinates (it scrolls). Left alone, it goes back to the run sheet unless this is the
     // checklist's time (clWantsScreen); a change from the server, and each minute (due times), redraw it.
-    int cy = ty - HEADER_H + (int)scrollY;
+    int cy = ty - topH() + (int)scrollY;
     updateScroll(dt);
     if (touchDown) clIdleMs = ms;
-    bool close = !haveChecklist || enrolNow.active || (tap && ty < HEADER_H && B_BADGE.hit(tx, ty));
-    if (!close && tap && ty >= HEADER_H) close = checklistTap(tx, cy);
+    bool close = !haveChecklist || enrolNow.active;
+    if (!close && tap && ty >= topH()) checklistTap(tx, cy);
     else if (!close && !touchDown && velocity == 0 && (clRedraw || ms - clDrawnMs > 60000)) drawChecklist();
     clRedraw = false;
     if (close || (ms - clIdleMs > RETURN_IDLE_MS && !clWantsScreen(now))) {
@@ -4223,10 +4448,10 @@ void loop() {
       rebuildLater = false;
     }
   } else {
-    if (tap && haveChecklist && B_BADGE.hit(tx, ty)) openChecklist();
-    else if (ms - lastTouchMs >= RETURN_IDLE_MS && !touchDown && velocity == 0 && clWantsScreen(now)) openChecklist();
-    else if (tap && ty < HEADER_H && tx >= W - 74) openPrint();
-    else if (tap && ty < HEADER_H && tx >= W - 134) openRoster();
+    int hy = ty - tabsH;
+    if (ms - lastTouchMs >= RETURN_IDLE_MS && !touchDown && velocity == 0 && clWantsScreen(now)) openChecklist();
+    else if (tap && hy >= 0 && hy < HEADER_H && tx >= W - 74) openPrint();
+    else if (tap && hy >= 0 && hy < HEADER_H && tx >= W - 134) openRoster();
     else swipeItem(updateScroll(dt), now);
   }
   if (printMode || rosterMode || checklistMode || devMode || enrolNow.active || identifying) lastTouchMs = ms;  // counts as in use; don't move the list under it
