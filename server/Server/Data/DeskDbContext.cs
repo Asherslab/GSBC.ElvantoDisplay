@@ -1,0 +1,238 @@
+using GSBC.ElvantoDisplay.Contracts;
+using Microsoft.AspNetCore.DataProtection.EntityFrameworkCore;
+using Microsoft.AspNetCore.Identity;
+using Microsoft.AspNetCore.Identity.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Design;
+
+namespace GSBC.ElvantoDisplay.Server.Data;
+
+/// <summary>Someone who can sign in to the web UI: a name and their passkeys. No password and no email.</summary>
+public sealed class Person : IdentityUser<Guid>
+{
+    /// <summary>Shown in the web UI and on their passkey prompts.</summary>
+    public string DisplayName { get; set; } = "";
+
+    public DateTimeOffset JoinedAt { get; set; }
+
+    public List<PersonRole> Roles { get; set; } = [];
+}
+
+/// <summary>A named set of permissions (<see cref="Permissions"/>). Admin is built in: made at start, and always holds every one.</summary>
+public sealed class Role
+{
+    /// <summary>The built-in Admin role's id: seeded, never deleted, never edited.</summary>
+    public static readonly Guid AdminId = new("6d2b7f0e-0b9c-4a52-9f53-3d7a3e1c0a01");
+
+    public Guid Id { get; set; }
+
+    public string Name { get; set; } = "";
+
+    public List<string> Permissions { get; set; } = [];
+}
+
+public sealed class PersonRole
+{
+    public Guid PersonId { get; set; }
+
+    public Guid RoleId { get; set; }
+
+    public Role Role { get; set; } = null!;
+}
+
+/// <summary>
+/// A one-time link to register a passkey: the first admin's (printed in the server log) or an invitation from someone with
+/// <see cref="Permissions.People"/>. Only the token's hash is stored, so the database alone cannot be used to sign up.
+/// </summary>
+public sealed class Invitation
+{
+    public Guid Id { get; set; }
+
+    /// <summary>SHA-256 of the link's token, as lower-case hex.</summary>
+    public string TokenHash { get; set; } = "";
+
+    /// <summary>The name the inviter gave; null lets the person write their own.</summary>
+    public string? ForName { get; set; }
+
+    /// <summary>The role the new person gets.</summary>
+    public Guid RoleId { get; set; }
+
+    /// <summary>Who sent it; null for a setup link from the log.</summary>
+    public Guid? InvitedBy { get; set; }
+
+    /// <summary>The person id the passkey is being made for: fixed when the browser asks for creation options.</summary>
+    public Guid PersonId { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset ExpiresAt { get; set; }
+
+    public DateTimeOffset? UsedAt { get; set; }
+}
+
+/// <summary>Where a screen sits at the desk. Stations are data: another ministry can become one without a release.</summary>
+public sealed class Station
+{
+    public Guid Id { get; set; }
+
+    public string Name { get; set; } = "";
+
+    public StationKind Kind { get; set; }
+
+    public int Order { get; set; }
+
+    /// <summary>Its glass colour, "#rrggbb": owned at full strength wherever the station appears, in the web UI and on the screens.</summary>
+    public string Colour { get; set; } = "#a9a59b";
+}
+
+/// <summary>
+/// An approved screen. It holds a token (only its hash is stored here) that it sends as <c>Authorization: Bearer</c>. The
+/// token never expires: it must never run out during a service. Revoking clears it; approving the same screen again (same
+/// MAC) reuses this record with a new token.
+/// </summary>
+public sealed class Device
+{
+    public Guid Id { get; set; }
+
+    public string Name { get; set; } = "";
+
+    /// <summary>The screen's WiFi MAC, upper-case with colons: how a re-enrolling screen is recognised.</summary>
+    public string Mac { get; set; } = "";
+
+    /// <summary>Null: schedule only (run sheet, roster, printing).</summary>
+    public Guid? StationId { get; set; }
+
+    public string? Firmware { get; set; }
+
+    /// <summary>SHA-256 of its token, lower-case hex; null once revoked, or while an approval waits to be collected.</summary>
+    public string? TokenHash { get; set; }
+
+    public DateTimeOffset ApprovedAt { get; set; }
+
+    public Guid? ApprovedBy { get; set; }
+
+    public DateTimeOffset? LastSeenAt { get; set; }
+
+    public DateTimeOffset? RevokedAt { get; set; }
+}
+
+public enum DeviceCodeStatus { Pending, Approved, Denied, Collected }
+
+/// <summary>
+/// A screen asking to be approved (the device flow, RFC 8628's shape): it shows <see cref="UserCode"/> as a QR code, a
+/// signed-in person approves it, and the screen collects its token with the device code (stored as a hash).
+/// </summary>
+public sealed class DeviceCode
+{
+    public Guid Id { get; set; }
+
+    public string DeviceCodeHash { get; set; } = "";
+
+    /// <summary>Eight letters with no dash (shown as XXXX-XXXX).</summary>
+    public string UserCode { get; set; } = "";
+
+    public string Mac { get; set; } = "";
+
+    public string? Firmware { get; set; }
+
+    public DeviceCodeStatus Status { get; set; }
+
+    /// <summary>The device it was approved as.</summary>
+    public Guid? DeviceId { get; set; }
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public DateTimeOffset ExpiresAt { get; set; }
+
+    /// <summary>When the screen last asked for its token: polling faster than the interval is told to slow down.</summary>
+    public DateTimeOffset? LastPolledAt { get; set; }
+}
+
+/// <summary>
+/// The web UI's database: people and their passkeys (ASP.NET Core Identity, schema version 3), roles, invitations,
+/// stations, screens and their enrolment codes, and the keys that sign the session cookie (so a restart or a new pod keeps
+/// everyone signed in).
+/// </summary>
+public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
+    : IdentityUserContext<Person, Guid>(options), IDataProtectionKeyContext
+{
+    public DbSet<Role> DeskRoles => Set<Role>();
+    public DbSet<PersonRole> PersonRoles => Set<PersonRole>();
+    public DbSet<Invitation> Invitations => Set<Invitation>();
+    public DbSet<Station> Stations => Set<Station>();
+    public DbSet<Device> Devices => Set<Device>();
+    public DbSet<DeviceCode> DeviceCodes => Set<DeviceCode>();
+    public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
+
+    protected override void OnModelCreating(ModelBuilder builder)
+    {
+        // Identity's schema version 3 (the passkeys table) comes from its options: AddDesk sets it in the host,
+        // DeskDbContextFactory for dotnet ef.
+        base.OnModelCreating(builder);
+
+        builder.Entity<Role>(e =>
+        {
+            e.ToTable("Roles");
+            e.HasIndex(r => r.Name).IsUnique();
+            // Admin is not seeded here but made at start (Accounts.StartAsync), so it always holds every permission in code.
+        });
+        builder.Entity<PersonRole>(e =>
+        {
+            e.ToTable("PersonRoles");
+            e.HasKey(pr => new { pr.PersonId, pr.RoleId });
+            e.HasOne<Person>().WithMany(p => p.Roles).HasForeignKey(pr => pr.PersonId).OnDelete(DeleteBehavior.Cascade);
+            e.HasOne(pr => pr.Role).WithMany().HasForeignKey(pr => pr.RoleId).OnDelete(DeleteBehavior.Cascade);
+        });
+        builder.Entity<Invitation>(e =>
+        {
+            e.ToTable("Invitations");
+            e.HasIndex(i => i.TokenHash).IsUnique();
+        });
+        builder.Entity<Station>(e =>
+        {
+            e.ToTable("Stations");
+            e.Property(s => s.Kind).HasConversion<string>();
+            e.HasData(
+                new Station { Id = new("2f1c0b8e-6a4d-4c7e-9b1a-000000000001"), Name = "Presenter PC", Colour = "#2f5fd0", Kind = StationKind.Checklist, Order = 1 },
+                new Station { Id = new("2f1c0b8e-6a4d-4c7e-9b1a-000000000002"), Name = "Mixer", Colour = "#1f9e6e", Kind = StationKind.Checklist, Order = 2 },
+                new Station { Id = new("2f1c0b8e-6a4d-4c7e-9b1a-000000000003"), Name = "Livestream", Colour = "#8b5cf6", Kind = StationKind.Checklist, Order = 3 },
+                new Station { Id = new("2f1c0b8e-6a4d-4c7e-9b1a-000000000004"), Name = "Director", Colour = "#d9d4c7", Kind = StationKind.Overview, Order = 4 });
+        });
+        builder.Entity<Device>(e =>
+        {
+            e.ToTable("Devices");
+            e.HasIndex(d => d.Mac).IsUnique();
+            e.HasIndex(d => d.TokenHash).IsUnique();
+            e.HasOne<Station>().WithMany().HasForeignKey(d => d.StationId).OnDelete(DeleteBehavior.SetNull);
+        });
+        builder.Entity<DeviceCode>(e =>
+        {
+            e.ToTable("DeviceCodes");
+            e.Property(c => c.Status).HasConversion<string>();
+            e.HasIndex(c => c.DeviceCodeHash).IsUnique();
+            e.HasIndex(c => c.UserCode);
+        });
+    }
+
+    public static void Configure(DbContextOptionsBuilder options, IConfiguration configuration) =>
+        options.UseNpgsql(configuration.GetConnectionString("desk")
+            ?? throw new InvalidOperationException("ConnectionStrings__desk is not set: the server needs its Postgres database."));
+}
+
+/// <summary>For <c>dotnet ef</c>: reads <c>ConnectionStrings__desk</c> from the environment (any value will do for adding a migration).</summary>
+public sealed class DeskDbContextFactory : IDesignTimeDbContextFactory<DeskDbContext>
+{
+    public DeskDbContext CreateDbContext(string[] args)
+    {
+        DbContextOptionsBuilder<DeskDbContext> options = new();
+        IConfiguration config = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { ["ConnectionStrings:desk"] = "Host=localhost;Database=desk" })
+            .AddEnvironmentVariables().Build();
+        DeskDbContext.Configure(options, config);
+        // Without Identity's options the context would leave out the passkeys table.
+        options.UseApplicationServiceProvider(new ServiceCollection()
+            .Configure<IdentityOptions>(o => o.Stores.SchemaVersion = IdentitySchemaVersions.Version3)
+            .BuildServiceProvider());
+        return new DeskDbContext(options.Options);
+    }
+}

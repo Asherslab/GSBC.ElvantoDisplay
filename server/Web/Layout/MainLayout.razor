@@ -1,0 +1,45 @@
+@inherits LayoutComponentBase
+@implements IDisposable
+@inject Session Session
+@inject NavigationManager Nav
+
+<MudThemeProvider Theme="Theme.Desk" IsDarkMode="true" />
+<MudPopoverProvider />
+<MudSnackbarProvider />
+
+@if (Session.Me.SignedIn)
+{
+    <nav class="nav" aria-label="Desk">
+        <a class="brand" href="">Desk</a>
+        <div class="links">
+            <NavLink href="" Match="NavLinkMatch.All">Live</NavLink>
+            @if (Session.Can(Permissions.Fleet))
+            {
+                <NavLink href="fleet">Fleet</NavLink>
+            }
+            @if (Session.Can(Permissions.People))
+            {
+                <NavLink href="people">People</NavLink>
+            }
+        </div>
+        <span class="spacer"></span>
+        <div class="who">
+            <span class="name">@Session.Me.Name</span>
+            <button class="btn quiet" @onclick="Session.SignOutAsync">Sign out</button>
+        </div>
+    </nav>
+}
+
+<main>@Body</main>
+
+@code {
+    protected override async Task OnInitializedAsync()
+    {
+        Session.Changed += Refresh;
+        await Session.LoadAsync();
+    }
+
+    void Refresh() => InvokeAsync(StateHasChanged);
+
+    public void Dispose() => Session.Changed -= Refresh;
+}

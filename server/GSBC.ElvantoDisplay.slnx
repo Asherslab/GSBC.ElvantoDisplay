@@ -1,0 +1,14 @@
+<Solution>
+  <Folder Name="/Contracts/">
+    <Project Path="Contracts/GSBC.ElvantoDisplay.Contracts.csproj" />
+  </Folder>
+  <Folder Name="/Server/">
+    <Project Path="Server/GSBC.ElvantoDisplay.Server.csproj" />
+  </Folder>
+  <Folder Name="/Tests/">
+    <Project Path="Tests/GSBC.ElvantoDisplay.Tests.csproj" />
+  </Folder>
+  <Folder Name="/Web/">
+    <Project Path="Web/GSBC.ElvantoDisplay.Web.csproj" />
+  </Folder>
+</Solution>

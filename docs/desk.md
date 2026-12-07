@@ -1,0 +1,198 @@
+# Desk: station checklists, web admin and fleet
+
+Design for growing the run sheet displays into the sound desk's tool: per-station preflight checklists, a
+Director overview, a web admin, and remote management of the screens. Decided with the owner 2026-12-07.
+Nothing here is built yet; the build order is at the end.
+
+## Screens and stations
+
+Every screen keeps the run sheet, roster and printing. What else it shows depends on its **station**,
+assigned on the server (never on the card), so screens can be swapped or reassigned from the web UI.
+
+| Kind | Stations | Shows |
+|---|---|---|
+| Checklist | Presenter PC, Mixer, Livestream | its own tasks |
+| Overview | Director | its own tasks, every station's progress, tasks to check |
+| Schedule only | the two other ministries' screens | run sheet, roster, printing (as today) |
+
+Stations are data, not code: another ministry can become a checklist station later.
+
+### What the screen shows when
+
+The screen's existing "back to the current item after 30 s untouched" target depends on where the service is:
+
+- **Before** (from 90 min out until the start, or until the checklist is done): station screens go to their
+  pre-service checklist; the Director to the overview.
+- **During:** the run sheet.
+- **After** (last item swiped done): the after-service tasks.
+
+A header button with a "3 left" badge opens the checklist at any time; amber when a task is near its due
+time, red when overdue.
+
+### A task on screen
+
+- **Title** in the row, about 40 characters, ASCII only (the screen's fonts). Tap the box to tick, with undo.
+- **Hint:** tap the text for a detail sheet: a few plain lines or numbered steps.
+- **Guide:** the detail sheet shows a QR code to a wiki page, opened on a phone or the station PC.
+
+Tasks are independent, so they are ticked with a tap, not the run sheet's swipe (which means "done through
+here").
+
+### Director overview
+
+Stacked, top to bottom: **To check**, then one card per station (name, progress bar, outstanding tasks only,
+overdue in red; tap for the full list), then the Director's **own tasks**. The Director can tick any
+station's task; it is recorded as ticked by the Director.
+
+## Checklists
+
+- **Per service**, not per day: two services on one day each get the full setup and pack-down.
+- **Templates per Elvanto service type** (Sunday, Wednesday), chosen automatically. The server reads the
+  service type from Elvanto (not fetched today).
+- **Task fields:** station, phase (before / after), order, title, hint, optional wiki page, optional due time
+  relative to the start ("by T-30"), and **Needs Director check**.
+- **Changes for one service** (keyed by Elvanto's service id): extra tasks (Carols), or template tasks
+  turned off. Set from a list of upcoming services in the web UI, with a preview per station.
+- **Resolved live**, template plus that service's changes, so editing a template on Sunday morning just works.
+- **Ticks** are stored by service and task, with who (station, Director, or person), when, and a copy of the
+  task's title, so history survives template edits.
+
+### Director check
+
+A flagged task goes **Open → Done → Checked**. The station never sees the third state and nothing is blocked:
+once the station ticks it, it appears under **To check** on the Director's overview.
+
+- The Director **checks** it, or **reopens** it (un-ticks it on the station: the one time the station hears
+  about it).
+- If the station un-ticks a checked task, the check is cleared.
+- If the Director ticks a flagged task themselves it is done and checked, recorded as one pair of eyes.
+
+### Offline
+
+The screen saves its checklist to the card and queues ticks, as it does the run sheet and swipes. Losing the
+server mid-service never blocks a tick.
+
+## Web UI
+
+**Blazor WASM** with MudBlazor, hosted by the server (one origin). No Blazor Server. Designed with the
+impeccable skill from the first screen.
+
+- **Sign-in is a cookie** on that one origin (no tokens in the browser): HttpOnly, SameSite=Strict. Every write must carry this site's `Origin`; a write that carries the session cookie but no `Origin` is refused (screens post without the cookie).
+- **Live data over server-sent events**, the same stream model the screens use, so there is one realtime
+  path. The browser reads it with streaming `fetch` (`SetBrowserResponseStreamingEnabled`). gRPC-Web would
+  suit the browser but the ESP32 can't speak it; one protocol for both is less to build and secure.
+- **Areas:** live overview (the Director view, in the browser), templates, upcoming services and their
+  extras, history, wiki, fleet, people and roles.
+
+## Identity: hybrid
+
+Local accounts are the **source of authorization**. ChurchApp is one way to *sign in* to a local account,
+added once it is in production (UAT until about February 2027). If ChurchApp is down, only its sign-ins stop.
+
+| Principal | Signs in with | Notes |
+|---|---|---|
+| Person | Passkey on this site; later also "Sign in with ChurchApp" | Admin's passkey always works without ChurchApp |
+| Station (browser) | Device flow: the station PC's browser shows a code, a person approves it | For opening guides and ticking from the station PC; no passkey, no ChurchApp |
+| Screen | Device flow (below) | Long-lived token |
+
+- **Passkeys:** ASP.NET Core Identity's built-in support, relying party **`production.baptist.com.au`**.
+  Deliberately not `baptist.com.au` (ChurchApp's), so nobody ends up with two passkeys for one name.
+- **First admin:** a one-time setup code from the server log or an environment variable. After that, invite
+  links. At least two admins, and an environment-variable fallback that issues an invite, since a lost
+  phone is otherwise a lockout.
+- **ChurchApp sign-in** (later) is an external login on a local account (`AspNetUserLogins`), linked only by
+  accepting an invite while signed in to ChurchApp, never matched by email. ChurchApp has to become an
+  OpenID Connect provider for this; that work is in GSBC.ChurchApp.
+- **Permissions** take ChurchApp's shape so a later move is cheap: permissions defined in code
+  (`desk.tasks.edit`, `desk.fleet.manage`, `wiki.read`), roles made of them, grants that can be scoped (a wiki
+  space).
+
+### Screens: device flow
+
+The RFC 8628 shape, without an OAuth server:
+
+1. A new screen asks the server for a code and shows it as a QR code and text.
+2. A signed-in person scans it, sees the screen's MAC and the code, picks a station and a name, and approves.
+3. The screen polls until it gets its token.
+
+The token is random, stored hashed on the server, never expires (it must never run out during a service) and
+is revoked per screen from the fleet page. It is kept in **internal flash only**, in its own LittleFS file,
+not in `config.json`, which is mirrored to the removable card. A copied token would work from the internet
+now the API is public. It is written once, at enrolment, while the screen shows the QR code, and read at
+boot. A screen that loses it shows the QR code again; approving it keeps its fleet record.
+
+`PRINT_PIN` stays: an approved screen still sits on an open desk.
+
+### Wiki and signed links
+
+Guides are wiki pages with permissions. A screen's QR code is a **signed link** to one page: read-only, about
+12 hours, no sign-in. Only pages marked "may be opened from the desk" accept one, so a restricted page can't
+leak through a QR code. Guides never hold secrets (stream keys, passwords); they say where those are kept.
+
+## Network path
+
+There is no control over on-site DNS, so the screen does split DNS itself:
+
+1. **LAN first:** TLS to `192.168.3.150`, presenting `production.baptist.com.au` (SNI) and checking the
+   certificate against that name (`NetworkClientSecure::connect(IPAddress, port, host, …)`).
+2. **Else the public name**, through DNS and the Cloudflare Tunnel.
+3. Remember which worked; while on the tunnel, retry the LAN every few minutes. The fleet config holds both
+   addresses.
+
+- Certificates: ESP-IDF's built-in root bundle (`setCACertBundle`), which covers Let's Encrypt on the LAN and
+  Cloudflare's edge. No more `setInsecure()`.
+- Wait for NTP before the first TLS connection (certificate dates); run from the saved run sheet meanwhile.
+- gsbc.argo: the LAN ingress gets a `tls:` block and the cert-manager annotation (DNS-01, as `accounting`
+  does), and a `TunnelBinding` on `baptist-tunnel-mini`.
+- Cloudflare caching: every API response and event stream sends `Cache-Control: no-store`; the WASM app's
+  files are fingerprinted (`immutable`), `index.html` never cached. Checked through the public name after
+  each deploy.
+
+## Fleet
+
+One row per screen: name, station, MAC, firmware and channel, online or last seen, **path (LAN or tunnel)**,
+signal, uptime, last reset reason, SD card health, free memory. The screen sends these (most are already
+gathered for the developer menu) when its event stream connects and every few minutes after.
+
+Actions, sent down the event stream and acknowledged by the screen: update now (one or all online), set the
+channel, hold the fleet on a version, restart, identify (a full-screen station name), rename or reassign,
+revoke, add a WiFi network (through the developer menu's safe switch: saved only once joined *and* the server
+is reached).
+
+### Updates
+
+- **The server decides.** It reads GitHub releases and tells each screen the version and SHA-256; the screen
+  checks the hash before installing.
+- **The server serves the firmware**, at `/firmware/<sha256>.bin` (fingerprinted, `immutable`). The screen
+  then talks to one host only: no GitHub API, no CDN redirects, updates work with the internet down, and the
+  church's shared address never meets GitHub's anonymous rate limit.
+- **A GitHub webhook makes new releases show up at once** (nice to have). The repository's `release` events
+  POST to `/webhooks/github` on the public name. The server checks the `X-Hub-Signature-256` HMAC against
+  `GITHUB_WEBHOOK_SECRET` (constant-time) and ignores everything else in the payload: the webhook only means
+  "check now", and the server then reads the release from the GitHub API as it would anyway. A forged or
+  replayed call can at most cause an extra check. `deleted` events (the workflow keeps only five
+  pre-releases) drop that version from the list. If the asset isn't attached yet when the event arrives, the
+  server retries for a few minutes. Polling stays, hourly, for a missed delivery or a server that was down.
+- **No updates during the live window** (an hour before the start until the service ends) unless forced.
+  Today a power blip mid-service means an update on boot.
+
+The developer menu stays as the fallback when a screen can't reach the server.
+
+## Storage
+
+Postgres in the `elvanto-display` namespace, as church-app-uat runs its own: a StatefulSet on local-path,
+migrations as an Argo sync-hook Job, backed up by Databasus with a read-only role. The deployment stops being
+stateless; gsbc.argo's comments and README say otherwise today and change with it.
+
+## Build order
+
+1. **Foundations:** Postgres and EF Core; the WASM web UI shell (impeccable from the start); passkeys,
+   invites, permissions; `production.baptist.com.au` on the tunnel and LAN TLS; device enrolment and tokens;
+   firmware TLS with LAN-first. Firmware ships *before* the server requires tokens, behind
+   `REQUIRE_DEVICE_AUTH`, so no screen is stranded.
+2. **Fleet:** inventory, server-driven updates with hash check and live-window hold, remote actions.
+3. **Checklists:** templates by service type, per-service changes, station screens, Director overview and
+   checks.
+4. **Wiki:** pages, permissions, signed links.
+5. **Later:** ChurchApp sign-in; cues tied to run sheet items (for example "start recording" under the
+   Sermon item on the Livestream screen).

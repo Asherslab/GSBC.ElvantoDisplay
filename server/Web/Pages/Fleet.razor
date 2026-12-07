@@ -1,0 +1,202 @@
+@page "/fleet"
+@inject Session Session
+@inject Api Api
+@inject NavigationManager Nav
+@inject ISnackbar Snackbar
+
+<PageTitle>Fleet · Desk</PageTitle>
+
+<header class="band">
+    <h1>Fleet</h1>
+    <span class="sub">@(_fleet is null ? "" : Summary())</span>
+</header>
+
+<div class="page columns">
+    <section aria-labelledby="screens">
+        <h2 class="h2" id="screens"><span>Screens</span><span>@(_fleet?.Devices.Count)</span></h2>
+        @if (_problem is not null)
+        {
+            <p class="problem" role="alert">@_problem</p>
+        }
+        @if (_fleet is null)
+        {
+            <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
+        }
+        else if (_fleet.Devices.Count == 0)
+        {
+            <div class="empty">
+                <p>No screens yet. A new screen shows a QR code when it starts: scan it with your phone and approve it, or type its code here.</p>
+            </div>
+        }
+        else
+        {
+            <div class="rows">
+                @foreach (DeviceView d in _fleet.Devices)
+                {
+                    StationView? st = Station(d.StationId);
+                    if (_editing == d.Id)
+                    {
+                        <div class="row fleet-edit">
+                            <div class="field">
+                                <label for="edit-name">Name</label>
+                                <input id="edit-name" @bind="_editName" @bind:event="oninput" maxlength="40" />
+                            </div>
+                            <div class="field">
+                                <label for="edit-station">Station</label>
+                                <select id="edit-station" @bind="_editStation">
+                                    <option value="">Schedule only</option>
+                                    @foreach (StationView s in _fleet.Stations)
+                                    {
+                                        <option value="@s.Id">@s.Name</option>
+                                    }
+                                </select>
+                            </div>
+                            <div class="actions">
+                                <button class="btn quiet" @onclick="() => _editing = null">Cancel</button>
+                                <button class="btn primary" @onclick="() => SaveAsync(d)" disabled="@_busy">Save</button>
+                            </div>
+                        </div>
+                    }
+                    else
+                    {
+                        <div class="row fleet-row @(d.Revoked ? "dim" : "")">
+                            <i class="chip @(st is null ? "none" : "")" style="@Glass.Style(st?.Colour)" aria-hidden="true"></i>
+                            <div>
+                                <div class="title">@d.Name</div>
+                                <div class="detail">@(st?.Name ?? "Schedule only") · @d.Mac@(d.Firmware is { } fw ? $" · {fw}" : "")</div>
+                            </div>
+                            <div class="state">
+                                @if (d.Revoked)
+                                {
+                                    <span class="tag ruby">Revoked</span>
+                                }
+                                else if (Online(d))
+                                {
+                                    <span class="tag bone">Online</span>
+                                }
+                                else
+                                {
+                                    <span class="soon">@(d.LastSeenAt is { } seen ? $"Offline, seen {When.Ago(seen, DateTimeOffset.UtcNow)}" : "Not seen yet")</span>
+                                }
+                            </div>
+                            <div class="actions">
+                                @if (_confirming == d.Id)
+                                {
+                                    <span class="muted">@(d.Revoked ? "Remove it from the fleet?" : "It stops working now.")</span>
+                                    <button class="btn quiet" @onclick="() => _confirming = null">Keep</button>
+                                    <button class="btn danger" @onclick="() => (d.Revoked ? RemoveAsync(d) : RevokeAsync(d))" disabled="@_busy">@(d.Revoked ? "Remove" : "Revoke")</button>
+                                }
+                                else
+                                {
+                                    <button class="btn quiet" @onclick="() => Edit(d)">Edit</button>
+                                    <button class="btn quiet" @onclick="() => _confirming = d.Id">@(d.Revoked ? "Remove" : "Revoke")</button>
+                                }
+                            </div>
+                        </div>
+                    }
+                }
+            </div>
+        }
+    </section>
+
+    <aside class="stack" aria-labelledby="approve">
+        <section>
+            <h2 class="h2" id="approve"><span>Approve a screen</span></h2>
+            <p class="lede">A new screen shows a QR code and a code. Scan the QR code with your phone, or type the code.</p>
+            <div class="code-entry">
+                <div class="field">
+                    <label for="code">Code</label>
+                    <input id="code" @bind="_code" @bind:event="oninput" maxlength="9" autocomplete="off" autocapitalize="characters" spellcheck="false"
+                           placeholder="ABCD-EFGH" @onkeyup="@(e => { if (e.Key == "Enter") Find(); })" />
+                </div>
+                <button class="btn primary" @onclick="Find">Find</button>
+            </div>
+        </section>
+        <section>
+            <h2 class="h2"><span>Revoking</span></h2>
+            <p class="lede">A revoked screen stops getting the run sheet at once and shows its QR code again. Approve it again to bring it back; it gets a new token.</p>
+        </section>
+    </aside>
+</div>
+
+@code {
+    FleetView? _fleet;
+    string? _problem, _code, _editName;
+    Guid? _editing, _confirming;
+    string _editStation = "";
+    bool _busy;
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (await Session.RequireAsync())
+            await LoadAsync();
+    }
+
+    async Task LoadAsync()
+    {
+        Result<FleetView> r = await Api.GetAsync<FleetView>("api/fleet");
+        _fleet = r.Value ?? _fleet;
+        _problem = r.Problem;
+    }
+
+    StationView? Station(Guid? id) => _fleet?.Stations.FirstOrDefault(s => s.Id == id);
+
+    static bool Online(DeviceView d) => d.LastSeenAt is { } seen && DateTimeOffset.UtcNow - seen < TimeSpan.FromMinutes(2);
+
+    string Summary()
+    {
+        int live = _fleet!.Devices.Count(d => !d.Revoked);
+        int online = _fleet.Devices.Count(d => !d.Revoked && Online(d));
+        return live == 0 ? "No screens approved yet" : $"{online} of {live} screens online";
+    }
+
+    void Find()
+    {
+        if (!string.IsNullOrWhiteSpace(_code))
+            Nav.NavigateTo($"approve?code={Uri.EscapeDataString(_code.Trim())}");
+    }
+
+    void Edit(DeviceView d)
+    {
+        _editing = d.Id;
+        _editName = d.Name;
+        _editStation = d.StationId?.ToString() ?? "";
+        _confirming = null;
+    }
+
+    async Task SaveAsync(DeviceView d)
+    {
+        _busy = true;
+        Guid? station = Guid.TryParse(_editStation, out Guid g) ? g : null;
+        Result<bool> r = await Api.PostAsync("api/fleet/update", new UpdateDeviceRequest(d.Id, _editName ?? "", station));
+        _busy = false;
+        if (!r.Ok)
+        {
+            Snackbar.Add(r.Problem!, Severity.Error);
+            return;
+        }
+        _editing = null;
+        await LoadAsync();
+    }
+
+    async Task RevokeAsync(DeviceView d)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/fleet/revoke", new DeviceIdRequest(d.Id));
+        _busy = false;
+        _confirming = null;
+        if (r.Ok) Snackbar.Add($"{d.Name} is revoked.", Severity.Normal);
+        else Snackbar.Add(r.Problem!, Severity.Error);
+        await LoadAsync();
+    }
+
+    async Task RemoveAsync(DeviceView d)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/fleet/remove", new DeviceIdRequest(d.Id));
+        _busy = false;
+        _confirming = null;
+        if (!r.Ok) Snackbar.Add(r.Problem!, Severity.Error);
+        await LoadAsync();
+    }
+}

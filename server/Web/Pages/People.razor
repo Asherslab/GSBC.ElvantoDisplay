@@ -1,0 +1,223 @@
+@page "/people"
+@inject Session Session
+@inject Api Api
+@inject NavigationManager Nav
+@inject IJSRuntime Js
+@inject ISnackbar Snackbar
+
+<PageTitle>People · Desk</PageTitle>
+
+<header class="band">
+    <h1>People</h1>
+    <span class="sub">@(_view is null ? "" : $"{_view.People.Count} {(_view.People.Count == 1 ? "person" : "people")}")</span>
+</header>
+
+<div class="page columns">
+    <section aria-labelledby="people">
+        <h2 class="h2" id="people"><span>Everyone with a passkey</span></h2>
+        @if (_problem is not null)
+        {
+            <p class="problem" role="alert">@_problem</p>
+        }
+        @if (_view is null)
+        {
+            <div class="skeleton"></div><div class="skeleton"></div>
+        }
+        else
+        {
+            <div class="rows">
+                @foreach (PersonView p in _view.People)
+                {
+                    <div class="row person-row">
+                        <div>
+                            <div class="title">@p.Name@(p.IsYou ? " (you)" : "")</div>
+                            <div class="detail">Joined @When.Day(p.JoinedAt) · @p.Passkeys.Count @(p.Passkeys.Count == 1 ? "passkey" : "passkeys")</div>
+                        </div>
+                        <div class="roles" role="group" aria-label="Roles for @p.Name">
+                            @foreach (RoleView r in _view.Roles)
+                            {
+                                bool on = p.RoleIds.Contains(r.Id);
+                                <button class="toggle" aria-pressed="@(on ? "true" : "false")" disabled="@_busy" @onclick="() => ToggleRoleAsync(p, r)">@r.Name</button>
+                            }
+                        </div>
+                        <div class="actions">
+                            @if (_confirming == p.Id)
+                            {
+                                <span class="muted">Remove @p.Name and their passkeys?</span>
+                                <button class="btn quiet" @onclick="() => _confirming = null">Keep</button>
+                                <button class="btn danger" @onclick="() => RemoveAsync(p)" disabled="@_busy">Remove</button>
+                            }
+                            else if (!p.IsYou)
+                            {
+                                <button class="btn quiet" @onclick="() => _confirming = p.Id">Remove</button>
+                            }
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+
+        @if (_view is { Invitations.Count: > 0 })
+        {
+            <h2 class="h2 section-gap"><span>Invitations not yet used</span><span>@_view.Invitations.Count</span></h2>
+            <div class="rows">
+                @foreach (PendingInvitation i in _view.Invitations)
+                {
+                    <div class="row invite-row">
+                        <div>
+                            <div class="title">@(i.ForName ?? "Anyone with the link")</div>
+                            <div class="detail">@i.RoleName · works until @When.Day(i.ExpiresAt)</div>
+                        </div>
+                        <div class="actions">
+                            <button class="btn quiet" @onclick="() => CancelAsync(i)" disabled="@_busy">Cancel</button>
+                        </div>
+                    </div>
+                }
+            </div>
+        }
+    </section>
+
+    <aside class="stack" aria-labelledby="invite">
+        <section>
+            <h2 class="h2" id="invite"><span>Invite someone</span></h2>
+            @if (_link is not null)
+            {
+                <div class="stack-tight">
+                    <p class="lede">Send this link to @(_linkFor ?? "them") however you like. It works once, until @When.Day(_linkExpires).</p>
+                    <div class="field">
+                        <label for="link">Invitation link</label>
+                        <input id="link" readonly value="@_link" onfocus="this.select()" />
+                    </div>
+                    <button class="btn primary" @onclick="CopyAsync">@(_copied ? "Copied" : "Copy link")</button>
+                    <button class="btn quiet" @onclick="() => _link = null">Invite someone else</button>
+                </div>
+            }
+            else if (_view is not null)
+            {
+                <div class="stack-tight">
+                    <p class="lede">They make a passkey on their own phone or laptop. Nobody ever has a password.</p>
+                    <div class="field">
+                        <label for="for">Their name</label>
+                        <input id="for" @bind="_forName" @bind:event="oninput" maxlength="40" placeholder="Leave blank to let them write it" />
+                    </div>
+                    <div class="field">
+                        <label for="role">Role</label>
+                        <select id="role" @bind="_roleId">
+                            @foreach (RoleView r in _view.Roles)
+                            {
+                                <option value="@r.Id">@r.Name</option>
+                            }
+                        </select>
+                    </div>
+                    <button class="btn primary" @onclick="InviteAsync" disabled="@_busy" aria-busy="@(_busy ? "true" : "false")">Make an invitation link</button>
+                </div>
+            }
+        </section>
+        <section>
+            <h2 class="h2"><span>Your passkeys</span></h2>
+            <p class="lede">Add one for a laptop or phone that doesn't share passkeys with the one you used first.</p>
+            <button class="btn gap-top" @onclick="AddPasskeyAsync" disabled="@_busy">Add a passkey on this device</button>
+        </section>
+    </aside>
+</div>
+
+@code {
+    PeopleView? _view;
+    string? _problem, _forName, _link, _linkFor;
+    DateTimeOffset _linkExpires;
+    string _roleId = "";
+    Guid? _confirming;
+    bool _busy, _copied;
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (await Session.RequireAsync())
+            await LoadAsync();
+    }
+
+    async Task LoadAsync()
+    {
+        Result<PeopleView> r = await Api.GetAsync<PeopleView>("api/people");
+        _view = r.Value ?? _view;
+        _problem = r.Problem;
+        if (_roleId.Length == 0 && _view?.Roles.FirstOrDefault() is { } first)
+            _roleId = first.Id.ToString();
+    }
+
+    async Task ToggleRoleAsync(PersonView p, RoleView role)
+    {
+        List<Guid> roles = p.RoleIds.Contains(role.Id) ? [.. p.RoleIds.Where(id => id != role.Id)] : [.. p.RoleIds, role.Id];
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/people/roles", new PersonRolesRequest(p.Id, roles));
+        _busy = false;
+        if (!r.Ok) Snackbar.Add(r.Problem!, Severity.Error);
+        await LoadAsync();
+    }
+
+    async Task RemoveAsync(PersonView p)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/people/remove", new PersonRequest(p.Id));
+        _busy = false;
+        _confirming = null;
+        if (!r.Ok) Snackbar.Add(r.Problem!, Severity.Error);
+        await LoadAsync();
+    }
+
+    async Task CancelAsync(PendingInvitation i)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/people/invitations/cancel", new InvitationIdRequest(i.Id));
+        _busy = false;
+        if (!r.Ok) Snackbar.Add(r.Problem!, Severity.Error);
+        await LoadAsync();
+    }
+
+    async Task InviteAsync()
+    {
+        if (!Guid.TryParse(_roleId, out Guid role))
+            return;
+        _busy = true;
+        string? name = string.IsNullOrWhiteSpace(_forName) ? null : _forName.Trim();
+        Result<InvitationCreated> r = await Api.PostAsync<InvitationCreated>("api/people/invitations", new InviteRequest(name, role));
+        _busy = false;
+        if (!r.Ok)
+        {
+            Snackbar.Add(r.Problem!, Severity.Error);
+            return;
+        }
+        _link = $"{Nav.BaseUri}welcome#{r.Value!.Token}";
+        _linkFor = name;
+        _linkExpires = r.Value.ExpiresAt;
+        _forName = null;
+        _copied = false;
+        await LoadAsync();
+    }
+
+    async Task CopyAsync()
+    {
+        try
+        {
+            await Js.InvokeVoidAsync("navigator.clipboard.writeText", _link);
+            _copied = true;
+        }
+        catch (JSException)
+        {
+            Snackbar.Add("This browser wouldn't copy it. Select the link and copy it yourself.", Severity.Warning);
+        }
+    }
+
+    async Task AddPasskeyAsync()
+    {
+        _busy = true;
+        (bool ok, string? problem) = await Session.AddPasskeyAsync();
+        _busy = false;
+        if (ok)
+        {
+            Snackbar.Add("Passkey added.", Severity.Normal);
+            await LoadAsync();
+        }
+        else if (problem is not null)
+            Snackbar.Add(problem!, Severity.Error);
+    }
+}

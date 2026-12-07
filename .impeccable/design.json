@@ -1,0 +1,471 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-07T00:00:00Z",
+  "title": "Design System: Desk",
+  "extensions": {
+    "colorMeta": {
+      "bone": {
+        "role": "primary",
+        "displayName": "Bone",
+        "canonical": "#ece8df",
+        "tonalRamp": [
+          "#0c0b08",
+          "#27241d",
+          "#433f38",
+          "#615d56",
+          "#838078",
+          "#a8a49c",
+          "#cecac1",
+          "#f0eeea"
+        ]
+      },
+      "ruby": {
+        "role": "secondary",
+        "displayName": "Ruby",
+        "canonical": "#e0453a",
+        "tonalRamp": [
+          "#1e0101",
+          "#4b0001",
+          "#7d0004",
+          "#a9231d",
+          "#db4237",
+          "#f7796b",
+          "#fbb7ad",
+          "#fee9e6"
+        ]
+      },
+      "ruby-text": {
+        "role": "secondary",
+        "displayName": "Ruby Text",
+        "canonical": "#ff8a80",
+        "tonalRamp": [
+          "#170605",
+          "#43100e",
+          "#682824",
+          "#91423c",
+          "#bf6058",
+          "#ef7f76",
+          "#ffb5ad",
+          "#fee9e6"
+        ]
+      },
+      "amber": {
+        "role": "secondary",
+        "displayName": "Amber",
+        "canonical": "#d99a2b",
+        "tonalRamp": [
+          "#130900",
+          "#322001",
+          "#563901",
+          "#7c5508",
+          "#aa7409",
+          "#d59729",
+          "#f9bf65",
+          "#ffecd1"
+        ]
+      },
+      "glass-cobalt": {
+        "role": "tertiary",
+        "displayName": "Cobalt Glass",
+        "canonical": "#2f5fd0",
+        "tonalRamp": [
+          "#010824",
+          "#011666",
+          "#103591",
+          "#2754bf",
+          "#4a7ae4",
+          "#79a2f9",
+          "#b1cbfe",
+          "#e7effe"
+        ]
+      },
+      "glass-emerald": {
+        "role": "tertiary",
+        "displayName": "Emerald Glass",
+        "canonical": "#1f9e6e",
+        "tonalRamp": [
+          "#001007",
+          "#002c1b",
+          "#024c32",
+          "#0f6f4b",
+          "#189768",
+          "#56bb8e",
+          "#8ae0b6",
+          "#d5f9e5"
+        ]
+      },
+      "glass-amethyst": {
+        "role": "tertiary",
+        "displayName": "Amethyst Glass",
+        "canonical": "#8b5cf6",
+        "tonalRamp": [
+          "#0d0423",
+          "#2a065e",
+          "#481d90",
+          "#663bbe",
+          "#895af3",
+          "#a98ffe",
+          "#ccc1fc",
+          "#efecfe"
+        ]
+      },
+      "glass-clear": {
+        "role": "tertiary",
+        "displayName": "Clear Glass",
+        "canonical": "#d9d4c7",
+        "tonalRamp": [
+          "#0d0b07",
+          "#28241a",
+          "#443f35",
+          "#625d52",
+          "#848074",
+          "#a9a498",
+          "#cfcabd",
+          "#f1eee8"
+        ]
+      },
+      "ground": {
+        "role": "neutral",
+        "displayName": "Ground",
+        "canonical": "#101114",
+        "tonalRamp": [
+          "#0b0b0d",
+          "#232427",
+          "#3e4043",
+          "#5c5d61",
+          "#7f8084",
+          "#a3a4a9",
+          "#c9cacf",
+          "#edeef1"
+        ]
+      },
+      "raised": {
+        "role": "neutral",
+        "displayName": "Raised",
+        "canonical": "#191b21",
+        "tonalRamp": [
+          "#0a0b0e",
+          "#22242a",
+          "#3d4046",
+          "#5b5d65",
+          "#7d8088",
+          "#a2a4ac",
+          "#c7cad3",
+          "#edeef3"
+        ]
+      },
+      "raised-2": {
+        "role": "neutral",
+        "displayName": "Raised Two",
+        "canonical": "#21242b",
+        "tonalRamp": [
+          "#0a0b0e",
+          "#21242b",
+          "#3c4047",
+          "#5a5e66",
+          "#7c8089",
+          "#a1a5ae",
+          "#c6cad4",
+          "#eceef3"
+        ]
+      },
+      "lead": {
+        "role": "neutral",
+        "displayName": "Lead",
+        "canonical": "#0a0b0d",
+        "tonalRamp": [
+          "#0b0b0c",
+          "#232426",
+          "#3e4042",
+          "#5c5e60",
+          "#7f8083",
+          "#a3a4a7",
+          "#c9cace",
+          "#eeeef0"
+        ]
+      },
+      "muted": {
+        "role": "neutral",
+        "displayName": "Muted Bone",
+        "canonical": "#a9a59b",
+        "tonalRamp": [
+          "#0c0b08",
+          "#27241c",
+          "#433f37",
+          "#615d54",
+          "#848076",
+          "#a8a49a",
+          "#cecac0",
+          "#f0eee9"
+        ]
+      },
+      "rule": {
+        "role": "neutral",
+        "displayName": "Lead Line",
+        "canonical": "#2a2c33",
+        "tonalRamp": [
+          "#0a0b0e",
+          "#22242a",
+          "#3d3f47",
+          "#5b5d65",
+          "#7d8088",
+          "#a2a4ad",
+          "#c7cad3",
+          "#edeef3"
+        ]
+      },
+      "rule-strong": {
+        "role": "neutral",
+        "displayName": "Strong Lead Line",
+        "canonical": "#3a3d46",
+        "tonalRamp": [
+          "#0a0b0f",
+          "#21242c",
+          "#3c3f48",
+          "#5a5d67",
+          "#7c808a",
+          "#a1a4af",
+          "#c6cad5",
+          "#eceef4"
+        ]
+      }
+    },
+    "typographyMeta": {
+      "code": {
+        "displayName": "Code",
+        "purpose": "The screen's pairing code on the approve page."
+      },
+      "headline": {
+        "displayName": "Headline",
+        "purpose": "Page h1 in the header band and on standalone pages."
+      },
+      "countdown": {
+        "displayName": "Countdown",
+        "purpose": "Light lead words with the amount at 800."
+      },
+      "title": {
+        "displayName": "Title",
+        "purpose": "Desk wordmark; fleet line count."
+      },
+      "row": {
+        "displayName": "Row",
+        "purpose": "Rows on rules: times 700, titles 600, done 500."
+      },
+      "body": {
+        "displayName": "Body",
+        "purpose": "Running text, tabular figures."
+      },
+      "button": {
+        "displayName": "Button",
+        "purpose": "Slab labels."
+      },
+      "small": {
+        "displayName": "Small",
+        "purpose": "Details, hints, toggles."
+      },
+      "label": {
+        "displayName": "Label",
+        "purpose": "Tracked caps section headings and field labels, uppercase."
+      }
+    },
+    "shadows": [],
+    "motion": [
+      {
+        "name": "pane-fill",
+        "value": "clip-path 420ms cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "The one motion moment: a chosen pane fills with its glass from below."
+      },
+      {
+        "name": "state",
+        "value": "150ms ease-out",
+        "purpose": "Background, border and colour changes on buttons, inputs, toggles."
+      },
+      {
+        "name": "busy",
+        "value": "900ms ease-in-out infinite",
+        "purpose": "The breathing bar on a busy button."
+      },
+      {
+        "name": "reduced",
+        "value": "none",
+        "purpose": "prefers-reduced-motion removes every transition and animation."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "narrow",
+        "value": "900px"
+      }
+    ],
+    "opacity": [
+      {
+        "name": "unlit",
+        "value": "0.14",
+        "purpose": "An unlit window pane's share of its glass."
+      },
+      {
+        "name": "unlit-choice",
+        "value": "0.30",
+        "purpose": "An unchosen chooser pane's share of its glass."
+      },
+      {
+        "name": "disabled",
+        "value": "0.45",
+        "purpose": "Disabled controls."
+      }
+    ],
+    "caching": "Every response is fingerprinted and immutable, or no-store. Cloudflare replaces anything shorter with a four-hour cache."
+  },
+  "components": [
+    {
+      "name": "Primary Button",
+      "kind": "button",
+      "refersTo": "button-primary",
+      "description": "The bone slab: the page's one primary action only.",
+      "html": "<button class=\"ds-btn ds-btn-primary\">Approve</button>",
+      "css": ".ds-btn{display:inline-flex;align-items:center;justify-content:center;min-height:40px;padding:8px 16px;font-family:var(--font,'Hanken Grotesk',system-ui,sans-serif);font-weight:700;font-size:0.875rem;line-height:1.2;border-radius:0;cursor:pointer;transition:background-color 150ms ease-out,border-color 150ms ease-out}.ds-btn-primary{background:#ece8df;color:#101114;border:1px solid #ece8df}.ds-btn-primary:hover{background:#fffaf0}.ds-btn-primary:active{background:#d6d1c6}.ds-btn-primary:focus-visible{outline:2px solid #ece8df;outline-offset:2px}"
+    },
+    {
+      "name": "Secondary Button",
+      "kind": "button",
+      "refersTo": "button-secondary",
+      "description": "Raised slab with a lead-line edge for ordinary actions.",
+      "html": "<button class=\"ds-btn2\">Add a passkey on this device</button>",
+      "css": ".ds-btn2{min-height:40px;padding:8px 16px;font-family:var(--font,'Hanken Grotesk',system-ui,sans-serif);font-weight:700;font-size:0.875rem;color:#ece8df;background:#191b21;border:1px solid #2a2c33;border-radius:0;cursor:pointer;transition:background-color 150ms ease-out,border-color 150ms ease-out}.ds-btn2:hover{background:#21242b;border-color:#3a3d46}.ds-btn2:active{background:#0a0b0d}.ds-btn2:focus-visible{outline:2px solid #ece8df;outline-offset:2px}"
+    },
+    {
+      "name": "Quiet and Danger Buttons",
+      "kind": "button",
+      "refersTo": "button-quiet",
+      "description": "Quiet asks first; danger confirms with a ruby edge.",
+      "html": "<span class=\"ds-pair\"><button class=\"ds-quiet\">Keep</button><button class=\"ds-danger\">Revoke</button></span>",
+      "css": ".ds-pair{display:inline-flex;gap:8px}.ds-quiet,.ds-danger{min-height:40px;font-family:var(--font,'Hanken Grotesk',system-ui,sans-serif);font-weight:700;font-size:0.875rem;border-radius:0;cursor:pointer;transition:background-color 150ms ease-out,border-color 150ms ease-out}.ds-quiet{padding:8px;background:transparent;border:1px solid transparent;color:#a9a59b}.ds-quiet:hover{color:#ece8df;background:#191b21}.ds-danger{padding:8px 16px;background:#191b21;color:#ff8a80;border:1px solid rgb(224 69 58 / 0.6)}.ds-danger:hover{background:rgb(224 69 58 / 0.12);border-color:#e0453a}.ds-quiet:focus-visible,.ds-danger:focus-visible{outline:2px solid #ece8df;outline-offset:2px}"
+    },
+    {
+      "name": "Role Toggle",
+      "kind": "chip",
+      "refersTo": "toggle",
+      "description": "A lead-line toggle; on is a 1px bone edge, never a fill.",
+      "html": "<span class=\"ds-roles\"><button class=\"ds-toggle\" aria-pressed=\"true\">Fleet</button><button class=\"ds-toggle\" aria-pressed=\"false\">People</button></span>",
+      "css": ".ds-roles{display:flex;gap:6px}.ds-toggle{min-height:32px;padding:4px 10px;font-family:var(--font,'Hanken Grotesk',system-ui,sans-serif);font-size:0.8125rem;font-weight:700;background:transparent;color:#a9a59b;border:1px solid #2a2c33;border-radius:0;cursor:pointer;transition:color 150ms ease-out,border-color 150ms ease-out}.ds-toggle:hover{color:#ece8df;border-color:#3a3d46}.ds-toggle[aria-pressed=true]{color:#ece8df;border-color:#ece8df}.ds-toggle:focus-visible{outline:2px solid #ece8df;outline-offset:2px}"
+    },
+    {
+      "name": "Text Field",
+      "kind": "input",
+      "refersTo": "input",
+      "description": "Tracked-caps label over a square well on the ground.",
+      "html": "<label class=\"ds-field\"><span>Name</span><input placeholder=\"Mixer screen\"></label>",
+      "css": ".ds-field{display:grid;gap:6px;font-family:var(--font,'Hanken Grotesk',system-ui,sans-serif);}.ds-field span{font-size:0.8125rem;font-weight:800;letter-spacing:0.12em;text-transform:uppercase;color:#a9a59b}.ds-field input{min-height:44px;padding:10px 12px;font:inherit;font-size:0.9375rem;background:#101114;color:#ece8df;border:1px solid #2a2c33;border-radius:0;transition:border-color 150ms ease-out}.ds-field input::placeholder{color:#8a867d}.ds-field input:hover{border-color:#3a3d46}.ds-field input:focus{outline:none;border-color:#ece8df}.ds-field input:focus-visible{outline:2px solid #ece8df;outline-offset:2px}"
+    },
+    {
+      "name": "Navigation",
+      "kind": "nav",
+      "refersTo": "nav",
+      "description": "Slim raised bar; the active link is bone with a 2px bone underline.",
+      "html": "<nav class=\"ds-nav\"><a class=\"ds-brand\" href=\"#\">Desk</a><a class=\"ds-link ds-active\" href=\"#\">Live</a><a class=\"ds-link\" href=\"#\">Fleet</a><a class=\"ds-link\" href=\"#\">People</a></nav>",
+      "css": ".ds-nav{height:52px;display:flex;align-items:stretch;gap:28px;padding:0 40px;background:#191b21;border-bottom:1px solid #2a2c33;font-family:var(--font,'Hanken Grotesk',system-ui,sans-serif);}.ds-brand{display:flex;align-items:center;font-weight:800;font-size:1.375rem;letter-spacing:-0.01em;color:#ece8df;text-decoration:none;margin-right:12px}.ds-link{display:flex;align-items:center;color:#a9a59b;text-decoration:none;font-weight:500;border-bottom:2px solid transparent}.ds-link:hover{color:#ece8df}.ds-active{color:#ece8df;font-weight:700;border-bottom-color:#ece8df}.ds-link:focus-visible,.ds-brand:focus-visible{outline:2px solid #ece8df;outline-offset:2px}"
+    },
+    {
+      "name": "Ruled Rows",
+      "kind": "card",
+      "refersTo": "row",
+      "description": "Lists on 1px lead-line rules: done muted, now raised, late with a ruby wash.",
+      "html": "<div class=\"ds-rows\"><div class=\"ds-row ds-dim\"><b>5:21 pm</b><span>Prayer with the team</span><span>Done</span></div><div class=\"ds-row ds-now\"><b>5:26 pm</b><span>Doors open, lobby loop</span><span>5 min</span></div><div class=\"ds-row ds-late\"><b>5:46 pm</b><span>Welcome and notices</span><span class=\"ds-st\">Late</span></div></div>",
+      "css": ".ds-rows{border-bottom:1px solid #2a2c33;font-family:var(--font,'Hanken Grotesk',system-ui,sans-serif);color:#ece8df;font-size:1rem}.ds-row{display:grid;grid-template-columns:72px 1fr 90px;align-items:center;gap:14px;min-height:44px;padding:8px 0;border-top:1px solid #2a2c33;font-variant-numeric:tabular-nums}.ds-row span:first-of-type{font-weight:600}.ds-row span:last-child{text-align:right;color:#a9a59b}.ds-dim{color:#a9a59b}.ds-dim span:first-of-type{font-weight:500}.ds-now{background:#191b21}.ds-late{background:rgb(224 69 58 / 0.10)}.ds-row span.ds-st{color:#ff8a80;font-weight:700}"
+    },
+    {
+      "name": "Station Chooser",
+      "kind": "custom",
+      "refersTo": "glass-choice-pane",
+      "description": "Panes of station glass on 6px lead; a chosen pane fills from below in 420ms.",
+      "html": "<div class=\"ds-choice\"><button style=\"--glass:#2f5fd0;--on-glass:#ece8df\" aria-pressed=\"false\"><span>Presenter PC</span><small>Checklist</small></button><button style=\"--glass:#1f9e6e;--on-glass:#0a0b0d\" aria-pressed=\"true\"><span>Mixer</span><small>Checklist</small></button><button style=\"--glass:#8b5cf6;--on-glass:#0a0b0d\" aria-pressed=\"false\"><span>Livestream</span><small>Checklist</small></button><button style=\"--glass:#d9d4c7;--on-glass:#0a0b0d\" aria-pressed=\"false\"><span>Director</span><small>Overview</small></button></div>",
+      "css": ".ds-choice{display:grid;grid-template-columns:1fr 1fr;gap:6px;padding:6px;background:#0a0b0d;font-family:var(--font,'Hanken Grotesk',system-ui,sans-serif);}.ds-choice button{position:relative;overflow:hidden;isolation:isolate;display:flex;flex-direction:column;justify-content:flex-end;align-items:flex-start;gap:2px;min-height:96px;padding:12px;border:0;border-radius:0;cursor:pointer;text-align:left;font:inherit;background:color-mix(in srgb,var(--glass) 30%,#101114);color:#ece8df;transition:color 200ms ease-out}.ds-choice button::before{content:'';position:absolute;inset:0;z-index:-1;background:var(--glass);clip-path:inset(100% 0 0 0);transition:clip-path 420ms cubic-bezier(0.16,1,0.3,1)}.ds-choice button:hover{background:color-mix(in srgb,var(--glass) 42%,#101114)}.ds-choice button:focus-visible{outline:2px solid #ece8df;outline-offset:2px}.ds-choice span{font-weight:800;letter-spacing:0.1em;text-transform:uppercase;font-size:0.8125rem}.ds-choice small{color:#a9a59b;font-size:0.8125rem}.ds-choice button[aria-pressed=true]{color:var(--on-glass)}.ds-choice button[aria-pressed=true]::before{clip-path:inset(0 0 0 0)}.ds-choice button[aria-pressed=true] small{color:inherit;opacity:0.8}"
+    },
+    {
+      "name": "The Window (unlit, phase 1)",
+      "kind": "custom",
+      "refersTo": "window",
+      "description": "Four station panes on 6px lead at 14% of their glass until checklists fill them (phase 3).",
+      "html": "<div class=\"ds-win\"><div class=\"ds-panes\"><i style=\"--glass:#2f5fd0\"></i><i style=\"--glass:#1f9e6e\"></i><i style=\"--glass:#8b5cf6\"></i><i style=\"--glass:#d9d4c7\"></i></div><div class=\"ds-labels\"><span>Presenter PC</span><span>Mixer</span><span>Livestream</span><span>Director</span></div></div>",
+      "css": ".ds-win{font-family:var(--font,'Hanken Grotesk',system-ui,sans-serif);}.ds-panes{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;padding:6px;background:#0a0b0d}.ds-panes i{display:block;height:120px;background:color-mix(in srgb,var(--glass) 14%,#101114)}.ds-labels{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;padding:8px 6px 0}.ds-labels span{font-size:0.6875rem;font-weight:800;letter-spacing:0.1em;text-transform:uppercase;color:#a9a59b}"
+    },
+    {
+      "name": "Problem",
+      "kind": "custom",
+      "refersTo": "",
+      "description": "Ruby edge and wash, an 8px ruby square, a sentence that says what to do.",
+      "html": "<p class=\"ds-problem\">Give the screen a name, so the fleet page can tell it apart.</p>",
+      "css": ".ds-problem{display:flex;gap:10px;align-items:baseline;margin:0;padding:12px 14px;border:1px solid rgb(224 69 58 / 0.6);background:rgb(224 69 58 / 0.08);color:#ece8df;font-family:var(--font,'Hanken Grotesk',system-ui,sans-serif);font-size:0.9375rem}.ds-problem::before{content:'';width:8px;height:8px;flex:none;background:#e0453a}"
+    }
+  ],
+  "narrative": {
+    "northStar": "Stained Glass at Night",
+    "overview": "Desk is a dark tool for a church tech desk: lead-black ground, warm bone type, and four stations that each own a colour of glass. Progress is read as a lit window, not a grid of cards. The ground stays quiet so that the only saturated colour on a screen is either a station's glass or a status that needs someone. Lists sit on 1px lead-line rules with nothing boxed; corners are square everywhere; hierarchy comes from weight and tracked caps on one typeface rather than from size jumps or containers.\n\nDensity is moderate and glanceable: a slim raised nav, a header band with the service name heavy and the countdown at right, then a two-column work area of ruled rows. On a phone a page becomes one decision: the mark, a heavy headline, the facts, and one full-width bone slab at the bottom.\n\nThe GSBC church brand (logo, palette, Montserrat) is deliberately not binding here; the tool has its own identity. Dark is the owner's stated preference, kept even though the desk sits in normal room light.",
+    "keyCharacteristics": [
+      "Lead-black ground (#101114) with one raised tone for the nav and the current row; no shadows.",
+      "Station glass is data: each station's colour comes from the station, at full strength wherever that station appears.",
+      "1px lead-line rules separate everything; the 6px thick lead appears only in the window and the station chooser.",
+      "Square corners on every element, MudBlazor included.",
+      "Hanken Grotesk only, ranked by weight (300 to 800) and caps tracking.",
+      "One motion moment: a chosen pane fills with its glass from below."
+    ],
+    "rules": [
+      {
+        "name": "The Glass Is Data Rule",
+        "body": "Station colour belongs to the station (`Station.Colour`) and reaches the page only through `--glass` / `--on-glass` set from the API. Nothing but a station is ever painted in glass, and a station's glass is never used for anything but that station.",
+        "section": "colors"
+      },
+      {
+        "name": "The Status Is Not Glass Rule",
+        "body": "Status speaks in ruby (late, danger), amber (soon, offline) and bone (fine, live, next). Never use a station's colour to mean success, info or progress.",
+        "section": "colors"
+      },
+      {
+        "name": "The On-Glass Contrast Rule",
+        "body": "Text on full-strength glass is bone where bone clears 4.5:1 against the glass, otherwise lead. The rule is computed, not chosen by eye: cobalt takes bone; emerald, amethyst and clear take lead.",
+        "section": "colors"
+      },
+      {
+        "name": "The Weight Not Size Rule",
+        "body": "Separate levels by weight and case before reaching for a larger size. The largest text on a working page is 1.875rem.",
+        "section": "typography"
+      },
+      {
+        "name": "The Labels Name Sections Rule",
+        "body": "Tracked caps are the voice of a real section heading or a field label, each naming the content beneath it. They are not placed above a headline as decoration.",
+        "section": "typography"
+      },
+      {
+        "name": "The Lead-Line Rule",
+        "body": "Separate with a 1px `rule` line, never a box or card. Lists are rows on rules; groups are separated by space and a section heading. A bordered container is reserved for things that must stand apart: an input, a button, a notice, a problem.",
+        "section": "elevation"
+      },
+      {
+        "name": "The Thick Lead Rule",
+        "body": "The 6px `lead` gap is the window's material. It appears only between glass panes (the window and the station chooser), never as a general border.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Do take a station's colour from the station (`Glass.Style(station.Colour)`) and paint it through `--glass` / `--on-glass`.",
+      "Do compute on-glass text with the 4.5:1 rule: bone where it clears, lead otherwise.",
+      "Do reserve the bone slab for the page's primary action; show a selected or on state with a 1px bone edge.",
+      "Do separate content with 1px lead-line rules and space; keep corners square (0px).",
+      "Do speak status in ruby (late, danger), amber (soon, offline) and bone (live, fine).",
+      "Do show loading as lead-line skeleton rows and busy buttons with the breathing bar.",
+      "Do keep touch targets at 40px or more (44px for rows and inputs, 56px for the big phone slab).",
+      "Do serve every response as either fingerprinted and `immutable` or `no-store`: Cloudflare overrides anything in between with a four-hour cache."
+    ],
+    "donts": [
+      "Don't hard-code a station hex in CSS or markup, or use glass for anything that isn't its station.",
+      "Don't use a station colour for status (success, info, progress).",
+      "Don't fill a status or state marker with a bone slab; bone fill means \"the action to take\".",
+      "Don't box content in cards or add drop shadows; depth is ground, raised and lead.",
+      "Don't use the 6px thick lead outside the window and the station chooser.",
+      "Don't round corners.",
+      "Don't add a second motion moment or animate layout; the pane fill is the one.",
+      "Don't put tracked-caps labels above headlines as decoration.",
+      "Don't center a spinner on the page."
+    ]
+  }
+}

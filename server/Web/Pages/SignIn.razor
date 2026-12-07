@@ -1,0 +1,63 @@
+@page "/sign-in"
+@layout SoloLayout
+@inject Session Session
+@inject NavigationManager Nav
+
+<PageTitle>Sign in · Desk</PageTitle>
+
+<div class="card">
+    <span class="mark">Desk</span>
+    <h1>Sign in</h1>
+    @if (_supported == false)
+    {
+        <p class="problem" role="alert">This browser can't use passkeys. Open Desk in Safari, Chrome, Edge or Firefox.</p>
+    }
+    else
+    {
+        <p class="lede">Use the passkey on this device: Face ID, a fingerprint or its PIN.</p>
+        @if (_problem is not null)
+        {
+            <p class="problem" role="alert">@_problem</p>
+        }
+        <button class="btn primary big" @onclick="SignInAsync" disabled="@(_busy || _supported != true)" aria-busy="@(_busy ? "true" : "false")">
+            Sign in with a passkey
+        </button>
+        <p class="muted">No passkey for Desk yet? Ask an admin for an invitation link.</p>
+    }
+</div>
+
+@code {
+    [SupplyParameterFromQuery(Name = "return")] public string? Return { get; set; }
+
+    bool? _supported;
+    bool _busy;
+    string? _problem;
+
+    protected override async Task OnInitializedAsync()
+    {
+        if ((await Session.LoadAsync()).SignedIn)
+            Done();
+    }
+
+    protected override async Task OnAfterRenderAsync(bool first)
+    {
+        if (!first) return;
+        _supported = await Session.SupportedAsync();
+        StateHasChanged();
+    }
+
+    async Task SignInAsync()
+    {
+        _busy = true;
+        _problem = null;
+        (bool ok, string? problem) = await Session.SignInAsync();
+        _busy = false;
+        if (ok)
+            Done();
+        else
+            _problem = problem;   // null: cancelled at the prompt, nothing to say
+    }
+
+    // Only a path on this site: never an address someone put in a link.
+    void Done() => Nav.NavigateTo(Return is { Length: > 0 } r && r.StartsWith('/') && !r.StartsWith("//") ? r[1..] : "", replace: true);
+}

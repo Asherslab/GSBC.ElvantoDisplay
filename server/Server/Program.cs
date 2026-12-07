@@ -1,6 +1,10 @@
-// Elvanto Display server: fetches the current run sheet from Elvanto and serves it to the display
-// (small, ready-to-draw JSON over plain HTTP on the LAN), and prints it on request. Keeps the
-// Elvanto key, the HTTPS and the PDF work off the ESP32.
+// Elvanto Display server: fetches the current run sheet from Elvanto and serves it to the displays
+// (small, ready-to-draw JSON), prints it on request, and serves the desk's web UI (Web/, Blazor WASM)
+// with its sign-in, people and fleet of screens (docs/desk.md). Keeps the Elvanto key, the PDF work and
+// the accounts off the ESP32.
+//
+// The screens' endpoints below answer a screen's bearer token (Devices/DeviceFlow.cs) or a signed-in
+// person; with REQUIRE_DEVICE_AUTH off (until every screen enrols) they also answer anyone, as before.
 //
 //   GET  /display    the run sheet in the display's format (also what it saves to its SD card)
 //   GET  /print.pdf  the printable 3-up run sheet, for checking in a browser
@@ -21,17 +25,27 @@
 // Elvanto is fetched every minute, and every FAST_REFRESH_SECONDS (default 5) from an hour before the
 // service until every item is marked done or two hours past its estimated end, whichever is first.
 //
-// Configuration (environment): ELVANTO_KEY, PRINT_PIN (4-6 digits), DEV_PIN (4-8 digits), PRINTER_URI (default
+//   POST /device/code, /device/token   a screen's enrolment (Devices/DeviceFlow.cs); GET /device/me its identity
+//   /api/...         the web UI's API (Accounts/Accounts.cs, Devices/DeviceFlow.cs); everything else is the web UI
+//
+// Configuration (environment): PUBLIC_URL, ConnectionStrings__desk (Postgres), REQUIRE_DEVICE_AUTH, RESET_ACCESS
+// (Accounts/DeskOptions.cs), ELVANTO_KEY, PRINT_PIN (4-6 digits), DEV_PIN (4-8 digits), PRINTER_URI (default
 // ipps://192.168.2.254:443/ipp/print), PRINT_SIDES (default two-sided-short-edge), FAST_REFRESH_SECONDS.
 
 using System.Security.Cryptography;
 using System.Text.Json;
 using GSBC.ElvantoDisplay.Server;
+using GSBC.ElvantoDisplay.Server.Accounts;
+using GSBC.ElvantoDisplay.Server.Devices;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.EntityFrameworkCore;
 
 QuestPDF.Settings.License = QuestPDF.Infrastructure.LicenseType.Community;
 
 var builder = WebApplication.CreateBuilder(args);
+var desk = DeskOptions.From(builder.Configuration);
+builder.AddDesk(desk);
+builder.AddDeviceFlow();
 builder.Services.AddHttpClient<ElvantoClient>(c => c.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHttpClient<IppPrinter>(c => c.Timeout = TimeSpan.FromSeconds(60))
     // The printer's certificate is self-signed; this client only ever talks to it, on the LAN.
@@ -47,29 +61,66 @@ builder.Services.AddSingleton<Changes>();
 builder.Services.AddHostedService<Refresher>();
 var app = builder.Build();
 
-app.MapGet("/healthz", () => "ok");
+// Cloudflare sits in front of the public address and replaces any short Cache-Control (no-cache included) with a
+// four-hour one. So every response is either fingerprinted and immutable (the WASM app's files, as MapStaticAssets
+// marks them) or no-store, which Cloudflare respects: nothing in between can reach a browser stale.
+app.Use((context, next) =>
+{
+    context.Response.OnStarting(() =>
+    {
+        if (!context.Response.Headers.CacheControl.ToString().Contains("immutable", StringComparison.Ordinal))
+            context.Response.Headers.CacheControl = "no-store";
+        return Task.CompletedTask;
+    });
+    return next(context);
+});
 
-app.MapGet("/display", async (DateTimeOffset? at, RunSheetCache cache, ElvantoClient elvanto, IConfiguration config, CancellationToken ct) =>
+app.UseDesk();
+if (app.Environment.IsDevelopment())
+    app.UseWebAssemblyDebugging();
+// The WASM app's files, _framework/ included, are MapStaticAssets endpoints (below): the fingerprinted names carry
+// "immutable" from the build's manifest. No UseBlazorFrameworkFiles: it would answer _framework/ first, as no-cache.
+app.UseRouting();
+app.UseRateLimiter();
+app.UseAuthorization();
+
+app.MapGet("/healthz", () => "ok");
+app.MapAccounts();
+app.MapDeviceFlow();
+
+// A screen asking who it is: 401 once its token is revoked (or never was), which sends it back to its approval QR code.
+app.MapGet("/device/me", async (HttpContext http, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>
+    DeviceAuthentication.DeviceId(http.User) is { } id && await db.Devices.FindAsync(id) is { } d
+        ? Results.Json(new { device_id = d.Id, name = d.Name, station = d.StationId is { } s ? (await db.Stations.FindAsync(s))?.Name : null })
+        : Results.Unauthorized()).RequireAuthorization(p => p.AddAuthenticationSchemes(DeviceAuthentication.SchemeName).RequireAuthenticatedUser());
+
+// The screens' endpoints: a screen's token or a signed-in person, or (REQUIRE_DEVICE_AUTH off) anyone, as before.
+var screens = app.MapGroup("").AddEndpointFilter(async (context, next) =>
+    !desk.RequireDeviceAuth || context.HttpContext.User.Identity?.IsAuthenticated == true
+        ? await next(context)
+        : Results.Json(new { error = "This screen needs approving: it has no token, or its token was revoked." }, statusCode: 401));
+
+screens.MapGet("/display", async (DateTimeOffset? at, RunSheetCache cache, ElvantoClient elvanto, IConfiguration config, CancellationToken ct) =>
     (at is { } t ? await elvanto.FetchCurrentAsync(t, ct) : cache.Current) is { } s
         ? Results.Json(DisplayJson(s, config["PRINT_PIN"]?.Length ?? 0))
         : Results.Json(new { error = cache.Error ?? "loading" }, statusCode: 503));
 
-app.MapGet("/roster", async (DateTimeOffset? at, RunSheetCache cache, ElvantoClient elvanto, CancellationToken ct) =>
+screens.MapGet("/roster", async (DateTimeOffset? at, RunSheetCache cache, ElvantoClient elvanto, CancellationToken ct) =>
     (at is { } t ? (await elvanto.FetchAsync(t, ct)).Roster : cache.Current != null ? cache.Roster : null) is { } r
         ? Results.Json(RosterJson(r))
         : Results.Json(new { error = cache.Error ?? "loading" }, statusCode: 503));
 
-app.MapGet("/print.pdf", async (DateTimeOffset? at, RunSheetCache cache, ElvantoClient elvanto, CancellationToken ct) =>
+screens.MapGet("/print.pdf", async (DateTimeOffset? at, RunSheetCache cache, ElvantoClient elvanto, CancellationToken ct) =>
     (at is { } t ? await elvanto.FetchCurrentAsync(t, ct) : cache.Current) is { } s
         ? Results.File(RunSheetPdf.Render(s), "application/pdf", "run-sheet.pdf")
         : Results.StatusCode(503));
 
-app.MapGet("/progress", (RunSheetCache cache, Progress progress) =>
+screens.MapGet("/progress", (RunSheetCache cache, Progress progress) =>
     cache.Current is { } s
         ? Results.Json(progress.Get(s))
         : Results.Json(new { error = cache.Error ?? "loading" }, statusCode: 503));
 
-app.MapPost("/progress", (ProgressState req, RunSheetCache cache, Progress progress, Changes changes, ILogger<Program> log) =>
+screens.MapPost("/progress", (ProgressState req, RunSheetCache cache, Progress progress, Changes changes, ILogger<Program> log) =>
 {
     if (cache.Current is not { } s) return Results.Json(new { error = cache.Error ?? "loading" }, statusCode: 503);
     var done = req.Done ?? "";
@@ -84,9 +135,10 @@ app.MapPost("/progress", (ProgressState req, RunSheetCache cache, Progress progr
 
 // Held open for as long as the display stays connected. Each wake (a change, or the ping interval) sends
 // the state if it differs from what this connection last sent, else a comment line as a keepalive.
-app.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress progress, Changes changes, IConfiguration config) =>
+screens.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress progress, Changes changes, IConfiguration config, DeviceSeen seen) =>
 {
     var ct = http.RequestAborted;
+    var device = DeviceAuthentication.DeviceId(http.User);   // an approved screen: online for as long as this stream is open
     http.Response.ContentType = "text/event-stream";
     http.Response.Headers.CacheControl = "no-store";
     http.Response.Headers["X-Accel-Buffering"] = "no";  // for any proxy that would otherwise hold it back
@@ -104,11 +156,12 @@ app.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress pro
         }
         catch (Exception e) when (e is OperationCanceledException or IOException) { break; }
         last = json;
+        if (device is { } d) seen.Saw(d);
         await Task.WhenAny(next, Task.Delay(TimeSpan.FromSeconds(15), ct));
     }
 });
 
-app.MapPost("/print", async (PrintRequest req, RunSheetCache cache, PrintPinGuard guard, IppPrinter printer, ILogger<Program> log, CancellationToken ct) =>
+screens.MapPost("/print", async (PrintRequest req, RunSheetCache cache, PrintPinGuard guard, IppPrinter printer, ILogger<Program> log, CancellationToken ct) =>
 {
     var check = guard.Check(req.Pin);
     if (check != null) return Results.Json(new PrintResult(false, check), statusCode: 403);
@@ -121,7 +174,7 @@ app.MapPost("/print", async (PrintRequest req, RunSheetCache cache, PrintPinGuar
         : Results.Json(new PrintResult(false, $"Printer error {status}"), statusCode: 502);
 });
 
-app.MapPost("/dev/unlock", (UnlockRequest req, DevPinGuard guard, ILogger<Program> log) =>
+screens.MapPost("/dev/unlock", (UnlockRequest req, DevPinGuard guard, ILogger<Program> log) =>
 {
     var check = guard.Check(req.Pin);
     log.LogInformation("dev unlock: {Result}", check ?? "ok");
@@ -130,6 +183,44 @@ app.MapPost("/dev/unlock", (UnlockRequest req, DevPinGuard guard, ILogger<Progra
         : Results.Json(new PrintResult(false, check), statusCode: 403);
 });
 
+// --- The web UI's live view ------------------------------------------------------------------------------------------
+var live = app.MapGroup("/api/live").RequireAuthorization(Accounts.Person);
+
+live.MapGet("", async (RunSheetCache cache, Progress progress, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>
+    Results.Json(await LiveView(cache, progress, db)));
+
+// Server-sent events: a `data: changed` line whenever anything the Live page shows may have changed (the browser then
+// fetches /api/live), and a comment every 15 s so proxies and the tunnel keep the stream open.
+live.MapGet("/stream", async (HttpContext http, Changes changes) =>
+{
+    var ct = http.RequestAborted;
+    http.Response.ContentType = "text/event-stream";
+    http.Response.Headers["X-Accel-Buffering"] = "no";
+    http.Features.Get<IHttpResponseBodyFeature>()?.DisableBuffering();
+    bool first = true;
+    while (!ct.IsCancellationRequested)
+    {
+        var next = changes.Next;
+        try
+        {
+            await http.Response.WriteAsync(first ? "data: changed\n\n" : ": ping\n\n", ct);
+            await http.Response.Body.FlushAsync(ct);
+        }
+        catch (Exception e) when (e is OperationCanceledException or IOException) { break; }
+        first = false;
+        if (await Task.WhenAny(next, Task.Delay(TimeSpan.FromSeconds(15), ct)) == next)
+            first = true;   // a change: say so on the next turn of the loop
+    }
+});
+
+// Anything else under /api or /device is a 404, never the web UI's page.
+app.Map("/api/{**rest}", () => Results.NotFound());
+app.Map("/device/{**rest}", () => Results.NotFound());
+app.MapStaticAssets();
+// The web UI's page for every other path: deep links (a reload on /fleet) are the WASM router's to answer.
+app.MapFallbackToFile("index.html");
+
+await Accounts.StartAsync(app);
 app.Run();
 
 // The display's format (the same JSON it keeps as its saved copy). Its fonts are 7-bit ASCII.
@@ -168,6 +259,24 @@ static string SheetVersion(RunSheet s, int pinLength) =>
 static object StateJson(RunSheet? s, Progress progress, int pinLength) => s != null
     ? new { service = s.Id, done = progress.Get(s).Done ?? "", sheet = SheetVersion(s, pinLength), fetched = s.Fetched.ToUnixTimeSeconds() }
     : new { service = "", done = "", sheet = "", fetched = 0L };
+
+// The Live page's view. A screen counts as online if it was heard from in the last two minutes (its events stream pings
+// every 15 s, and DeviceSeen writes at most once a minute).
+static async Task<GSBC.ElvantoDisplay.Contracts.LiveView> LiveView(RunSheetCache cache, Progress progress, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db)
+{
+    var since = DateTimeOffset.UtcNow.AddMinutes(-2);
+    var devices = await db.Devices.Where(d => d.RevokedAt == null).OrderBy(d => d.Name).Select(d => new { d.Name, d.LastSeenAt }).ToListAsync();
+    var stations = await db.Stations.OrderBy(x => x.Order)
+        .Select(x => new GSBC.ElvantoDisplay.Contracts.StationView(x.Id, x.Name, x.Kind, x.Order, x.Colour)).ToListAsync();
+    var s = cache.Current;
+    var service = s is null ? null : new GSBC.ElvantoDisplay.Contracts.LiveService(s.Id, s.Name, s.Start,
+        progress.Get(s).Done is { Length: > 0 } done ? done : null,
+        [.. s.Items.Select(i => new GSBC.ElvantoDisplay.Contracts.LiveItem(i.Id, i.Heading, i.When, i.Title, i.SongLine,
+            i.Arrangement != null || i.SongLine.Length > 0 ? "" : string.Join("\n", i.Notes.Select(p => string.Concat(p.Select(x => x.Text)))),
+            i.DurationSec, i.Start))]);
+    return new GSBC.ElvantoDisplay.Contracts.LiveView(service, cache.Error, s?.Fetched, devices.Count(d => d.LastSeenAt >= since), devices.Count,
+        [.. devices.Where(d => !(d.LastSeenAt >= since)).Select(d => new GSBC.ElvantoDisplay.Contracts.OfflineScreen(d.Name, d.LastSeenAt))], stations);
+}
 
 // One position per entry, in Elvanto's order; the display starts a heading wherever g changes.
 // Names are one per line.
@@ -316,3 +425,6 @@ abstract class PinGuard(IConfiguration config, string key, string notSetUp)
         }
     }
 }
+
+// Visible to WebApplicationFactory in the tests.
+public partial class Program;

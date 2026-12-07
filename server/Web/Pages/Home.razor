@@ -1,0 +1,196 @@
+@page "/"
+@implements IAsyncDisposable
+@inject Session Session
+@inject Api Api
+@inject IJSRuntime Js
+
+<PageTitle>@(_view?.Service?.Name ?? "Live") · Desk</PageTitle>
+
+@{ LiveService? s = _view?.Service; }
+
+<header class="band">
+    <div>
+        <h1>@(s?.Name ?? (_view is null ? "Live" : _view.Error is null ? "No service planned" : "Run sheet unavailable"))</h1>
+    </div>
+    @if (s is not null)
+    {
+        <span class="sub">@When.DayAndTime(s.Start)</span>
+    }
+    <span class="spacer"></span>
+    @if (s is not null)
+    {
+        (string lead, string amount) = When.Countdown(s.Start, _now);
+        <span class="count">@lead <b>@amount</b></span>
+    }
+    <span class="live-mark @(_live switch { true => "on", false => "off", _ => "" })">
+        <i></i>@(_live switch { true => "Live", false => "Reconnecting", _ => "Connecting" })@(_view?.Fetched is { } f ? $" · Elvanto {When.Ago(f, _now)}" : "")
+    </span>
+</header>
+
+<div class="page columns">
+    <section aria-labelledby="sheet">
+        <h2 class="h2" id="sheet"><span>Run sheet</span><span>@(s is null ? "" : Progress(s))</span></h2>
+        @if (_view?.Error is { } error)
+        {
+            <p class="problem" role="alert">Couldn't get the run sheet from Elvanto (@error.TrimEnd('.')).@(s is null ? "" : " Showing the last copy that came through.")</p>
+        }
+        @if (_problem is not null)
+        {
+            <p class="problem" role="alert">@_problem</p>
+        }
+        @if (_view is null)
+        {
+            <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
+        }
+        else if (s is null && _view.Error is null)
+        {
+            <div class="empty"><p>Nothing is planned in Elvanto for the next while. The next service shows here as soon as it's published.</p></div>
+        }
+        else if (s is not null)
+        {
+            int done = DoneIndex(s);
+            int next = s.Items.Select((it, i) => (it, i)).FirstOrDefault(x => x.i > done && !x.it.Heading).i;
+            <div class="rows">
+                @for (int i = 0; i < s.Items.Count; i++)
+                {
+                    LiveItem item = s.Items[i];
+                    if (item.Heading)
+                    {
+                        <div class="row sheet-heading"><span></span><span>@item.Title</span></div>
+                        continue;
+                    }
+                    string state = i <= done ? "dim" : i == next ? "now" : "";
+                    <div class="row sheet-row @state">
+                        <span class="num">@When.Time(item.Start)</span>
+                        <div>
+                            <div class="title">@item.Title</div>
+                            @if (item.Song.Length > 0 || item.Notes.Length > 0)
+                            {
+                                <div class="detail">@(item.Song.Length > 0 ? item.Song : item.Notes)</div>
+                            }
+                        </div>
+                        <span class="state">
+                            @if (i <= done)
+                            {
+                                <text>Done</text>
+                            }
+                            else if (i == next)
+                            {
+                                <span class="tag bone">Next</span>
+                            }
+                            else if (item.DurationSec > 0)
+                            {
+                                <text>@Minutes(item.DurationSec)</text>
+                            }
+                        </span>
+                    </div>
+                }
+            </div>
+        }
+    </section>
+
+    <aside class="stack">
+        <section aria-labelledby="checklists">
+            <h2 class="h2" id="checklists"><span>Checklists</span></h2>
+            @if (_view is not null)
+            {
+                <div class="window" aria-hidden="true">
+                    @foreach (StationView st in _view.Stations)
+                    {
+                        <div class="pane" style="@Glass.Style(st.Colour)"></div>
+                    }
+                </div>
+                <div class="window-labels">
+                    @foreach (StationView st in _view.Stations)
+                    {
+                        <span>@st.Name</span>
+                    }
+                </div>
+                <p class="muted gap-top">No checklists yet. Each station's pane fills as its tasks are done, once templates are set up.</p>
+            }
+        </section>
+        @if (_view is not null)
+        {
+            <section class="fleet-line" aria-label="Screens">
+                <b>@_view.ScreensOnline of @_view.Screens</b>
+                <span>screens online</span>
+                <span class="spacer"></span>
+                @if (_view.Offline.FirstOrDefault() is { } off)
+                {
+                    <span class="off">@off.Name @(off.LastSeenAt is { } seen ? $"offline {When.Ago(seen, _now).Replace(" ago", "")}" : "not seen yet")@(_view.Offline.Count > 1 ? $" (+{_view.Offline.Count - 1} more)" : "")</span>
+                }
+                @if (Session.Can(Permissions.Fleet))
+                {
+                    <a href="fleet">Fleet</a>
+                }
+            </section>
+        }
+    </aside>
+</div>
+
+@code {
+    LiveView? _view;
+    string? _problem;
+    bool? _live;
+    DateTimeOffset _now = DateTimeOffset.UtcNow;
+    IJSObjectReference? _module, _stream;
+    DotNetObjectReference<Home>? _self;
+    Timer? _tick;
+    readonly SemaphoreSlim _loading = new(1, 1);
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!await Session.RequireAsync())
+            return;
+        await LoadAsync();
+        // Changes arrive over server-sent events; each one fetches the view again.
+        _self = DotNetObjectReference.Create(this);
+        _module = await Js.InvokeAsync<IJSObjectReference>("import", "./js/live.js");
+        _stream = await _module.InvokeAsync<IJSObjectReference>("listen", "api/live/stream", _self);
+        // The countdown and "x min ago" move on their own between changes.
+        _tick = new Timer(_ => InvokeAsync(() => { _now = DateTimeOffset.UtcNow; StateHasChanged(); }), null, TimeSpan.FromSeconds(20), TimeSpan.FromSeconds(20));
+    }
+
+    async Task LoadAsync()
+    {
+        await _loading.WaitAsync();
+        try
+        {
+            Result<LiveView> r = await Api.GetAsync<LiveView>("api/live");
+            _view = r.Value ?? _view;
+            _problem = r.Problem;
+            _now = DateTimeOffset.UtcNow;
+        }
+        finally { _loading.Release(); }
+    }
+
+    [JSInvokable] public Task Opened() { _live = true; StateHasChanged(); return Task.CompletedTask; }
+
+    [JSInvokable] public async Task Changed() { _live = true; await LoadAsync(); StateHasChanged(); }
+
+    [JSInvokable] public Task Lost() { _live = false; StateHasChanged(); return Task.CompletedTask; }
+
+    static int DoneIndex(LiveService s) => s.DoneThrough is { } id ? s.Items.Select(i => i.Id).ToList().IndexOf(id) : -1;
+
+    static string Progress(LiveService s)
+    {
+        int total = s.Items.Count(i => !i.Heading);
+        int done = s.Items.Take(DoneIndex(s) + 1).Count(i => !i.Heading);
+        return done == 0 ? $"{total} items" : $"{done} of {total} done";
+    }
+
+    static string Minutes(int seconds) => seconds < 60 ? $"{seconds} s" : $"{(seconds + 30) / 60} min";
+
+    public async ValueTask DisposeAsync()
+    {
+        _tick?.Dispose();
+        try
+        {
+            if (_stream is not null) await _stream.InvokeVoidAsync("close");
+            if (_stream is not null) await _stream.DisposeAsync();
+            if (_module is not null) await _module.DisposeAsync();
+        }
+        catch (JSDisconnectedException) { }
+        _self?.Dispose();
+    }
+}

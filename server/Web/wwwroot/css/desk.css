@@ -1,0 +1,314 @@
+/* Desk: stained glass at night. Lead-black ground, bone type, 1px lead-line rules instead of boxes, and each station's
+   glass colour owned at full strength wherever that station appears. Square corners throughout. */
+
+@font-face {
+  font-family: "Hanken Grotesk";
+  src: url("../fonts/hanken-grotesk-latin.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+  font-family: "Hanken Grotesk";
+  src: url("../fonts/hanken-grotesk-latin-ext.woff2") format("woff2");
+  font-weight: 100 900;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+:root {
+  --ground: #101114;
+  --raised: #191b21;
+  --raised-2: #21242b;
+  --bone: #ece8df;
+  --muted: #a9a59b;
+  --rule: #2a2c33;
+  --lead: #0a0b0d;
+  --ruby: #e0453a;
+  --ruby-text: #ff8a80;
+  --amber: #d99a2b;
+  --unlit: 0.14;            /* an unlit pane's share of its glass colour */
+
+  --font: "Hanken Grotesk", system-ui, sans-serif;
+  --t-caps: 0.8125rem;      /* tracked caps labels */
+  --t-small: 0.8125rem;
+  --t-body: 0.9375rem;
+  --t-row: 1rem;
+  --t-h2: 1.125rem;
+  --t-big: 1.375rem;
+  --t-h1: 1.875rem;
+  --t-code: 3rem;
+
+  --pad: 40px;
+  --nav-h: 52px;
+  color-scheme: dark;
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html { background: var(--ground); }
+body {
+  margin: 0;
+  background: var(--ground);
+  color: var(--bone);
+  font-family: var(--font);
+  font-size: var(--t-body);
+  line-height: 1.45;
+  -webkit-font-smoothing: antialiased;
+  font-variant-numeric: tabular-nums;
+}
+::selection { background: var(--bone); color: var(--ground); }
+:focus-visible { outline: 2px solid var(--bone); outline-offset: 2px; }
+* { scrollbar-color: var(--rule) var(--ground); scrollbar-width: thin; }
+a { color: var(--bone); text-underline-offset: 3px; text-decoration-color: var(--muted); }
+a:hover { text-decoration-color: var(--bone); }
+h1, h2, h3, p { margin: 0; }
+button, input, select { font: inherit; color: inherit; }
+
+/* --- Shell ------------------------------------------------------------------------------------------------------------ */
+
+.nav {
+  height: var(--nav-h);
+  display: flex;
+  align-items: stretch;
+  gap: 28px;
+  padding: 0 var(--pad);
+  background: var(--raised);
+  border-bottom: 1px solid var(--rule);
+}
+.nav .brand { display: flex; align-items: center; font-weight: 800; font-size: var(--t-big); letter-spacing: -0.01em; margin-right: 12px; text-decoration: none; }
+.nav .links { display: flex; gap: 28px; overflow-x: auto; scrollbar-width: none; }
+.nav .links a {
+  display: flex; align-items: center; color: var(--muted); text-decoration: none; font-weight: 500;
+  border-bottom: 2px solid transparent; white-space: nowrap;
+}
+.nav .links a:hover { color: var(--bone); }
+.nav .links a.active { color: var(--bone); font-weight: 700; border-bottom-color: var(--bone); }
+.nav .spacer { flex: 1; }
+.nav .who { display: flex; align-items: center; gap: 16px; color: var(--muted); white-space: nowrap; }
+
+.band {
+  min-height: 84px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 24px;
+  row-gap: 4px;
+  padding: 16px var(--pad);
+  border-bottom: 1px solid var(--rule);
+}
+.band h1 { font-size: var(--t-h1); font-weight: 800; letter-spacing: -0.015em; line-height: 1.15; text-wrap: balance; }
+.band .sub { color: var(--muted); }
+.band .spacer { flex: 1; }
+.band .count { font-size: var(--t-h1); font-weight: 300; letter-spacing: -0.01em; }
+.band .count b { font-weight: 800; }
+.live-mark { display: flex; align-items: center; gap: 8px; color: var(--muted); padding-left: 24px; border-left: 1px solid var(--rule); min-height: 40px; }
+.live-mark i { width: 8px; height: 8px; display: block; background: var(--muted); }
+.live-mark.on i { background: var(--bone); }
+.live-mark.off i { background: var(--amber); }
+
+.page { padding: 28px var(--pad) 64px; }
+.columns { display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 56px; }
+.stack { display: grid; gap: 40px; align-content: start; }
+
+/* A section heading: tracked caps in the muted voice, with an optional count or action at its right. */
+.h2 {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 16px;
+  margin: 0 0 8px;
+  font-size: var(--t-caps); font-weight: 800; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted);
+}
+.lede { color: var(--muted); max-width: 62ch; }
+
+/* --- Rows: lists set on lead-line rules, never boxed ------------------------------------------------------------------ */
+
+.rows { border-bottom: 1px solid var(--rule); }
+.row {
+  display: grid;
+  align-items: center;
+  gap: 14px;
+  min-height: 44px;
+  padding: 8px 0;
+  border-top: 1px solid var(--rule);
+  font-size: var(--t-row);
+}
+.row .muted, .muted { color: var(--muted); }
+.row .num { font-weight: 700; }
+.row.dim { color: var(--muted); }
+.row.now { background: var(--raised); }
+.row.late { background: rgb(224 69 58 / 0.10); }
+.row.late .state { color: var(--ruby-text); font-weight: 700; }
+.row .state { text-align: right; color: var(--muted); }
+.row .state.soon, .row .state .soon { color: var(--amber); }
+.row .actions { display: flex; gap: 8px; justify-content: flex-end; }
+.row .title { font-weight: 600; }
+.row .detail { color: var(--muted); font-size: var(--t-small); margin-top: 2px; white-space: pre-line; }
+.tag {
+  display: inline-block; padding: 1px 6px; font-size: 0.75rem; font-weight: 800; letter-spacing: 0.1em; text-transform: uppercase;
+  border: 1px solid var(--rule); color: var(--muted);
+}
+.tag.bone { border-color: var(--bone); color: var(--bone); }
+.tag.ruby { border-color: var(--ruby); color: var(--ruby-text); }
+.tag.amber { border-color: var(--amber); color: var(--amber); }
+
+/* A station's glass, as a small square chip. Schedule-only screens show an empty frame. */
+.chip { width: 12px; height: 12px; display: inline-block; flex: none; background: var(--glass, transparent); }
+.chip.none { border: 1px solid var(--muted); }
+
+/* --- Controls ---------------------------------------------------------------------------------------------------------- */
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 40px; padding: 8px 16px;
+  font-weight: 700; font-size: 0.875rem; line-height: 1.2;
+  color: var(--bone); background: var(--raised); border: 1px solid var(--rule);
+  cursor: pointer; text-decoration: none; white-space: nowrap;
+  transition: background-color 150ms ease-out, border-color 150ms ease-out;
+}
+.btn:hover { background: var(--raised-2); border-color: #3a3d46; }
+.btn:active { background: var(--lead); }
+.btn.primary { background: var(--bone); color: var(--ground); border-color: var(--bone); }
+.btn.primary:hover { background: #fffaf0; }
+.btn.primary:active { background: #d6d1c6; }
+.btn.danger { color: var(--ruby-text); border-color: rgb(224 69 58 / 0.6); }
+.btn.danger:hover { background: rgb(224 69 58 / 0.12); border-color: var(--ruby); }
+.btn.quiet { background: transparent; border-color: transparent; color: var(--muted); padding-left: 8px; padding-right: 8px; }
+.btn.quiet:hover { color: var(--bone); background: var(--raised); }
+.btn.big { min-height: 56px; padding: 14px 24px; font-size: 1rem; width: 100%; }
+.btn:disabled, .btn[aria-disabled="true"] { opacity: 0.45; cursor: not-allowed; }
+.btn[aria-busy="true"] { cursor: progress; }
+.btn[aria-busy="true"]::after { content: ""; width: 12px; height: 2px; background: currentColor; animation: busy 900ms ease-in-out infinite; }
+@keyframes busy { 0%, 100% { transform: scaleX(0.2); } 50% { transform: scaleX(1); } }
+
+.field { display: grid; gap: 6px; }
+.field label { font-size: var(--t-caps); font-weight: 800; letter-spacing: 0.12em; text-transform: uppercase; color: var(--muted); }
+.field input, .field select {
+  min-height: 44px; padding: 10px 12px; width: 100%;
+  background: var(--ground); color: var(--bone); border: 1px solid var(--rule); border-radius: 0;
+  transition: border-color 150ms ease-out;
+}
+.field input::placeholder { color: #8a867d; }
+.field input:hover, .field select:hover { border-color: #3a3d46; }
+.field input:focus { outline: none; border-color: var(--bone); }
+.field input:focus-visible { outline: 2px solid var(--bone); outline-offset: 2px; }
+.field .hint { color: var(--muted); font-size: var(--t-small); }
+.field.invalid input { border-color: var(--ruby); }
+
+.problem {
+  display: flex; gap: 10px; align-items: baseline;
+  padding: 12px 14px; border: 1px solid rgb(224 69 58 / 0.6); background: rgb(224 69 58 / 0.08); color: var(--bone);
+}
+.problem::before { content: ""; width: 8px; height: 8px; flex: none; background: var(--ruby); transform: translateY(-1px); }
+.notice { padding: 12px 14px; border: 1px solid var(--rule); background: var(--raised); }
+
+/* --- Glass: station choosers and panes --------------------------------------------------------------------------------- */
+
+/* Choosing a station: each option is a pane of its glass, unlit until chosen. Thick lead between them, as in a window. */
+.glass-choice { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 6px; background: var(--lead); --unlit-choice: 0.3; }
+.glass-choice button {
+  position: relative; overflow: hidden; isolation: isolate;
+  display: flex; flex-direction: column; justify-content: flex-end; align-items: flex-start; gap: 2px;
+  min-height: 96px; padding: 12px; border: 0; cursor: pointer; text-align: left;
+  background: color-mix(in srgb, var(--glass) calc(var(--unlit-choice) * 100%), var(--ground));
+  color: var(--bone);
+  transition: color 200ms ease-out;
+}
+/* Choosing a pane lights it: its glass fills from the bottom, as light rises through a window. */
+.glass-choice button::before {
+  content: ""; position: absolute; inset: 0; z-index: -1; background: var(--glass);
+  clip-path: inset(100% 0 0 0); transition: clip-path 420ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.glass-choice button:hover { background: color-mix(in srgb, var(--glass) 42%, var(--ground)); }
+.glass-choice button span { font-weight: 800; letter-spacing: 0.1em; text-transform: uppercase; font-size: var(--t-caps); }
+.glass-choice button small { color: var(--muted); font-size: var(--t-small); }
+.glass-choice button[aria-pressed="true"] { color: var(--on-glass, var(--ground)); }
+.glass-choice button[aria-pressed="true"]::before { clip-path: inset(0 0 0 0); }
+.glass-choice button[aria-pressed="true"] small { color: inherit; opacity: 0.8; }
+/* Schedule only: clear glass, a full-width sill under the four station panes. */
+.glass-choice button.none { --glass: var(--bone); grid-column: 1 / -1; min-height: 64px; background: var(--ground); box-shadow: inset 0 0 0 1px var(--rule); }
+.glass-choice button.none:hover { background: var(--raised); }
+
+/* The window, unlit: the four stations on lead, before checklists give them anything to fill with. */
+.window { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; padding: 6px; background: var(--lead); }
+.window .pane { height: 120px; background: color-mix(in srgb, var(--glass) calc(var(--unlit) * 100%), var(--ground)); }
+.window-labels { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; padding: 8px 6px 0; }
+.window-labels span { font-size: 0.6875rem; font-weight: 800; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); overflow-wrap: anywhere; }
+
+/* --- Pages that stand alone (sign-in, welcome, approving a screen on a phone) ---------------------------------------- */
+
+.solo { min-height: 100dvh; display: grid; place-items: center; padding: 32px 20px; }
+.solo .card { width: min(100%, 440px); display: grid; gap: 24px; }
+.solo .mark { font-weight: 800; font-size: var(--t-big); letter-spacing: -0.01em; }
+.solo h1 { font-size: var(--t-h1); font-weight: 800; letter-spacing: -0.015em; line-height: 1.15; text-wrap: balance; }
+.code { font-size: var(--t-code); font-weight: 800; letter-spacing: 0.08em; line-height: 1; }
+.facts { display: grid; grid-template-columns: auto 1fr; column-gap: 20px; row-gap: 8px; border-top: 1px solid var(--rule); padding-top: 16px; }
+.facts dt { color: var(--muted); }
+.facts dd { margin: 0; font-weight: 600; }
+
+/* Loading: a lead-line skeleton in place of rows, never a spinner in the middle of the page. */
+.skeleton { height: 44px; border-top: 1px solid var(--rule); background: linear-gradient(90deg, transparent 0 20%, var(--raised) 20% 60%, transparent 60%); background-size: 100% 12px; background-repeat: no-repeat; background-position: 0 center; }
+
+.empty { padding: 28px 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); display: grid; gap: 12px; justify-items: start; }
+.empty p { color: var(--muted); max-width: 56ch; }
+
+/* --- Narrow screens ---------------------------------------------------------------------------------------------------- */
+
+@media (max-width: 900px) {
+  :root { --pad: 20px; }
+  .columns { grid-template-columns: minmax(0, 1fr); gap: 40px; }
+  .nav { gap: 16px; }
+  .nav .links { gap: 20px; }
+  .nav .who .name { display: none; }
+  .band .count { font-size: var(--t-big); }
+  .live-mark { padding-left: 0; border-left: 0; min-height: 0; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
+
+.gap-top { margin-top: 8px; }
+.stack-tight { display: grid; gap: 12px; }
+#blazor-error-ui { position: fixed; inset: auto 0 0 0; padding: 12px var(--pad); background: var(--ruby); color: var(--ground); font-weight: 700; z-index: 1000; }
+#blazor-error-ui a { color: var(--ground); }
+
+/* --- Page rows ----------------------------------------------------------------------------------------------------- */
+
+.section-gap { margin-top: 48px; }
+.sheet-row { grid-template-columns: 72px minmax(0, 1fr) 90px; }
+.sheet-row.dim .title { font-weight: 500; }
+.sheet-heading { grid-template-columns: 72px 1fr; min-height: 40px; padding-top: 20px; font-size: var(--t-row); font-weight: 700; color: var(--bone); }
+.fleet-row { grid-template-columns: 12px minmax(0, 1fr) auto auto; }
+.fleet-edit { grid-template-columns: minmax(0, 1fr) 200px auto; align-items: end; padding: 14px 0; }
+.person-row { grid-template-columns: minmax(0, 1fr) auto auto; }
+.invite-row { grid-template-columns: minmax(0, 1fr) auto; }
+.code-entry .btn { min-height: 44px; }
+.code-entry { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: end; margin-top: 16px; }
+
+/* A role on a person: a lead-line toggle, bone when they have it. */
+.roles { display: flex; flex-wrap: wrap; gap: 6px; }
+.toggle {
+  min-height: 32px; padding: 4px 10px; cursor: pointer;
+  font-size: var(--t-small); font-weight: 700;
+  background: transparent; color: var(--muted); border: 1px solid var(--rule);
+  transition: background-color 150ms ease-out, color 150ms ease-out, border-color 150ms ease-out;
+}
+.toggle:hover { color: var(--bone); border-color: #3a3d46; }
+.toggle[aria-pressed="true"] { background: transparent; color: var(--bone); border-color: var(--bone); }
+.toggle:disabled { opacity: 0.45; cursor: not-allowed; }
+
+.fleet-line { display: flex; align-items: baseline; gap: 12px; padding: 14px 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+.fleet-line b { font-size: var(--t-big); font-weight: 800; }
+.fleet-line .spacer { flex: 1; }
+.fleet-line .off { color: var(--amber); font-weight: 600; }
+.fleet-line { flex-wrap: wrap; }
+
+@media (max-width: 900px) {
+  .fleet-row { grid-template-columns: 12px minmax(0, 1fr) auto; }
+  .fleet-row .actions { grid-column: 2 / -1; justify-content: flex-start; }
+  .fleet-edit { grid-template-columns: minmax(0, 1fr); }
+  .person-row { grid-template-columns: minmax(0, 1fr); }
+  .person-row .actions { justify-content: flex-start; }
+  .sheet-row { grid-template-columns: 64px minmax(0, 1fr) auto; }
+}

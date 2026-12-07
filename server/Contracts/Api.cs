@@ -1,0 +1,75 @@
+namespace GSBC.ElvantoDisplay.Contracts;
+
+// The web UI's JSON. Each record is what one endpoint takes or returns; the server and the WASM app share these, so a
+// renamed field is a build error rather than a silently empty page.
+
+/// <summary>An answer that failed, in words to show the person.</summary>
+public sealed record Problem(string Message);
+
+// --- Accounts ---------------------------------------------------------------------------------------------------------
+
+/// <summary>Who this browser is signed in as. <c>Permissions</c> are names from <see cref="Contracts.Permissions"/>.</summary>
+public sealed record Me(bool SignedIn, Guid? Id, string? Name, IReadOnlyList<string> Permissions)
+{
+    public static readonly Me SignedOut = new(false, null, null, []);
+    public bool Can(string permission) => Permissions.Contains(permission);
+}
+
+public sealed record CredentialRequest(string CredentialJson);
+public sealed record TokenRequest(string Token);
+public sealed record InvitationRequest(string Token, string? Name);
+public sealed record AcceptRequest(string Token, string? Name, string CredentialJson);
+
+/// <summary>An invitation as the person opening it sees it: the name chosen for them, if any, and whether it is the first admin's setup link.</summary>
+public sealed record InvitationView(string? ForName, bool Setup, string? RoleName);
+
+public sealed record InviteRequest(string? ForName, Guid RoleId);
+public sealed record InvitationCreated(string Token, DateTimeOffset ExpiresAt);
+
+public sealed record PasskeyView(string Id, string? Name, DateTimeOffset CreatedAt, bool Synced);
+public sealed record PersonView(Guid Id, string Name, DateTimeOffset JoinedAt, bool IsYou, IReadOnlyList<Guid> RoleIds, IReadOnlyList<PasskeyView> Passkeys);
+public sealed record RoleView(Guid Id, string Name, IReadOnlyList<string> Permissions, bool BuiltIn);
+public sealed record PeopleView(IReadOnlyList<PersonView> People, IReadOnlyList<RoleView> Roles, IReadOnlyList<PendingInvitation> Invitations);
+public sealed record PendingInvitation(Guid Id, string? ForName, string RoleName, DateTimeOffset ExpiresAt);
+
+public sealed record PersonRequest(Guid PersonId);
+public sealed record PersonRolesRequest(Guid PersonId, IReadOnlyList<Guid> RoleIds);
+public sealed record RemovePasskeyRequest(Guid PersonId, string PasskeyId);
+public sealed record InvitationIdRequest(Guid InvitationId);
+
+// --- Screens (the fleet) and their enrolment ----------------------------------------------------------------------------
+
+public enum StationKind { Checklist, Overview }
+
+public sealed record StationView(Guid Id, string Name, StationKind Kind, int Order, string Colour);
+
+/// <summary>A screen as the fleet page lists it. <c>StationId</c> null: schedule only.</summary>
+public sealed record DeviceView(
+    Guid Id, string Name, string Mac, Guid? StationId, string? Firmware,
+    DateTimeOffset ApprovedAt, string? ApprovedBy, DateTimeOffset? LastSeenAt, bool Revoked);
+
+/// <summary>A screen waiting to be approved, found by the code it shows. <c>Known</c>: a screen already in the fleet (same MAC).</summary>
+public sealed record PendingDeviceView(string UserCode, string Mac, string? Firmware, DateTimeOffset RequestedAt, DateTimeOffset ExpiresAt, DeviceView? Known);
+
+public sealed record ApproveDeviceRequest(string UserCode, string Name, Guid? StationId);
+public sealed record UserCodeRequest(string UserCode);
+public sealed record UpdateDeviceRequest(Guid DeviceId, string Name, Guid? StationId);
+public sealed record DeviceIdRequest(Guid DeviceId);
+public sealed record FleetView(IReadOnlyList<DeviceView> Devices, IReadOnlyList<StationView> Stations);
+
+// --- Live ---------------------------------------------------------------------------------------------------------------
+
+/// <summary>
+/// The service on show and how far through it the desk is (the same progress the screens show), for the Live page. Error:
+/// why there is no service (Elvanto unreachable, nothing planned), with the last good copy still in Service when there is one.
+/// </summary>
+public sealed record LiveView(LiveService? Service, string? Error, DateTimeOffset? Fetched, int ScreensOnline, int Screens,
+    IReadOnlyList<OfflineScreen> Offline, IReadOnlyList<StationView> Stations);
+
+/// <summary>An approved screen that isn't connected: never seen (LastSeenAt null) or gone quiet.</summary>
+public sealed record OfflineScreen(string Name, DateTimeOffset? LastSeenAt);
+
+public sealed record LiveService(string Id, string Name, DateTimeOffset Start, string? DoneThrough, IReadOnlyList<LiveItem> Items);
+
+/// <summary>A run sheet item. When: before | during | after. Song: the verses or arrangement line under a song.</summary>
+public sealed record LiveItem(string Id, bool Heading, string When, string Title, string Song, string Notes, int DurationSec, DateTimeOffset Start);

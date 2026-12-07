@@ -1,0 +1,8 @@
+@inherits LayoutComponentBase
+
+@* A page that stands alone: signing in, accepting an invitation, approving a screen from its QR code on a phone. *@
+<MudThemeProvider Theme="Theme.Desk" IsDarkMode="true" />
+<MudPopoverProvider />
+<MudSnackbarProvider />
+
+<main class="solo">@Body</main>
