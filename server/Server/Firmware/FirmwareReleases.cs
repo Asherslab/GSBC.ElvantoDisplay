@@ -329,9 +329,12 @@ public static class FirmwareEndpoints
         });
 
         // GitHub's webhook for the repository's release events: it only means "check now". The server then reads the releases
-        // from the API as it would on the hour, so nothing in the payload is trusted, and a forged or replayed call can cause
-        // at most an extra check. A release's file may still be uploading when the event comes, so it checks again later.
-        // 404 until GITHUB_WEBHOOK_SECRET is set.
+        // from the API as it would on the hour, so nothing in the payload is trusted (bar which event it was), and a forged or
+        // replayed call can cause at most a few extra checks. GitHub's list lags a new release by a few seconds, and its file
+        // may still be uploading, so a published release is checked for again after 10 s, 30 s, 1, 2 and 5 minutes (each a
+        // no-op once it's there). A release is five events (created, prereleased, edited, published, deleted: release.yml
+        // replaces the branch's previous one); only publishing and deleting one start a check, to keep within GitHub's 60
+        // anonymous requests an hour. 404 until GITHUB_WEBHOOK_SECRET is set.
         app.MapPost("/webhooks/github", async (HttpContext http, IConfiguration config, FirmwareReleases releases, ILogger<FirmwareReleases> log) =>
         {
             if (config["GITHUB_WEBHOOK_SECRET"] is not { Length: > 0 } secret)
@@ -349,15 +352,23 @@ public static class FirmwareEndpoints
                 log.LogWarning("a GitHub webhook call with a bad signature");
                 return Results.Unauthorized();
             }
-            if (http.Request.Headers["X-GitHub-Event"] == "release")
+            if (http.Request.Headers["X-GitHub-Event"] != "release")
+                return Results.NoContent();
+            string? action = null;
+            try { action = JsonDocument.Parse(body.ToArray()).RootElement.GetProperty("action").GetString(); }
+            catch (Exception e) when (e is JsonException or KeyNotFoundException or InvalidOperationException) { }
+            if (action is "deleted" or "unpublished")
+                releases.Wake();
+            else if (action is "published")
             {
                 releases.Wake();
                 _ = Task.Run(async () =>
                 {
-                    await Task.Delay(TimeSpan.FromMinutes(2));   // 2 and 5 minutes on
-                    releases.Wake();
-                    await Task.Delay(TimeSpan.FromMinutes(3));
-                    releases.Wake();
+                    foreach (int seconds in (int[])[10, 20, 30, 60, 180])   // 10 s, 30 s, 1, 2 and 5 minutes on
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(seconds));
+                        releases.Wake();
+                    }
                 });
             }
             return Results.NoContent();
