@@ -225,7 +225,7 @@ public static partial class DeviceFlow
             await db.Devices.Where(d => d.Id == request.DeviceId).ExecuteDeleteAsync() > 0 ? Results.Ok() : Results.NotFound());
     }
 
-    private static async Task<List<DeviceView>> DeviceViews(DeskDbContext db, IQueryable<Device> devices, Firmware.FirmwareReleases releases)
+    internal static async Task<List<DeviceView>> DeviceViews(DeskDbContext db, IQueryable<Device> devices, Firmware.FirmwareReleases releases)
     {
         Dictionary<Guid, string> people = await db.Users.ToDictionaryAsync(p => p.Id, p => p.DisplayName);
         Dictionary<Guid, CommandView> commands = await DeviceCommands.LatestAsync(db, people);

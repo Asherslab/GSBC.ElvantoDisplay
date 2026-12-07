@@ -262,6 +262,29 @@ public static class FirmwareEndpoints
         builder.Services.AddHostedService(sp => sp.GetRequiredService<FirmwareReleases>());
     }
 
+    /// <summary>The fleet's firmware as the fleet page (and the MCP tools) show it.</summary>
+    internal static FirmwareView View(FirmwareReleases releases, RunSheetCache cache, Progress progress)
+    {
+        FirmwareReleases.Snapshot s = releases.Now;
+        HashSet<string> ready = [.. s.Images.Select(i => i.Version)];
+        return new FirmwareView(
+            s.Releases.Where(r => !r.Prerelease).MaxBy(r => r.PublishedAt)?.Version,
+            s.Releases.MaxBy(r => r.PublishedAt)?.Version,
+            s.Hold,
+            [.. s.Releases.OrderByDescending(r => r.PublishedAt).Select(r => new ReleaseView(r.Version, r.Prerelease, r.PublishedAt, ready.Contains(r.Version)))],
+            s.CheckedAt, s.Problem, ServiceWindow.Live(cache.Current, progress, DateTimeOffset.UtcNow));
+    }
+
+    /// <summary>Holds every screen on a version (null or blank: each follows its channel again). The problem, or null.</summary>
+    public static async Task<string?> HoldAsync(DeskDbContext db, FirmwareReleases releases, string? requested, CancellationToken ct)
+    {
+        string? version = string.IsNullOrWhiteSpace(requested) ? null : requested.Trim();
+        if (version is not null && !releases.Now.Releases.Any(r => r.Version == version) && !releases.Now.Images.Any(i => i.Version == version))
+            return "There's no release with that version.";
+        await releases.HoldAsync(db, version, ct);
+        return null;
+    }
+
     public static void MapFirmware(this WebApplication app)
     {
         // The image itself, named by its SHA-256: the same name is always the same bytes, so it is cached for good (by
@@ -294,24 +317,13 @@ public static class FirmwareEndpoints
 
         RouteGroupBuilder fleet = app.MapGroup("/api/fleet/firmware").RequireAuthorization(Permissions.Policy(Permissions.Fleet));
 
-        fleet.MapGet("", (FirmwareReleases releases, RunSheetCache cache, Progress progress) =>
-        {
-            FirmwareReleases.Snapshot s = releases.Now;
-            HashSet<string> ready = [.. s.Images.Select(i => i.Version)];
-            return Results.Ok(new FirmwareView(
-                s.Releases.Where(r => !r.Prerelease).MaxBy(r => r.PublishedAt)?.Version,
-                s.Releases.MaxBy(r => r.PublishedAt)?.Version,
-                s.Hold,
-                [.. s.Releases.OrderByDescending(r => r.PublishedAt).Select(r => new ReleaseView(r.Version, r.Prerelease, r.PublishedAt, ready.Contains(r.Version)))],
-                s.CheckedAt, s.Problem, ServiceWindow.Live(cache.Current, progress, DateTimeOffset.UtcNow)));
-        });
+        fleet.MapGet("", (FirmwareReleases releases, RunSheetCache cache, Progress progress) => Results.Ok(View(releases, cache, progress)));
 
         fleet.MapPost("/hold", async (HoldRequest request, DeskDbContext db, FirmwareReleases releases, ILogger<FirmwareReleases> log, HttpContext http) =>
         {
+            if (await HoldAsync(db, releases, request.Version, http.RequestAborted) is { } problem)
+                return Results.Json(new Problem(problem), statusCode: StatusCodes.Status400BadRequest);
             string? version = string.IsNullOrWhiteSpace(request.Version) ? null : request.Version.Trim();
-            if (version is not null && !releases.Now.Releases.Any(r => r.Version == version) && !releases.Now.Images.Any(i => i.Version == version))
-                return Results.Json(new Problem("There's no release with that version."), statusCode: StatusCodes.Status400BadRequest);
-            await releases.HoldAsync(db, version, http.RequestAborted);
             log.LogInformation("fleet {Hold} by {Person}", version is null ? "released from its hold" : $"held on {version}", http.User.Identity?.Name);
             return Results.Ok();
         });

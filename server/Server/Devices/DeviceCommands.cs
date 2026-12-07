@@ -29,36 +29,8 @@ public static class DeviceCommands
 
         fleet.MapPost("/command", async (CommandRequest request, HttpContext http, DeskDbContext db, FleetSignal signal, ILogger<DeviceCommand> log) =>
         {
-            if (!ScreenCommands.All.Contains(request.Kind))   // wifi has its own endpoint
-                return Results.Json(new Problem("That isn't something a screen can be asked to do."), statusCode: StatusCodes.Status400BadRequest);
-            if (request.Kind == ScreenCommands.Channel && !ScreenCommands.Channels.Contains(request.Arg))
-                return Results.Json(new Problem("Choose stable, beta or off."), statusCode: StatusCodes.Status400BadRequest);
-            List<Device> devices = await db.Devices.Where(d => request.DeviceIds.Contains(d.Id) && d.RevokedAt == null).ToListAsync();
-            if (devices.Count == 0)
-                return Results.Json(new Problem("None of those screens is in the fleet any more."), statusCode: StatusCodes.Status404NotFound);
-
-            DateTimeOffset now = DateTimeOffset.UtcNow;
-            List<Guid> ids = [.. devices.Select(d => d.Id)];
-            // A newer request of the same kind replaces one still waiting (a second channel change wins over the first).
-            await db.DeviceCommands.Where(c => ids.Contains(c.DeviceId) && c.Kind == request.Kind && c.DoneAt == null && c.ExpiresAt > now)
-                .ExecuteUpdateAsync(s => s.SetProperty(c => c.ExpiresAt, now));
-            await db.DeviceCommands.Where(c => c.CreatedAt < now.AddDays(-30)).ExecuteDeleteAsync();
-            Guid? by = Accounts.Accounts.PersonId(http.User);
-            foreach (Device device in devices)
-            {
-                if (request.Kind == ScreenCommands.Channel)
-                    device.Channel = request.Arg;
-                db.DeviceCommands.Add(new DeviceCommand
-                {
-                    Id = Guid.CreateVersion7(), DeviceId = device.Id, Kind = request.Kind, Arg = request.Arg,
-                    CreatedAt = now, CreatedBy = by, ExpiresAt = now + Lifetime,
-                });
-            }
-            await db.SaveChangesAsync();
-            log.LogInformation("{Kind} {Arg} asked of {Screens} by {Person}", request.Kind, request.Arg,
-                string.Join(", ", devices.Select(d => d.Name)), http.User.Identity?.Name);
-            signal.Signal();
-            return Results.Ok();
+            Asked asked = await AskAsync(db, signal, log, request.DeviceIds, request.Kind, request.Arg, http.User);
+            return asked.Problem is { } problem ? Results.Json(new Problem(problem), statusCode: asked.Status) : Results.Ok();
         });
 
         // The network's name and password go to the screen as the command's argument, {"ssid", "pass"}; once the screen has
@@ -126,6 +98,47 @@ public static class DeviceCommands
             signal.Signal();
             return Results.NoContent();
         }).RequireAuthorization(p => p.AddAuthenticationSchemes(DeviceAuthentication.SchemeName).RequireAuthenticatedUser());
+    }
+
+    /// <summary>What <see cref="AskAsync"/> did: the screens asked, or why none was (with the HTTP status to answer).</summary>
+    public sealed record Asked(IReadOnlyList<string> Screens, string? Problem = null, int Status = StatusCodes.Status200OK);
+
+    /// <summary>
+    /// Asks something of screens (the fleet page's buttons, and the MCP tools): one command each, sent down its event stream.
+    /// A newer request of the same kind replaces one still waiting (a second channel change wins over the first). WiFi has
+    /// its own endpoint, since its argument holds a password.
+    /// </summary>
+    public static async Task<Asked> AskAsync(DeskDbContext db, FleetSignal signal, ILogger log, IReadOnlyCollection<Guid> deviceIds,
+        string kind, string? arg, System.Security.Claims.ClaimsPrincipal by)
+    {
+        if (!ScreenCommands.All.Contains(kind))
+            return new([], "That isn't something a screen can be asked to do.", StatusCodes.Status400BadRequest);
+        if (kind == ScreenCommands.Channel && !ScreenCommands.Channels.Contains(arg))
+            return new([], "Choose stable, beta or off.", StatusCodes.Status400BadRequest);
+        List<Device> devices = await db.Devices.Where(d => deviceIds.Contains(d.Id) && d.RevokedAt == null).ToListAsync();
+        if (devices.Count == 0)
+            return new([], "None of those screens is in the fleet any more.", StatusCodes.Status404NotFound);
+
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        List<Guid> ids = [.. devices.Select(d => d.Id)];
+        await db.DeviceCommands.Where(c => ids.Contains(c.DeviceId) && c.Kind == kind && c.DoneAt == null && c.ExpiresAt > now)
+            .ExecuteUpdateAsync(s => s.SetProperty(c => c.ExpiresAt, now));
+        await db.DeviceCommands.Where(c => c.CreatedAt < now.AddDays(-30)).ExecuteDeleteAsync();
+        Guid person = Accounts.Accounts.PersonId(by);
+        foreach (Device device in devices)
+        {
+            if (kind == ScreenCommands.Channel)
+                device.Channel = arg;
+            db.DeviceCommands.Add(new DeviceCommand
+            {
+                Id = Guid.CreateVersion7(), DeviceId = device.Id, Kind = kind, Arg = arg,
+                CreatedAt = now, CreatedBy = person == Guid.Empty ? null : person, ExpiresAt = now + Lifetime,
+            });
+        }
+        await db.SaveChangesAsync();
+        log.LogInformation("{Kind} {Arg} asked of {Screens} by {Person}", kind, arg, string.Join(", ", devices.Select(d => d.Name)), by.Identity?.Name);
+        signal.Signal();
+        return new([.. devices.Select(d => d.Name)]);
     }
 
     /// <summary>

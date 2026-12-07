@@ -34,6 +34,8 @@
 //                    (Firmware/FirmwareReleases.cs)
 //   GET  /device/codes  {"salt", "print", "dev"}: salted SHA-256 of PRINT_PIN and DEV_PIN ("" if not set), so an
 //                    approved screen checks typed codes itself, without a ~2 s TLS handshake each time
+//   /mcp             the MCP endpoint, for an app such as Claude Code acting as a signed-in person, with its OAuth
+//                    sign-in (/.well-known/oauth-*, /oauth/register, /oauth/authorize, /oauth/token; Mcp/OAuth.cs)
 //   /api/...         the web UI's API (Accounts/Accounts.cs, Devices/DeviceFlow.cs); everything else is the web UI
 //
 // Configuration (environment): PUBLIC_URL, ConnectionStrings__desk (Postgres), REQUIRE_DEVICE_AUTH, RESET_ACCESS
@@ -46,6 +48,7 @@ using GSBC.ElvantoDisplay.Server;
 using GSBC.ElvantoDisplay.Server.Accounts;
 using GSBC.ElvantoDisplay.Server.Devices;
 using GSBC.ElvantoDisplay.Server.Firmware;
+using GSBC.ElvantoDisplay.Server.Mcp;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.EntityFrameworkCore;
 
@@ -57,6 +60,7 @@ builder.AddDesk(desk);
 builder.AddDeviceFlow();
 builder.AddDeviceCommands();
 builder.AddFirmware();
+builder.AddMcpEndpoint();
 builder.Services.AddHttpClient<ElvantoClient>(c => c.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHttpClient<IppPrinter>(c => c.Timeout = TimeSpan.FromSeconds(60))
     // The printer's certificate is self-signed; this client only ever talks to it, on the LAN.
@@ -101,6 +105,7 @@ app.MapDeviceFlow();
 app.MapDeviceReport();
 app.MapDeviceCommands();
 app.MapFirmware();
+app.MapMcpEndpoint();
 
 // A screen asking who it is: 401 once its token is revoked (or never was), which sends it back to its approval QR code.
 app.MapGet("/device/me", async (HttpContext http, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>

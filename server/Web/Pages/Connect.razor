@@ -1,0 +1,131 @@
+@page "/connect"
+@layout SoloLayout
+@inject Session Session
+@inject Api Api
+@inject NavigationManager Nav
+
+<PageTitle>Connect an app · Desk</PageTitle>
+
+@* Opened by an app signing in to the MCP endpoint (Claude Code, say), through /oauth/authorize, which sealed its request
+   into the address. One decision; without a request, the apps already connected as you. *@
+<div class="card">
+    <span class="mark">Desk</span>
+
+    @if (!_ready)
+    {
+        <div class="skeleton" aria-label="Loading"></div>
+    }
+    else if (_leaving)
+    {
+        <h1>@(_allowed ? $"{_view?.ClientName} is connected" : "Not connected")</h1>
+        <p class="lede">Back to the app. You can close this tab if it doesn't close itself.</p>
+    }
+    else if (_view is not null)
+    {
+        <h1>Connect @_view.ClientName?</h1>
+        <p class="lede">It will act as you, @Session.Me.Name: whatever your roles allow on Desk@(Session.Can(Permissions.Fleet) ? ", including restarting and updating screens" : ""). It stays connected until you disconnect it here.</p>
+        <dl class="facts">
+            <dt>App</dt><dd>@_view.ClientName (its own name for itself)</dd>
+            <dt>Returns to</dt><dd>@_view.ReturnsTo@(_view.OnThisComputer ? " (this computer)" : "")</dd>
+        </dl>
+        @if (!_view.OnThisComputer)
+        {
+            <p class="notice">This app runs somewhere else, not on this computer. Only connect it if you started this from it just now.</p>
+        }
+        @if (_problem is not null)
+        {
+            <p class="problem" role="alert">@_problem</p>
+        }
+        <div class="stack-tight">
+            <button class="btn primary big" @onclick="AllowAsync" disabled="@_busy" aria-busy="@(_busy ? "true" : "false")">Connect</button>
+            <button class="btn quiet" @onclick="DenyAsync" disabled="@_busy">Don't connect</button>
+        </div>
+    }
+    else
+    {
+        <h1>Connected apps</h1>
+        @if (_problem is not null)
+        {
+            <p class="problem" role="alert">@_problem</p>
+        }
+        @if (_connections.Count == 0)
+        {
+            <p class="lede">No apps are connected as you. An app such as Claude Code connects through @(Nav.BaseUri)mcp, and brings you here to say yes.</p>
+        }
+        else
+        {
+            <p class="lede">These act as you on Desk. Disconnecting one stops it at once.</p>
+            <dl class="facts">
+                @foreach (ConnectionView c in _connections)
+                {
+                    <dt>@c.ClientName</dt>
+                    <dd>
+                        Connected @When.Ago(c.CreatedAt, DateTimeOffset.UtcNow)@(c.LastUsedAt is { } used ? $", last used {When.Ago(used, DateTimeOffset.UtcNow)}" : "")
+                        <button class="btn quiet" @onclick="() => RemoveAsync(c)" disabled="@_busy">Disconnect</button>
+                    </dd>
+                }
+            </dl>
+        }
+        <a class="btn" href="">Go to Desk</a>
+    }
+</div>
+
+@code {
+    [SupplyParameterFromQuery(Name = "request")] public string? Request { get; set; }
+
+    bool _ready, _busy, _leaving, _allowed;
+    string? _problem;
+    ConnectView? _view;
+    List<ConnectionView> _connections = [];
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!await Session.RequireAsync())
+            return;
+        if (Request is { Length: > 0 } request)
+        {
+            Result<ConnectView> r = await Api.PostAsync<ConnectView>("api/connect/view", new ConnectRequest(request));
+            _view = r.Value;
+            _problem = r.Problem;
+        }
+        if (_view is null)
+            await LoadConnectionsAsync();
+        _ready = true;
+    }
+
+    async Task LoadConnectionsAsync()
+    {
+        Result<List<ConnectionView>> r = await Api.GetAsync<List<ConnectionView>>("api/connect/connections");
+        _connections = r.Value ?? [];
+        _problem ??= r.Problem;
+    }
+
+    Task AllowAsync() => AnswerAsync("api/connect/allow", allowed: true);
+
+    Task DenyAsync() => AnswerAsync("api/connect/deny", allowed: false);
+
+    async Task AnswerAsync(string path, bool allowed)
+    {
+        _busy = true;
+        _problem = null;
+        Result<ConnectAnswer> r = await Api.PostAsync<ConnectAnswer>(path, new ConnectRequest(Request!));
+        _busy = false;
+        if (r.Value is not { } answer)
+        {
+            _problem = r.Problem;
+            return;
+        }
+        _leaving = true;
+        _allowed = allowed;
+        Nav.NavigateTo(answer.Redirect, forceLoad: true);
+    }
+
+    async Task RemoveAsync(ConnectionView c)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/connect/connections/remove", new ConnectionIdRequest(c.Id));
+        _busy = false;
+        _problem = r.Problem;
+        await LoadConnectionsAsync();
+    }
+}
