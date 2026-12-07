@@ -1,0 +1,81 @@
+@page "/wiki"
+@inject Session Session
+@inject Api Api
+
+<PageTitle>Wiki · Desk</PageTitle>
+
+@* Every page, by title, with a filter. Pages that may be opened from the desk are marked: anyone holding a screen's QR
+   code can read those without signing in. *@
+<header class="band">
+    <h1>Wiki</h1>
+    <span class="sub">@(_pages is null ? "" : _pages.Count == 1 ? "1 page" : $"{_pages.Count} pages")</span>
+    <span class="spacer"></span>
+    @if (Session.Can(Permissions.WikiEdit))
+    {
+        <a class="btn primary" href="wiki/new">New page</a>
+    }
+</header>
+
+<div class="page">
+    @if (_problem is not null)
+    {
+        <p class="problem" role="alert">@_problem</p>
+    }
+    @if (_pages is null)
+    {
+        <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
+    }
+    else if (_pages.Count == 0)
+    {
+        <div class="empty">
+            <p>No pages yet. Write the guides each station needs: what to switch on, in what order, and what to do when it goes wrong. A page marked "may be opened from the desk" can be a checklist task's guide, opened from the screen's QR code.</p>
+            @if (Session.Can(Permissions.WikiEdit))
+            {
+                <a class="btn primary" href="wiki/new">Write the first page</a>
+            }
+        </div>
+    }
+    else
+    {
+        <div class="field wiki-filter">
+            <label for="wiki-filter">Find</label>
+            <input id="wiki-filter" @bind="_filter" @bind:event="oninput" placeholder="Title or address" autocomplete="off" />
+        </div>
+        <div class="rows">
+            @foreach (WikiPageSummary p in Shown())
+            {
+                <a class="row wiki-row" href="wiki/@p.Slug">
+                    <div>
+                        <div class="title">@p.Title</div>
+                        <div class="detail">/wiki/@p.Slug</div>
+                    </div>
+                    <span>
+                        @if (p.DeskLink)
+                        {
+                            <span class="tag bone" title="Opens from a screen's QR code, without signing in">Desk</span>
+                        }
+                    </span>
+                    <span class="state">@p.UpdatedBy · @When.DayAndTime(p.UpdatedAt)</span>
+                </a>
+            }
+        </div>
+    }
+</div>
+
+@code {
+    List<WikiPageSummary>? _pages;
+    string? _problem, _filter;
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!await Session.RequireAsync())
+            return;
+        Result<List<WikiPageSummary>> r = await Api.GetAsync<List<WikiPageSummary>>("api/wiki");
+        _pages = r.Value ?? [];
+        _problem = r.Problem;
+    }
+
+    IEnumerable<WikiPageSummary> Shown() => string.IsNullOrWhiteSpace(_filter)
+        ? _pages!
+        : _pages!.Where(p => p.Title.Contains(_filter.Trim(), StringComparison.OrdinalIgnoreCase) || p.Slug.Contains(_filter.Trim(), StringComparison.OrdinalIgnoreCase));
+}

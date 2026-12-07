@@ -24,7 +24,8 @@ public static class McpEndpoint
         builder.Services.AddMcpServer(o => o.ServerInfo = new() { Name = "Desk", Version = "1.0" })
             .WithHttpTransport(o => o.Stateless = true)
             .WithTools<FleetTools>()
-            .WithTools<ChecklistTools>();
+            .WithTools<ChecklistTools>()
+            .WithTools<WikiTools>();
     }
 
     public static void MapMcpEndpoint(this WebApplication app)

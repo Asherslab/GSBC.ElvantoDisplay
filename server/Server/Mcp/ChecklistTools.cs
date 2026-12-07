@@ -54,14 +54,19 @@ internal sealed class ChecklistTools(DeskDbContext db, IHttpContextAccessor http
     [Description("""
         Adds a task (no id) to a service type's template (serviceTypeId) or to one service only (serviceId), or changes one (id).
         Title: up to 40 plain ASCII characters, one row on the screen; hint: plain lines shown when it is tapped; guide: an https
-        page shown as a QR code; dueMinutes: minutes after the start (negative: before it, -30 is "by T-30"); phase: before or after.
+        page shown as a QR code; guidePage: instead, a wiki page's address (slug), one marked "may be opened from the desk"
+        (the screen shows a signed link to it); dueMinutes: minutes after the start (negative: before it, -30 is "by T-30"); phase: before or after.
         """)]
     public async Task<TaskView> SaveTask(Guid? id, string? serviceTypeId, string? serviceId, Guid stationId, string phase, string title,
-        string? hint = null, string? guide = null, int? dueMinutes = null, bool needsCheck = false)
+        string? hint = null, string? guide = null, int? dueMinutes = null, bool needsCheck = false, string? guidePage = null)
     {
         Need(Permissions.Tasks);
+        Guid? pageId = null;
+        if (!string.IsNullOrWhiteSpace(guidePage))
+            pageId = await db.WikiPages.Where(p => p.Slug == guidePage.Trim()).Select(p => (Guid?)p.Id).FirstOrDefaultAsync()
+                ?? throw new McpException("There's no wiki page at that address.");
         (TaskView? task, string? problem, _) = await Checklists.Checklists.SaveAsync(db,
-            new TaskRequest(id, serviceTypeId, serviceId, stationId, phase, title, hint, guide, dueMinutes, needsCheck));
+            new TaskRequest(id, serviceTypeId, serviceId, stationId, phase, title, hint, guide, dueMinutes, needsCheck, pageId));
         if (task is null)
             throw new McpException(problem!);
         changes.Signal();

@@ -1,0 +1,238 @@
+@page "/wiki/{Slug}"
+@page "/wiki/{Slug}/{Mode}"
+@implements IDisposable
+@inject Session Session
+@inject Api Api
+@inject NavigationManager Nav
+
+<PageTitle>@(_page?.Title ?? (IsNew ? "New page" : "Wiki")) · Desk</PageTitle>
+
+@* One wiki page: read it, or (with wiki.edit) write it with a preview beside the Markdown. /wiki/new is a new page.
+   Every save is kept, so the editor can bring back any earlier version. *@
+<header class="band">
+    <div>
+        <a class="crumb" href="wiki">Wiki</a>
+        <h1>@(Editing ? (IsNew ? "New page" : $"Editing {_page?.Title}") : _page?.Title ?? "")</h1>
+    </div>
+    <span class="spacer"></span>
+    @if (!Editing && _page is not null && CanEdit)
+    {
+        <a class="btn" href="wiki/@_page.Slug/edit">Edit</a>
+    }
+</header>
+
+<div class="page">
+    @if (_problem is not null)
+    {
+        <p class="problem" role="alert">@_problem</p>
+    }
+    @if (_loading)
+    {
+        <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
+    }
+    else if (Editing && CanEdit)
+    {
+        <div class="wiki-meta">
+            <div class="field">
+                <label for="wiki-title">Title</label>
+                <input id="wiki-title" value="@_title" @oninput="TitleChanged" maxlength="100" placeholder="Mixer: before the service" />
+            </div>
+            <div class="field">
+                <label for="wiki-slug">Address</label>
+                <input id="wiki-slug" value="@_slug" @oninput="e => { _slug = e.Value?.ToString(); _slugTouched = true; }" maxlength="60" spellcheck="false" autocomplete="off" />
+                <span class="hint">/wiki/@_slug</span>
+            </div>
+            <label class="check">
+                <input type="checkbox" @bind="_desk" />
+                <span>
+                    <b>May be opened from the desk</b>
+                    <small>A checklist task can use it as its guide, and anyone holding the screen's QR code can read it for about 12 hours without signing in. Never put passwords or stream keys here: say where they're kept.</small>
+                </span>
+            </label>
+        </div>
+
+        <div class="wiki-edit">
+            <div class="field">
+                <label for="wiki-body">Markdown</label>
+                <textarea id="wiki-body" value="@_body" @oninput="BodyChanged" spellcheck="true"
+                          placeholder="## Before the service&#10;&#10;1. Turn the desk on at the wall.&#10;2. Load scene **Sunday**."></textarea>
+                <span class="hint"># heading, **bold**, 1. numbered steps, - [ ] a tick list, [a link](https://…), | tables |</span>
+            </div>
+            <div class="field">
+                <span class="label">Preview</span>
+                <div class="wiki-body wiki-preview">@((MarkupString)_preview)</div>
+            </div>
+        </div>
+
+        <div class="actions-line">
+            <button class="btn primary" @onclick="SaveAsync" disabled="@_busy">Save</button>
+            <a class="btn quiet" href="@(IsNew ? "wiki" : $"wiki/{_page?.Slug}")">Cancel</a>
+            <span class="spacer"></span>
+            @if (!IsNew)
+            {
+                @if (_removing)
+                {
+                    <span class="muted">Remove this page and its history? Tasks using it as a guide lose it.</span>
+                    <button class="btn danger" @onclick="RemoveAsync" disabled="@_busy">Remove</button>
+                    <button class="btn quiet" @onclick="() => _removing = false">Keep</button>
+                }
+                else
+                {
+                    <button class="btn danger" @onclick="() => _removing = true">Remove page</button>
+                }
+            }
+        </div>
+
+        @if (_history is { Count: > 1 })
+        {
+            <section class="section-gap" aria-labelledby="history">
+                <h2 class="h2" id="history"><span>Earlier versions</span><span>@_history.Count</span></h2>
+                <p class="lede">Bring one back into the editor, then save it to restore it.</p>
+                <div class="rows">
+                    @foreach (WikiRevisionView r in _history)
+                    {
+                        <div class="row wiki-rev">
+                            <span>@r.By</span>
+                            <span class="muted">@When.DayAndTime(r.At)</span>
+                            <button class="btn quiet" @onclick="() => RestoreAsync(r)" disabled="@_busy">Bring back</button>
+                        </div>
+                    }
+                </div>
+            </section>
+        }
+    }
+    else if (_page is not null)
+    {
+        <div class="columns">
+            <article class="wiki-body">@((MarkupString)_page.Html)</article>
+            <aside class="stack-tight">
+                @if (_page.DeskLink)
+                {
+                    <p class="notice">Opens from the desk: a task using this page as its guide shows a QR code to it, readable without signing in.</p>
+                }
+                <p class="muted">Changed by @_page.UpdatedBy, @When.DayAndTime(_page.UpdatedAt).</p>
+            </aside>
+        </div>
+    }
+</div>
+
+@code {
+    [Parameter] public string Slug { get; set; } = "";
+
+    // "edit" (a route parameter, not read from the address, so that going from reading to editing reloads the page).
+    [Parameter] public string? Mode { get; set; }
+
+    WikiPageView? _page;
+    List<WikiRevisionView>? _history;
+    string? _problem, _title, _slug, _body;
+    string _preview = "";
+    bool _desk, _slugTouched, _busy, _removing, _loading = true;
+    CancellationTokenSource? _previewDelay;
+
+    bool IsNew => Slug == "new";
+    bool Editing => IsNew || Mode == "edit";
+    bool CanEdit => Session.Can(Permissions.WikiEdit);
+
+    protected override async Task OnParametersSetAsync()
+    {
+        if (!await Session.RequireAsync())
+            return;
+        _problem = null;
+        _removing = false;
+        _loading = true;
+        _page = null;
+        _history = null;
+        if (IsNew)
+        {
+            (_title, _slug, _body, _desk, _slugTouched, _preview) = ("", "", "", false, false, "");
+        }
+        else
+        {
+            Result<WikiPageView> r = await Api.GetAsync<WikiPageView>($"api/wiki/pages/{Uri.EscapeDataString(Slug)}");
+            _page = r.Value;
+            _problem = r.Problem;
+            if (_page is { } p)
+            {
+                (_title, _slug, _body, _desk, _slugTouched, _preview) = (p.Title, p.Slug, p.Body, p.DeskLink, true, p.Html);
+                if (Editing && CanEdit)
+                    _history = (await Api.GetAsync<List<WikiRevisionView>>($"api/wiki/pages/{Uri.EscapeDataString(Slug)}/history")).Value;
+            }
+        }
+        if (Editing && !CanEdit)
+            _problem = "Changing the wiki needs the wiki.edit permission.";
+        _loading = false;
+    }
+
+    void TitleChanged(ChangeEventArgs e)
+    {
+        _title = e.Value?.ToString();
+        if (!_slugTouched)
+            _slug = SlugFrom(_title ?? "");
+    }
+
+    // As the server makes one (Wiki.SlugFrom): lower-case letters and digits, joined by hyphens.
+    static string SlugFrom(string title)
+    {
+        string s = System.Text.RegularExpressions.Regex.Replace(title.ToLowerInvariant(), "[^a-z0-9]+", "-").Trim('-');
+        return s.Length > 60 ? s[..60].TrimEnd('-') : s;
+    }
+
+    async Task BodyChanged(ChangeEventArgs e)
+    {
+        _body = e.Value?.ToString();
+        // The preview is rendered by the server (as the page will be), a moment after typing stops.
+        _previewDelay?.Cancel();
+        CancellationTokenSource delay = _previewDelay = new();
+        try
+        {
+            await Task.Delay(400, delay.Token);
+        }
+        catch (TaskCanceledException)
+        {
+            return;
+        }
+        Result<WikiPreviewView> r = await Api.PostAsync<WikiPreviewView>("api/wiki/preview", new WikiPreviewRequest(_body ?? ""));
+        if (!delay.IsCancellationRequested && r.Value is { } v)
+            _preview = v.Html;
+    }
+
+    async Task SaveAsync()
+    {
+        _busy = true;
+        _problem = null;
+        Result<WikiPageView> r = await Api.PostAsync<WikiPageView>("api/wiki/pages",
+            new WikiPageRequest(_page?.Id, _slug ?? "", _title ?? "", _body ?? "", _desk, _page?.UpdatedAt));
+        _busy = false;
+        if (r.Value is { } saved)
+            Nav.NavigateTo($"wiki/{saved.Slug}");
+        else
+            _problem = r.Problem;
+    }
+
+    async Task RemoveAsync()
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/wiki/pages/remove", new TaskIdRequest(_page!.Id));
+        _busy = false;
+        if (r.Ok)
+            Nav.NavigateTo("wiki");
+        else
+            _problem = r.Problem;
+    }
+
+    async Task RestoreAsync(WikiRevisionView revision)
+    {
+        _busy = true;
+        Result<WikiRevisionView> r = await Api.GetAsync<WikiRevisionView>($"api/wiki/revisions/{revision.Id}");
+        _busy = false;
+        if (r.Value is not { } full)
+        {
+            _problem = r.Problem;
+            return;
+        }
+        (_title, _body) = (full.Title, full.Body ?? "");
+        await BodyChanged(new ChangeEventArgs { Value = _body });
+    }
+
+    public void Dispose() => _previewDelay?.Cancel();
+}

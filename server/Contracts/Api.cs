@@ -170,7 +170,8 @@ public static class TaskPhases
 public sealed record TaskView(
     Guid Id, Guid StationId, string Phase, int Order, string Title, string? Hint, string? Guide, int? DueMinutes, bool NeedsCheck,
     bool Extra = false, bool Skipped = false, string State = "open", DateTimeOffset? Due = null,
-    DateTimeOffset? DoneAt = null, string? DoneBy = null, DateTimeOffset? CheckedAt = null, string? CheckedBy = null, string? ReopenedBy = null);
+    DateTimeOffset? DoneAt = null, string? DoneBy = null, DateTimeOffset? CheckedAt = null, string? CheckedBy = null, string? ReopenedBy = null,
+    Guid? GuidePageId = null);
 
 public static class TaskStates
 {
@@ -195,7 +196,7 @@ public sealed record UpcomingServiceView(string Id, string Name, DateTimeOffset 
 /// <summary>A new task (no Id) or a change to one. A template's task names its ServiceTypeId; one service's extra its ServiceId.</summary>
 public sealed record TaskRequest(
     Guid? Id, string? ServiceTypeId, string? ServiceId, Guid StationId, string Phase, string Title, string? Hint, string? Guide,
-    int? DueMinutes, bool NeedsCheck);
+    int? DueMinutes, bool NeedsCheck, Guid? GuidePageId = null);
 
 public sealed record TaskIdRequest(Guid Id);
 
@@ -208,3 +209,23 @@ public sealed record TickRequest(string ServiceId, Guid TaskId, bool Done);
 
 /// <summary>The Director's answer to a done task that needs checking: checked, or reopened (sent back to the station).</summary>
 public sealed record CheckRequest(string ServiceId, Guid TaskId, bool Reopen);
+
+// --- Wiki ----------------------------------------------------------------------------------------------------------------
+
+/// <summary>A wiki page in the list. DeskLink: it may be opened from the desk (a screen's QR code, no sign-in).</summary>
+public sealed record WikiPageSummary(Guid Id, string Slug, string Title, bool DeskLink, DateTimeOffset UpdatedAt, string UpdatedBy);
+
+/// <summary>A wiki page: its Markdown, and that rendered as (safe) HTML.</summary>
+public sealed record WikiPageView(Guid Id, string Slug, string Title, string Body, string Html, bool DeskLink, DateTimeOffset UpdatedAt, string UpdatedBy);
+
+/// <summary>
+/// A new page (no Id) or a change to one. BaseUpdatedAt: the UpdatedAt the editor started from; if the page has changed
+/// since, the save is refused (409) rather than overwriting someone else's edit.
+/// </summary>
+public sealed record WikiPageRequest(Guid? Id, string Slug, string Title, string Body, bool DeskLink, DateTimeOffset? BaseUpdatedAt = null);
+
+public sealed record WikiRevisionView(Guid Id, string Title, DateTimeOffset At, string By, string? Body = null);
+
+public sealed record WikiPreviewRequest(string Body);
+
+public sealed record WikiPreviewView(string Html);

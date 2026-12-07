@@ -57,7 +57,8 @@ public static class Checklists
         Due: service is not null && t.DueMinutes is { } m ? service.Start.AddMinutes(m) : null,
         DoneAt: tick?.DoneAt, DoneBy: tick?.DoneAt is null ? null : tick.DoneBy,
         CheckedAt: tick?.CheckedAt, CheckedBy: tick?.CheckedBy,
-        ReopenedBy: tick?.DoneAt is null ? tick?.ReopenedBy : null);
+        ReopenedBy: tick?.DoneAt is null ? tick?.ReopenedBy : null,
+        GuidePageId: t.GuidePageId);
 
     /// <summary>
     /// Ticks a task done, or un-ticks it (which clears a check too). The Director ticking a flagged task themselves makes it
@@ -157,6 +158,7 @@ public static class Checklists
             ?? (title.Length == 0 ? "Give the task a title."
                 : title.Length > TitleMax ? $"Keep the title to {TitleMax} characters: it is one row on the screen. Put the rest in the hint."
                 : hint.Length > HintMax ? $"Keep the hint to {HintMax} characters."
+                : guide is not null && r.GuidePageId is not null ? "Choose a wiki page or a web address as the guide, not both."
                 : guide is not null && (!Uri.TryCreate(guide, UriKind.Absolute, out Uri? u) || u.Scheme != Uri.UriSchemeHttps || guide.Length > 300)
                     ? "The guide must be a web address starting https://."
                 : !TaskPhases.All.Contains(r.Phase) ? "Choose before or after the service."
@@ -165,6 +167,8 @@ public static class Checklists
                 : null);
         if (problem is null && !await db.Stations.AnyAsync(s => s.Id == r.StationId))
             problem = "That station no longer exists.";
+        if (problem is null && r.GuidePageId is { } page && await db.WikiPages.Where(p => p.Id == page).Select(p => (bool?)p.DeskLink).FirstOrDefaultAsync() is not true)
+            problem = "That wiki page isn't marked \"may be opened from the desk\", so the screens couldn't show it. Turn that on in the wiki first.";
         if (problem is null && r.Id is null && r.ServiceTypeId is { } type && !await db.ServiceTypes.AnyAsync(t => t.Id == type))
             problem = "Elvanto has no such service type.";
         if (problem is null && r.Id is null && r.ServiceId is { Length: 0 or > 64 })
@@ -196,6 +200,7 @@ public static class Checklists
         task.Title = title;
         task.Hint = hint;
         task.Guide = guide;
+        task.GuidePageId = request.GuidePageId;
         task.DueMinutes = request.DueMinutes;
         task.NeedsCheck = request.NeedsCheck;
         await db.SaveChangesAsync();

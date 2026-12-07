@@ -288,8 +288,11 @@ public sealed class ChecklistTask
 
     public string? Hint { get; set; }
 
-    /// <summary>A page to open on a phone (the screen shows it as a QR code): https, for now; a wiki page later.</summary>
+    /// <summary>A page to open on a phone (the screen shows it as a QR code): an https address. Or, instead, <see cref="GuidePageId"/>.</summary>
     public string? Guide { get; set; }
+
+    /// <summary>A wiki page as the guide: the screen gets a signed link to it (Wiki/WikiLinks.cs), if it may be opened from the desk.</summary>
+    public Guid? GuidePageId { get; set; }
 
     /// <summary>Minutes after the start it is due by (negative: before it); null: no due time.</summary>
     public int? DueMinutes { get; set; }
@@ -297,6 +300,51 @@ public sealed class ChecklistTask
     public bool NeedsCheck { get; set; }
 
     public DateTimeOffset CreatedAt { get; set; }
+}
+
+/// <summary>A wiki page: Markdown, by its address (<c>/wiki/{Slug}</c>).</summary>
+public sealed class WikiPage
+{
+    public Guid Id { get; set; }
+
+    /// <summary>Lower-case letters, digits and hyphens: the page's address.</summary>
+    public string Slug { get; set; } = "";
+
+    public string Title { get; set; } = "";
+
+    /// <summary>Markdown. No raw HTML: it is shown as text.</summary>
+    public string Body { get; set; } = "";
+
+    /// <summary>May be opened from the desk: a screen's QR code (a signed link, no sign-in) opens it. Off by default.</summary>
+    public bool DeskLink { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public string UpdatedBy { get; set; } = "";
+}
+
+/// <summary>A page as it was saved: one for every save, so an edit can be undone.</summary>
+public sealed class WikiRevision
+{
+    public Guid Id { get; set; }
+
+    public Guid PageId { get; set; }
+
+    public string Title { get; set; } = "";
+
+    public string Body { get; set; } = "";
+
+    public DateTimeOffset At { get; set; }
+
+    public string By { get; set; } = "";
+}
+
+/// <summary>A server secret by name, made at first use: the key that signs the desk's wiki links ("wiki-links").</summary>
+public sealed class SigningKey
+{
+    public string Name { get; set; } = "";
+
+    public byte[] Key { get; set; } = [];
 }
 
 /// <summary>A template task turned off for one service.</summary>
@@ -391,6 +439,9 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
     public DbSet<ChecklistTask> ChecklistTasks => Set<ChecklistTask>();
     public DbSet<ChecklistSkip> ChecklistSkips => Set<ChecklistSkip>();
     public DbSet<TaskTick> TaskTicks => Set<TaskTick>();
+    public DbSet<WikiPage> WikiPages => Set<WikiPage>();
+    public DbSet<WikiRevision> WikiRevisions => Set<WikiRevision>();
+    public DbSet<SigningKey> SigningKeys => Set<SigningKey>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
     protected override void OnModelCreating(ModelBuilder builder)
@@ -461,6 +512,23 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
             e.HasOne<Station>().WithMany().HasForeignKey(t => t.StationId).OnDelete(DeleteBehavior.Cascade);
             e.HasIndex(t => t.ServiceTypeId);
             e.HasIndex(t => t.ServiceId);
+            e.HasOne<WikiPage>().WithMany().HasForeignKey(t => t.GuidePageId).OnDelete(DeleteBehavior.SetNull);
+        });
+        builder.Entity<WikiPage>(e =>
+        {
+            e.ToTable("WikiPages");
+            e.HasIndex(p => p.Slug).IsUnique();
+        });
+        builder.Entity<WikiRevision>(e =>
+        {
+            e.ToTable("WikiRevisions");
+            e.HasOne<WikiPage>().WithMany().HasForeignKey(r => r.PageId).OnDelete(DeleteBehavior.Cascade);
+            e.HasIndex(r => new { r.PageId, r.At });
+        });
+        builder.Entity<SigningKey>(e =>
+        {
+            e.ToTable("SigningKeys");
+            e.HasKey(k => k.Name);
         });
         builder.Entity<ChecklistSkip>(e =>
         {

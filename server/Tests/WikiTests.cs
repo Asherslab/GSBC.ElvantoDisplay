@@ -1,0 +1,112 @@
+using System.Net;
+using System.Net.Http.Json;
+using GSBC.ElvantoDisplay.Contracts;
+using GSBC.ElvantoDisplay.Server.Wiki;
+using Microsoft.Extensions.DependencyInjection;
+
+namespace GSBC.ElvantoDisplay.Tests;
+
+/// <summary>Wiki pages through the web UI's API, their rendering, and the signed links a screen's QR code opens.</summary>
+public sealed class WikiTests(DeskFactory desk) : IClassFixture<DeskFactory>
+{
+    // An address of its own per test: the tests share one database.
+    readonly string Slug = "mixer-" + Guid.NewGuid().ToString("N")[..8];
+
+    [Fact]
+    public async Task A_page_is_written_changed_and_kept_with_its_history_and_a_stale_edit_is_refused()
+    {
+        HttpClient editor = await desk.SignedInAsync(Permissions.WikiRead, Permissions.WikiEdit);
+        WikiPageView page = await (await Post(editor, "/api/wiki/pages",
+            new WikiPageRequest(null, Slug, "Mixer:  before the service", "## Steps\n\n1. Desk **on**.\n", false))).JsonAsync<WikiPageView>();
+        Assert.Equal("Mixer: before the service", page.Title);
+        Assert.Contains("<strong>on</strong>", page.Html);
+        Assert.Contains(await (await editor.GetAsync("/api/wiki")).JsonAsync<List<WikiPageSummary>>(), p => p.Slug == Slug);
+
+        WikiPageView changed = await (await Post(editor, "/api/wiki/pages",
+            new WikiPageRequest(page.Id, Slug, page.Title, "Desk on, scene 4.", false, page.UpdatedAt))).JsonAsync<WikiPageView>();
+        Assert.Equal("Desk on, scene 4.", (await (await editor.GetAsync($"/api/wiki/pages/{Slug}")).JsonAsync<WikiPageView>()).Body);
+
+        // Saved again from the first version's screen: someone else's change would be lost, so it's refused.
+        Assert.Equal(HttpStatusCode.Conflict, (await Post(editor, "/api/wiki/pages",
+            new WikiPageRequest(page.Id, Slug, page.Title, "Old text", false, page.UpdatedAt))).StatusCode);
+        // From the current one it goes through.
+        (await Post(editor, "/api/wiki/pages", new WikiPageRequest(page.Id, Slug, page.Title, "Newer", false, changed.UpdatedAt))).EnsureSuccessStatusCode();
+
+        List<WikiRevisionView> history = await (await editor.GetAsync($"/api/wiki/pages/{Slug}/history")).JsonAsync<List<WikiRevisionView>>();
+        Assert.Equal(3, history.Count);
+        WikiRevisionView first = await (await editor.GetAsync($"/api/wiki/revisions/{history[^1].Id}")).JsonAsync<WikiRevisionView>();
+        Assert.Equal("## Steps\n\n1. Desk **on**.", first.Body);
+
+        // Another page can't take the address.
+        Assert.Equal(HttpStatusCode.Conflict, (await Post(editor, "/api/wiki/pages", new WikiPageRequest(null, Slug, "Copy", "", false))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Post(editor, "/api/wiki/pages", new WikiPageRequest(null, "Not An Address", "x", "", false))).StatusCode);
+    }
+
+    [Fact]
+    public async Task Reading_and_writing_need_their_permissions()
+    {
+        HttpClient reader = await desk.SignedInAsync(Permissions.WikiRead);
+        HttpClient nobody = await desk.SignedInAsync();
+        Assert.Equal(HttpStatusCode.OK, (await reader.GetAsync("/api/wiki")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await nobody.GetAsync("/api/wiki")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await Post(reader, "/api/wiki/pages", new WikiPageRequest(null, Slug, "Mine", "", false))).StatusCode);
+    }
+
+    [Theory]
+    [InlineData("<script>alert(1)</script>", "&lt;script&gt;")]
+    [InlineData("[click](javascript:alert(1))", "href=\"#\"")]
+    [InlineData("[click](<java\tscript:alert(1)>)", "href=\"#\"")]
+    [InlineData("[click](JaVaScRiPt:alert(1))", "href=\"#\"")]
+    [InlineData("[click](&#106;avascript:alert(1))", "href=\"#\"")]
+    [InlineData("[click][x]\n\n[x]: javascript:alert(1)", "href=\"#\"")]
+    [InlineData("<javascript:alert(1)>", "href=\"#\"")]
+    [InlineData("![x](data:image/svg+xml;base64,PHN2Zz4=)", "src=\"#\"")]
+    [InlineData("text {onclick=alert(1)}", "{onclick=alert(1)}")]
+    [InlineData("[ok](https://example.com/a)", "href=\"https://example.com/a\"")]
+    [InlineData("[ok](other-page)", "href=\"other-page\"")]
+    public void A_page_never_renders_script(string markdown, string expected)
+    {
+        string html = Wiki.Render(markdown);
+        Assert.Contains(expected, html);
+        Assert.DoesNotMatch("(href|src)=\"[^\"]*(?i:script|data):", html);
+        Assert.DoesNotContain("<script", html);
+        Assert.DoesNotContain(" onclick=", html);
+    }
+
+    [Fact]
+    public async Task A_signed_link_opens_only_a_desk_page_and_only_until_it_expires()
+    {
+        HttpClient editor = await desk.SignedInAsync(Permissions.WikiRead, Permissions.WikiEdit);
+        WikiPageView page = await (await Post(editor, "/api/wiki/pages",
+            new WikiPageRequest(null, Slug, "Mixer setup", "Load scene **Sunday**.", true))).JsonAsync<WikiPageView>();
+        WikiLinks links = desk.Services.GetRequiredService<WikiLinks>();
+        string url = await links.UrlAsync(page.Id);
+        Assert.StartsWith(DeskFactory.PublicUrl.TrimEnd('/') + "/g/", url);
+        Assert.True(url.Length < 100, url);  // a coarse QR code, easy to scan off the screen
+        string path = new Uri(url).AbsolutePath;
+
+        HttpResponseMessage open = await desk.Client().GetAsync(path);  // no sign-in
+        Assert.Equal(HttpStatusCode.OK, open.StatusCode);
+        string html = await open.Content.ReadAsStringAsync();
+        Assert.Contains("<strong>Sunday</strong>", html);
+        Assert.Equal("no-referrer", open.Headers.GetValues("Referrer-Policy").Single());
+        Assert.Contains("default-src 'none'", open.Headers.GetValues("Content-Security-Policy").Single());
+
+        // Tampered with, or for another page: refused.
+        char last = path[^1];
+        Assert.Equal(HttpStatusCode.NotFound, (await desk.Client().GetAsync(path[..^1] + (last == 'A' ? 'B' : 'A'))).StatusCode);
+        // Expired: made 19 hours ago.
+        string old = new Uri(await links.UrlAsync(page.Id, DateTimeOffset.UtcNow.AddHours(-19))).AbsolutePath;
+        Assert.Equal(HttpStatusCode.NotFound, (await desk.Client().GetAsync(old)).StatusCode);
+        // No longer open to the desk: every link to it closes.
+        (await Post(editor, "/api/wiki/pages", new WikiPageRequest(page.Id, Slug, page.Title, page.Body, false, page.UpdatedAt))).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.NotFound, (await desk.Client().GetAsync(path)).StatusCode);
+    }
+
+    static Task<HttpResponseMessage> Post(HttpClient client, string path, object body)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(body) };
+        request.Headers.Add("Origin", DeskFactory.PublicUrl);
+        return client.SendAsync(request);
+    }
+}

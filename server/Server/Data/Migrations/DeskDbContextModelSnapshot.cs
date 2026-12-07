@@ -56,6 +56,9 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.Property<string>("Guide")
                         .HasColumnType("text");
 
+                    b.Property<Guid?>("GuidePageId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("Hint")
                         .HasColumnType("text");
 
@@ -83,6 +86,8 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                         .HasColumnType("text");
 
                     b.HasKey("Id");
+
+                    b.HasIndex("GuidePageId");
 
                     b.HasIndex("ServiceId");
 
@@ -533,6 +538,20 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.ToTable("Roles", (string)null);
                 });
 
+            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.SigningKey", b =>
+                {
+                    b.Property<string>("Name")
+                        .HasColumnType("text");
+
+                    b.Property<byte[]>("Key")
+                        .IsRequired()
+                        .HasColumnType("bytea");
+
+                    b.HasKey("Name");
+
+                    b.ToTable("SigningKeys", (string)null);
+                });
+
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.Station", b =>
                 {
                     b.Property<Guid>("Id")
@@ -629,6 +648,73 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.HasKey("ServiceId", "TaskId");
 
                     b.ToTable("TaskTicks", (string)null);
+                });
+
+            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.WikiPage", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Body")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<bool>("DeskLink")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("Slug")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("UpdatedBy")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("Slug")
+                        .IsUnique();
+
+                    b.ToTable("WikiPages", (string)null);
+                });
+
+            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.WikiRevision", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("At")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Body")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("By")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("PageId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Title")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("PageId", "At");
+
+                    b.ToTable("WikiRevisions", (string)null);
                 });
 
             modelBuilder.Entity("Microsoft.AspNetCore.DataProtection.EntityFrameworkCore.DataProtectionKey", b =>
@@ -745,6 +831,11 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
 
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.ChecklistTask", b =>
                 {
+                    b.HasOne("GSBC.ElvantoDisplay.Server.Data.WikiPage", null)
+                        .WithMany()
+                        .HasForeignKey("GuidePageId")
+                        .OnDelete(DeleteBehavior.SetNull);
+
                     b.HasOne("GSBC.ElvantoDisplay.Server.Data.Station", null)
                         .WithMany()
                         .HasForeignKey("StationId")
@@ -844,6 +935,15 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                         .IsRequired();
 
                     b.Navigation("Role");
+                });
+
+            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.WikiRevision", b =>
+                {
+                    b.HasOne("GSBC.ElvantoDisplay.Server.Data.WikiPage", null)
+                        .WithMany()
+                        .HasForeignKey("PageId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("Microsoft.AspNetCore.Identity.IdentityUserClaim<System.Guid>", b =>
