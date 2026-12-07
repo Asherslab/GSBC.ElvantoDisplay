@@ -221,7 +221,12 @@ stateless; gsbc.argo's comments and README say otherwise today and change with i
    keeps one), it doesn't add a second; until a screen's channel is set on the Fleet page, the server
    uses the one the screen reports.*
 3. **Checklists:** templates by service type, per-service changes, station screens, Director overview and
-   checks.
+   checks. *Built 2026-12-07 (server, web, firmware on the branch). As built: the web edits templates and one
+   service's extras and skips (Checklists page) and ticks and checks from the Live page; a screen fetches
+   GET /device/checklist when /events' `cl` (its version) changes, ticks with POST /device/tick (queued on the
+   card while offline, sent with the time it was ticked) and the Director's screen checks with POST
+   /device/check. The Director's overview shows only outstanding tasks per station (no full list yet); undo
+   is tapping the box again. Claude (MCP) can read and edit checklists too.*
 4. **Wiki:** pages, permissions, signed links.
 5. **Later:** ChurchApp sign-in; cues tied to run sheet items (for example "start recording" under the
    Sermon item on the Livestream screen).
