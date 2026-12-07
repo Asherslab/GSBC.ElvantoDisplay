@@ -26,6 +26,7 @@
 // service until every item is marked done or two hours past its estimated end, whichever is first.
 //
 //   POST /device/code, /device/token   a screen's enrolment (Devices/DeviceFlow.cs); GET /device/me its identity
+//   POST /device/state  an approved screen's report about itself, for the fleet page (Devices/DeviceReport.cs)
 //   GET  /device/codes  {"salt", "print", "dev"}: salted SHA-256 of PRINT_PIN and DEV_PIN ("" if not set), so an
 //                    approved screen checks typed codes itself, without a ~2 s TLS handshake each time
 //   /api/...         the web UI's API (Accounts/Accounts.cs, Devices/DeviceFlow.cs); everything else is the web UI
@@ -89,6 +90,7 @@ app.UseAuthorization();
 app.MapGet("/healthz", () => "ok");
 app.MapAccounts();
 app.MapDeviceFlow();
+app.MapDeviceReport();
 
 // A screen asking who it is: 401 once its token is revoked (or never was), which sends it back to its approval QR code.
 app.MapGet("/device/me", async (HttpContext http, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>

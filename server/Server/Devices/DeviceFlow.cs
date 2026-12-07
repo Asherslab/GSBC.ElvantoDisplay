@@ -225,7 +225,9 @@ public static partial class DeviceFlow
     {
         Dictionary<Guid, string> people = await db.Users.ToDictionaryAsync(p => p.Id, p => p.DisplayName);
         return [.. (await devices.ToListAsync()).Select(d => new DeviceView(d.Id, d.Name, d.Mac, d.StationId, d.Firmware, d.ApprovedAt,
-            d.ApprovedBy is { } by && people.TryGetValue(by, out string? who) ? who : null, d.LastSeenAt, d.RevokedAt is not null))];
+            d.ApprovedBy is { } by && people.TryGetValue(by, out string? who) ? who : null, d.LastSeenAt, d.RevokedAt is not null,
+            d.State is { } s ? new ScreenStateView(s.At, s.Channel, s.Path, s.Rssi, s.Ssid, s.UptimeSec, s.Reset, s.Sd, s.SdGb,
+                s.Heap, s.HeapLowest, s.HeapLargest, s.Psram) : null))];
     }
 
     private static string? StationKindName(Station? station) => station?.Kind switch

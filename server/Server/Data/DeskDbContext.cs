@@ -114,6 +114,27 @@ public sealed class Device
     public DateTimeOffset? LastSeenAt { get; set; }
 
     public DateTimeOffset? RevokedAt { get; set; }
+
+    /// <summary>Its last report about itself (<c>POST /device/state</c>); null until it sends one. Stored as JSON.</summary>
+    public ScreenState? State { get; set; }
+}
+
+/// <summary>A screen's report about itself, as <see cref="Contracts.ScreenStateView"/> describes it.</summary>
+public sealed class ScreenState
+{
+    public DateTimeOffset At { get; set; }
+    public string? Channel { get; set; }
+    public string Path { get; set; } = "";
+    public int? Rssi { get; set; }
+    public string? Ssid { get; set; }
+    public long UptimeSec { get; set; }
+    public string? Reset { get; set; }
+    public string? Sd { get; set; }
+    public double? SdGb { get; set; }
+    public int? Heap { get; set; }
+    public int? HeapLowest { get; set; }
+    public int? HeapLargest { get; set; }
+    public int? Psram { get; set; }
 }
 
 public enum DeviceCodeStatus { Pending, Approved, Denied, Collected }
@@ -204,6 +225,7 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
             e.HasIndex(d => d.Mac).IsUnique();
             e.HasIndex(d => d.TokenHash).IsUnique();
             e.HasOne<Station>().WithMany().HasForeignKey(d => d.StationId).OnDelete(DeleteBehavior.SetNull);
+            e.OwnsOne(d => d.State, s => s.ToJson());
         });
         builder.Entity<DeviceCode>(e =>
         {
