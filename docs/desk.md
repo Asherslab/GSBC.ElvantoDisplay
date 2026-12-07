@@ -199,7 +199,11 @@ stateless; gsbc.argo's comments and README say otherwise today and change with i
    invites, permissions; `production.baptist.com.au` on the tunnel and LAN TLS; device enrolment and tokens;
    firmware TLS with LAN-first. Firmware ships *before* the server requires tokens, behind
    `REQUIRE_DEVICE_AUTH`, so no screen is stranded.
-2. **Fleet:** inventory, server-driven updates with hash check and live-window hold, remote actions.
+2. **Fleet:** inventory, server-driven updates with hash check and live-window hold, remote actions. *Built
+   2026-12-07 (README, "Fleet page" and "Updates"). As built: commands ride in /events' state line as
+   `cmds` (older firmware ignores the field); the WiFi action moves a screen to one network (the screen
+   keeps one), it doesn't add a second; until a screen's channel is set on the Fleet page, the server
+   uses the one the screen reports.*
 3. **Checklists:** templates by service type, per-service changes, station screens, Director overview and
    checks.
 4. **Wiki:** pages, permissions, signed links.

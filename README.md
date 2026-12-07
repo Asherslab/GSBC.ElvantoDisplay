@@ -95,10 +95,17 @@ It is used only when neither the card nor internal flash has a config; it never 
 ## Updates
 
 Every push to `main` builds the firmware in GitHub Actions and publishes a release (`VERSION` holds
-MAJOR.MINOR; the patch number counts up). The display checks for a release **on every boot**
-and every 6 hours, and installs it if it is newer, so rebooting it is "update now". A new version
-only confirms itself after a successful Elvanto fetch; if it never gets that far, the next reset
-rolls back to the previous version.
+MAJOR.MINOR; the patch number counts up). **The server decides what each approved screen runs.** It reads
+the releases every hour (and at once on the repository's release webhook, `POST /webhooks/github`, when
+`GITHUB_WEBHOOK_SECRET` is set), keeps the images a screen may want (the latest stable, the newest beta whose
+file matches GitHub's digest, and a held version) and serves them itself at `/firmware/<sha256>.bin`, so a
+screen talks to one host only and updates work with the internet down. A screen asks `GET /device/update`
+on boot, every 6 hours, and whenever its event stream's `fw` names a version other than its own; it
+downloads the image from the server and installs it only if its SHA-256 matches. Nothing is installed during
+a service (an hour before the start until it ends) or over a local `999.x` build unless someone asked for it
+(the Fleet page's **Update**, or the developer menu). A screen without a token, or a server too old to say,
+checks GitHub directly as before. A new version only confirms itself after a successful Elvanto fetch; if it
+never gets that far, the next reset rolls back to the previous version.
 
 The update downloads into PSRAM first, then copies to flash in about 5 s with the backlight off
 (flash writes upset the panel). Each boot tests the SD card (one 64 KB write, under a second)
@@ -106,11 +113,27 @@ before WiFi starts. A card that fails a write three times running, even after be
 re-initialised, shows a red SD card icon in the header until the display is unplugged.
 
 **Testing builds without releasing them:** push any other branch and the same workflow publishes a
-pre-release, `v<next version>-beta.<run>`. Only displays on the **Beta** channel install it. Hold
-the clock for 3 s for the developer menu (its code is the server's `DEV_PIN`), which sets a
-display's channel: **Stable** (releases from `main`; also leaves a beta build), **Beta** (the newest
-build of any kind) or **Off** (never update, for a build flashed over USB). The footer shows the
-channel when it isn't Stable.
+pre-release, `v<next version>-beta.<run>`. Only displays on the **Beta** channel install it. A screen's
+channel is set on the Fleet page (**Edit**), or in the developer menu (hold the clock for 3 s; its code is
+the server's `DEV_PIN`): **Stable** (releases from `main`; also leaves a beta build), **Beta** (the newest
+build of any kind) or **Off** (never update, for a build flashed over USB). The Fleet page's setting wins
+and is sent to the screen; without one, the server uses the screen's own. **Hold every screen on** a
+version (the Fleet page) puts the whole fleet on it, whatever their channels. The footer shows the channel
+when it isn't Stable.
+
+## Fleet page
+
+Every approved screen reports its state (`POST /device/state`) 15 s after its event stream connects and
+every 5 minutes after: firmware, channel, WiFi and signal, uptime, why it last restarted, SD card and memory.
+The server adds LAN or tunnel from how the request arrived. The Fleet page shows it, with tags for a failing
+card, a crash, hang or power dip, a weak signal, or memory that ran low.
+
+From the Fleet page: **Identify** (its name full-screen for 30 s), **Restart**, **Update** (now, even during
+a service), **WiFi** (move it to another network, with the developer menu's safe switch: kept only once the
+server answers through it, else back to the old one; the password is forgotten once the screen answers), and
+**Edit** (name, station, update channel). Each goes down the screen's event stream inside the state line
+(`"cmds"`), is acknowledged with its outcome (`POST /device/ack`), and is sent again until it is, or expires
+after 10 minutes. The page updates itself as reports and acknowledgements come in.
 
 ## Developer menu
 
