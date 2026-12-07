@@ -19,13 +19,14 @@ public static class WikiEndpoints
         read.MapGet("", async (DeskDbContext db) =>
             (await db.WikiPages.AsNoTracking().OrderBy(p => p.Section).ThenBy(p => p.Title).ToListAsync()).Select(Wiki.Summary).ToList());
 
+        // By its address, or an old one: the page's Slug then says where it lives now.
         read.MapGet("/pages/{slug}", async (string slug, DeskDbContext db) =>
-            await db.WikiPages.AsNoTracking().FirstOrDefaultAsync(p => p.Slug == slug) is { } page
+            await Wiki.FindAsync(db, slug) is { } page
                 ? Results.Ok(Wiki.View(page))
                 : Results.Json(new Problem("There's no page at that address."), statusCode: StatusCodes.Status404NotFound));
 
         read.MapGet("/pages/{slug}/history", async (string slug, DeskDbContext db) =>
-            await db.WikiPages.AsNoTracking().FirstOrDefaultAsync(p => p.Slug == slug) is { } page
+            await Wiki.FindAsync(db, slug) is { } page
                 ? Results.Ok(await db.WikiRevisions.AsNoTracking().Where(r => r.PageId == page.Id).OrderByDescending(r => r.At).Take(50)
                     .Select(r => new WikiRevisionView(r.Id, r.Title, r.At, r.By, null)).ToListAsync())
                 : Results.NotFound());
@@ -111,6 +112,9 @@ public static class WikiEndpoints
             Dictionary<string, string> open = [];
             foreach (WikiPage other in await db.WikiPages.AsNoTracking().Where(p => p.DeskLink).ToListAsync())
                 open[other.Slug] = await links.UrlAsync(other.Id);
+            foreach (WikiOldSlug old in await db.WikiOldSlugs.AsNoTracking().ToListAsync())
+                if (await db.WikiPages.AsNoTracking().AnyAsync(p => p.Id == old.PageId && p.DeskLink))
+                    open.TryAdd(old.Slug, await links.UrlAsync(old.PageId));
             Wiki.Links pageLinks = new(null, slug => open.GetValueOrDefault(slug), file => $"/g/{token}/files/{file}");
             return Results.Content(Page(page.Title,
                 $"<h1>{title}</h1>{Wiki.Render(page.Body, pageLinks)}<footer>Opened from the desk. Updated {page.UpdatedAt:d MMM yyyy} by {WebUtility.HtmlEncode(page.UpdatedBy)}.</footer>"),

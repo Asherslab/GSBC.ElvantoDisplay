@@ -24,7 +24,7 @@ internal sealed class WikiTools(DeskDbContext db, IHttpContextAccessor http, Cha
     public async Task<object> Page(string slug)
     {
         Need(Permissions.WikiRead);
-        WikiPage page = await db.WikiPages.AsNoTracking().FirstOrDefaultAsync(p => p.Slug == slug)
+        WikiPage page = await Wiki.Wiki.FindAsync(db, slug)
             ?? throw new McpException("There's no page at that address.");
         return new { page.Id, page.Slug, page.Title, page.Section, page.Body, page.DeskLink, page.UpdatedAt, page.UpdatedBy };
     }

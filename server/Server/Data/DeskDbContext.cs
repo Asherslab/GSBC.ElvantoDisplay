@@ -346,6 +346,14 @@ public sealed class WikiFile
     public string CreatedBy { get; set; } = "";
 }
 
+/// <summary>An address a page used to have: links and bookmarks to it still reach the page after it's renamed.</summary>
+public sealed class WikiOldSlug
+{
+    public string Slug { get; set; } = "";
+
+    public Guid PageId { get; set; }
+}
+
 /// <summary>A page as it was saved: one for every save, so an edit can be undone.</summary>
 public sealed class WikiRevision
 {
@@ -465,6 +473,7 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
     public DbSet<WikiPage> WikiPages => Set<WikiPage>();
     public DbSet<WikiRevision> WikiRevisions => Set<WikiRevision>();
     public DbSet<WikiFile> WikiFiles => Set<WikiFile>();
+    public DbSet<WikiOldSlug> WikiOldSlugs => Set<WikiOldSlug>();
     public DbSet<SigningKey> SigningKeys => Set<SigningKey>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
@@ -544,6 +553,12 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
             e.HasIndex(p => p.Slug).IsUnique();
         });
         builder.Entity<WikiFile>(e => e.ToTable("WikiFiles"));
+        builder.Entity<WikiOldSlug>(e =>
+        {
+            e.ToTable("WikiOldSlugs");
+            e.HasKey(o => o.Slug);
+            e.HasOne<WikiPage>().WithMany().HasForeignKey(o => o.PageId).OnDelete(DeleteBehavior.Cascade);
+        });
         builder.Entity<WikiRevision>(e =>
         {
             e.ToTable("WikiRevisions");

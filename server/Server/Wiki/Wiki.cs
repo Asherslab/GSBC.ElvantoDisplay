@@ -106,6 +106,11 @@ public static partial class Wiki
         return s.Length > SlugMax ? s[..SlugMax].TrimEnd('-') : s;
     }
 
+    /// <summary>The page at an address, or at one it had before it was renamed.</summary>
+    public static async Task<WikiPage?> FindAsync(DeskDbContext db, string slug) =>
+        await db.WikiPages.AsNoTracking().FirstOrDefaultAsync(p => p.Slug == slug)
+        ?? await (from o in db.WikiOldSlugs join p in db.WikiPages on o.PageId equals p.Id where o.Slug == slug select p).AsNoTracking().FirstOrDefaultAsync();
+
     public static WikiPageView View(WikiPage p) =>
         new(p.Id, p.Slug, p.Title, p.Body, Render(p.Body, new Links(p.Slug)), p.DeskLink, p.UpdatedAt, p.UpdatedBy, p.Section);
 
@@ -147,6 +152,10 @@ public static partial class Wiki
         DateTimeOffset now = DateTimeOffset.UtcNow;
         now = new DateTimeOffset(now.Ticks - now.Ticks % 10, TimeSpan.Zero);
         page ??= db.WikiPages.Add(new WikiPage { Id = Guid.CreateVersion7() }).Entity;
+        // Renamed: the old address keeps leading here. The new one is this page's now, whoever had it before.
+        if (page.Slug.Length > 0 && page.Slug != slug && await db.WikiOldSlugs.FindAsync(page.Slug) is null)
+            db.WikiOldSlugs.Add(new WikiOldSlug { Slug = page.Slug, PageId = page.Id });
+        await db.WikiOldSlugs.Where(o => o.Slug == slug).ExecuteDeleteAsync();
         page.Slug = slug;
         page.Title = title;
         page.Section = section;
