@@ -312,6 +312,9 @@ public sealed class WikiPage
 
     public string Title { get; set; } = "";
 
+    /// <summary>The section the wiki's list files it under ("Mixer", "Livestream"); "" for none.</summary>
+    public string Section { get; set; } = "";
+
     /// <summary>Markdown. No raw HTML: it is shown as text.</summary>
     public string Body { get; set; } = "";
 
@@ -321,6 +324,26 @@ public sealed class WikiPage
     public DateTimeOffset UpdatedAt { get; set; }
 
     public string UpdatedBy { get; set; } = "";
+}
+
+/// <summary>
+/// A picture uploaded for the wiki (PNG, JPEG, GIF or WebP; never SVG, which can carry script). Served at
+/// /wiki-files/{Id}/{Name} to readers, and to a page opened from the desk only if that page shows it.
+/// </summary>
+public sealed class WikiFile
+{
+    /// <summary>Random (not time-ordered), as it appears in pages' Markdown.</summary>
+    public Guid Id { get; set; }
+
+    public string Name { get; set; } = "";
+
+    public string ContentType { get; set; } = "";
+
+    public byte[] Bytes { get; set; } = [];
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public string CreatedBy { get; set; } = "";
 }
 
 /// <summary>A page as it was saved: one for every save, so an edit can be undone.</summary>
@@ -441,6 +464,7 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
     public DbSet<TaskTick> TaskTicks => Set<TaskTick>();
     public DbSet<WikiPage> WikiPages => Set<WikiPage>();
     public DbSet<WikiRevision> WikiRevisions => Set<WikiRevision>();
+    public DbSet<WikiFile> WikiFiles => Set<WikiFile>();
     public DbSet<SigningKey> SigningKeys => Set<SigningKey>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
@@ -519,6 +543,7 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
             e.ToTable("WikiPages");
             e.HasIndex(p => p.Slug).IsUnique();
         });
+        builder.Entity<WikiFile>(e => e.ToTable("WikiFiles"));
         builder.Entity<WikiRevision>(e =>
         {
             e.ToTable("WikiRevisions");

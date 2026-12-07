@@ -63,7 +63,7 @@ public sealed class WikiTests(DeskFactory desk) : IClassFixture<DeskFactory>
     [InlineData("![x](data:image/svg+xml;base64,PHN2Zz4=)", "src=\"#\"")]
     [InlineData("text {onclick=alert(1)}", "{onclick=alert(1)}")]
     [InlineData("[ok](https://example.com/a)", "href=\"https://example.com/a\"")]
-    [InlineData("[ok](other-page)", "href=\"other-page\"")]
+    [InlineData("[ok](other-page)", "href=\"/wiki/other-page\"")]
     public void A_page_never_renders_script(string markdown, string expected)
     {
         string html = Wiki.Render(markdown);
@@ -101,6 +101,70 @@ public sealed class WikiTests(DeskFactory desk) : IClassFixture<DeskFactory>
         // No longer open to the desk: every link to it closes.
         (await Post(editor, "/api/wiki/pages", new WikiPageRequest(page.Id, Slug, page.Title, page.Body, false, page.UpdatedAt))).EnsureSuccessStatusCode();
         Assert.Equal(HttpStatusCode.NotFound, (await desk.Client().GetAsync(path)).StatusCode);
+    }
+
+    [Theory]
+    [InlineData("[Scenes](mixer-scenes)", "href=\"/wiki/mixer-scenes\"")]
+    [InlineData("[Sunday](mixer-scenes#sunday)", "href=\"/wiki/mixer-scenes#sunday\"")]
+    [InlineData("[Scenes](/wiki/mixer-scenes)", "href=\"/wiki/mixer-scenes\"")]
+    [InlineData("[Below](#steps)", "href=\"/wiki/this-page#steps\"")]
+    [InlineData("[Manual](manual.pdf)", "href=\"manual.pdf\"")]
+    public void A_link_to_another_page_is_its_address(string markdown, string expected) =>
+        Assert.Contains(expected, Wiki.Render(markdown, new Wiki.Links("this-page")));
+
+    [Fact]
+    public async Task Pages_are_filed_by_section()
+    {
+        HttpClient editor = await desk.SignedInAsync(Permissions.WikiRead, Permissions.WikiEdit);
+        WikiPageView page = await (await Post(editor, "/api/wiki/pages",
+            new WikiPageRequest(null, Slug, "Scenes", "", false, null, "  Mixer   desk "))).JsonAsync<WikiPageView>();
+        Assert.Equal("Mixer desk", page.Section);
+        Assert.Equal("Mixer desk", (await (await editor.GetAsync("/api/wiki")).JsonAsync<List<WikiPageSummary>>()).Single(p => p.Slug == Slug).Section);
+    }
+
+    // The smallest PNG: one transparent pixel.
+    static readonly byte[] Png = Convert.FromBase64String("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==");
+
+    [Fact]
+    public async Task A_picture_is_shown_to_readers_and_on_a_desk_page_only_if_that_page_shows_it()
+    {
+        HttpClient editor = await desk.SignedInAsync(Permissions.WikiRead, Permissions.WikiEdit);
+        WikiFileView file = await (await Upload(editor, Png, "Desk Layout.png")).JsonAsync<WikiFileView>();
+        Assert.Equal($"/wiki-files/{file.Id}/desk-layout.png", file.Url);
+        Assert.Equal($"![desk layout]({file.Url})", file.Markdown);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Upload(editor, "<svg onload=alert(1)>"u8.ToArray(), "x.png")).StatusCode);
+
+        HttpResponseMessage got = await editor.GetAsync(file.Url);
+        Assert.Equal((HttpStatusCode.OK, "image/png"), (got.StatusCode, got.Content.Headers.ContentType?.MediaType));
+        Assert.Equal(Png, await got.Content.ReadAsByteArrayAsync());
+        Assert.Contains("private", got.Headers.CacheControl!.ToString());
+        Assert.NotEqual(HttpStatusCode.OK, (await desk.Client().GetAsync(file.Url)).StatusCode);
+
+        // A desk page that shows it, linking another desk page and a page that isn't open to the desk.
+        string other = Slug + "-other", closed = Slug + "-closed";
+        await Post(editor, "/api/wiki/pages", new WikiPageRequest(null, other, "Other", "x", true));
+        await Post(editor, "/api/wiki/pages", new WikiPageRequest(null, closed, "Closed", "x", false));
+        WikiPageView page = await (await Post(editor, "/api/wiki/pages", new WikiPageRequest(null, Slug, "Layout",
+            $"{file.Markdown}\n\n[Other]({other}) and [Closed]({closed})", true))).JsonAsync<WikiPageView>();
+        WikiLinks links = desk.Services.GetRequiredService<WikiLinks>();
+        string path = new Uri(await links.UrlAsync(page.Id)).AbsolutePath;
+        string html = await desk.Client().GetStringAsync(path);
+        Assert.Contains($"src=\"{path}/files/{file.Id}\"", html);
+        Assert.Contains("href=\"" + await links.UrlAsync((await (await editor.GetAsync($"/api/wiki/pages/{other}")).JsonAsync<WikiPageView>()).Id) + "\"", html);
+        Assert.Contains($"href=\"/wiki/{closed}\"", html);
+        Assert.Equal(HttpStatusCode.OK, (await desk.Client().GetAsync($"{path}/files/{file.Id}")).StatusCode);
+
+        // Another picture, not on that page: not through its link.
+        WikiFileView elsewhere = await (await Upload(editor, Png, "other.png")).JsonAsync<WikiFileView>();
+        Assert.Equal(HttpStatusCode.NotFound, (await desk.Client().GetAsync($"{path}/files/{elsewhere.Id}")).StatusCode);
+    }
+
+    static Task<HttpResponseMessage> Upload(HttpClient client, byte[] bytes, string name)
+    {
+        var content = new MultipartFormDataContent { { new ByteArrayContent(bytes), "file", name } };
+        var request = new HttpRequestMessage(HttpMethod.Post, "/api/wiki/files") { Content = content };
+        request.Headers.Add("Origin", DeskFactory.PublicUrl);
+        return client.SendAsync(request);
     }
 
     static Task<HttpResponseMessage> Post(HttpClient client, string path, object body)

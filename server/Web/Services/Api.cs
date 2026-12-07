@@ -32,6 +32,15 @@ public sealed class Api(HttpClient http)
         return new Result<bool>(r.Ok, r.Problem, r.Status);
     }
 
+    /// <summary>Uploads one file as multipart form data, in the field "file".</summary>
+    public Task<Result<T>> PostFileAsync<T>(string path, Stream stream, string name, string contentType) => Send<T>(() =>
+    {
+        var part = new StreamContent(stream);
+        part.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue(contentType);
+        var content = new MultipartFormDataContent { { part, "file", name } };
+        return http.PostAsync(path, content);
+    });
+
     /// <summary>A POST whose answer is raw JSON text (WebAuthn options), passed to the browser untouched.</summary>
     public async Task<Result<string>> PostForTextAsync(string path, object body)
     {

@@ -17,6 +17,14 @@ public static partial class Wiki
     public const int TitleMax = 100;
     public const int SlugMax = 60;
     public const int BodyMax = 100_000;
+    public const int SectionMax = 40;
+
+    /// <summary>
+    /// Where a rendered page's links go. Slug: the page itself, for "#heading" links (the web UI's base address is the
+    /// site's root, so a bare "#heading" would leave the page). Page: another page's address by its slug (null: /wiki/{slug});
+    /// File: an uploaded picture's address (null: /wiki-files/{id}).
+    /// </summary>
+    public sealed record Links(string? Slug = null, Func<string, string?>? Page = null, Func<Guid, string>? File = null);
 
     // No raw HTML (shown as text), and only extensions that can't add attributes: Markdig's generic attributes
     // ({onclick=...}), part of its "advanced" set, would let a page run script.
@@ -32,13 +40,15 @@ public static partial class Wiki
 
     static readonly string[] SafeSchemes = ["http", "https", "mailto", "tel"];
 
-    /// <summary>A page's Markdown as HTML that is safe to show: no raw HTML, no script links.</summary>
-    public static string Render(string markdown)
+    /// <summary>
+    /// A page's Markdown as HTML that is safe to show: no raw HTML, no script links. A link to another page is its address
+    /// ("mixer-setup", "mixer-setup#scenes" or "/wiki/mixer-setup"); a picture uploaded for the wiki is /wiki-files/{id}.
+    /// </summary>
+    public static string Render(string markdown, Links? links = null)
     {
         MarkdownDocument doc = Markdown.Parse(markdown, Pipeline);
         foreach (LinkInline link in doc.Descendants<LinkInline>())
-            if (!SafeUrl(link.Url, link.IsImage))
-                link.Url = "#";
+            link.Url = SafeUrl(link.Url, link.IsImage) ? Address(link.Url, links) : "#";
         foreach (AutolinkInline link in doc.Descendants<AutolinkInline>())
             if (!SafeUrl(link.Url, false))
                 link.Url = "#";
@@ -66,6 +76,29 @@ public static partial class Wiki
     [GeneratedRegex("^[a-z0-9]+(-[a-z0-9]+)*$")]
     private static partial Regex SlugPattern();
 
+    [GeneratedRegex("^(/wiki/)?([a-z0-9]+(?:-[a-z0-9]+)*)(#[^\\s]*)?$")]
+    private static partial Regex PageLink();
+
+    [GeneratedRegex("^/wiki-files/([0-9a-fA-F-]{36})(/[^?#]*)?$")]
+    private static partial Regex FileLink();
+
+    /// <summary>The address a page's link or picture really goes to (see <see cref="Links"/>).</summary>
+    static string? Address(string? url, Links? links)
+    {
+        if (string.IsNullOrEmpty(url))
+            return url;
+        if (url[0] == '#')
+            return links?.Slug is { } self ? $"/wiki/{self}{url}" : url;
+        if (FileLink().Match(url) is { Success: true } file && Guid.TryParse(file.Groups[1].Value, out Guid id))
+            return links?.File?.Invoke(id) ?? url;
+        if (PageLink().Match(url) is { Success: true } page)
+        {
+            string slug = page.Groups[2].Value;
+            return (links?.Page?.Invoke(slug) ?? $"/wiki/{slug}") + page.Groups[3].Value;
+        }
+        return url;
+    }
+
     /// <summary>A suggested address from a title: "Mixer: before the service" is "mixer-before-the-service".</summary>
     public static string SlugFrom(string title)
     {
@@ -73,9 +106,10 @@ public static partial class Wiki
         return s.Length > SlugMax ? s[..SlugMax].TrimEnd('-') : s;
     }
 
-    public static WikiPageView View(WikiPage p) => new(p.Id, p.Slug, p.Title, p.Body, Render(p.Body), p.DeskLink, p.UpdatedAt, p.UpdatedBy);
+    public static WikiPageView View(WikiPage p) =>
+        new(p.Id, p.Slug, p.Title, p.Body, Render(p.Body, new Links(p.Slug)), p.DeskLink, p.UpdatedAt, p.UpdatedBy, p.Section);
 
-    public static WikiPageSummary Summary(WikiPage p) => new(p.Id, p.Slug, p.Title, p.DeskLink, p.UpdatedAt, p.UpdatedBy);
+    public static WikiPageSummary Summary(WikiPage p) => new(p.Id, p.Slug, p.Title, p.DeskLink, p.UpdatedAt, p.UpdatedBy, p.Section);
 
     /// <summary>Adds a page (no Id) or changes one: the saved page, or the problem and its HTTP status.</summary>
     public static async Task<(WikiPageView? Page, string? Problem, int Status)> SaveAsync(DeskDbContext db, WikiPageRequest r, string who)
@@ -83,6 +117,7 @@ public static partial class Wiki
         string title = string.Join(' ', (r.Title ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         string slug = (r.Slug ?? "").Trim().ToLowerInvariant();
         string body = (r.Body ?? "").Replace("\r\n", "\n").TrimEnd();
+        string section = string.Join(' ', (r.Section ?? "").Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         string? problem =
             title.Length == 0 ? "Give the page a title."
             : title.Length > TitleMax ? $"Keep the title to {TitleMax} characters."
@@ -90,6 +125,7 @@ public static partial class Wiki
             : slug.Length > SlugMax || !SlugPattern().IsMatch(slug) ? "The address is lower-case letters, digits and hyphens, such as mixer-setup."
             : slug == "new" ? "\"new\" is taken by the new page form. Choose another address."
             : body.Length > BodyMax ? $"Keep the page to {BodyMax / 1000}k characters."
+            : section.Length > SectionMax ? $"Keep the section's name to {SectionMax} characters."
             : null;
         if (problem is not null)
             return (null, problem, StatusCodes.Status400BadRequest);
@@ -113,6 +149,7 @@ public static partial class Wiki
         page ??= db.WikiPages.Add(new WikiPage { Id = Guid.CreateVersion7() }).Entity;
         page.Slug = slug;
         page.Title = title;
+        page.Section = section;
         page.Body = body;
         page.DeskLink = r.DeskLink;
         page.UpdatedAt = now;

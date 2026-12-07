@@ -370,7 +370,8 @@ span.tick { cursor: default; }
 .wiki-row:hover { background: var(--raised); }
 .wiki-rev { grid-template-columns: minmax(0, 1fr) auto auto; }
 .wiki-meta { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px 24px; margin-bottom: 24px; }
-.wiki-meta .check { grid-column: 1 / -1; }
+/* Beside the Section box: its first line level with the box (under a field's label). */
+.wiki-meta .check { padding-top: 37px; }
 .check { display: flex; gap: 12px; align-items: flex-start; cursor: pointer; max-width: 80ch; }
 .check input {
   appearance: none; width: 20px; height: 20px; margin: 1px 0 0; flex: none; cursor: pointer;
@@ -408,7 +409,8 @@ span.tick { cursor: default; }
 }
 .wiki-body input[type="checkbox"]:checked { background: var(--bone); border-color: var(--bone); }
 .wiki-body input[type="checkbox"]:checked::after { content: ""; position: absolute; left: 3px; top: 3px; width: 8px; height: 4px; border: solid var(--ground); border-width: 0 0 2px 2px; transform: rotate(-45deg); }
-.wiki-body a { color: var(--bone); text-underline-offset: 3px; }
+.wiki-body a { color: var(--bone); text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 3px; }
+.wiki-body a:hover { text-decoration-color: var(--bone); }
 .wiki-body code { font-family: ui-monospace, Menlo, monospace; font-size: 0.9em; background: var(--raised-2, #22252c); padding: 1px 5px; }
 .wiki-body pre { background: var(--lead); padding: 12px 14px; overflow-x: auto; }
 .wiki-body pre code { background: none; padding: 0; }
@@ -421,5 +423,23 @@ span.tick { cursor: default; }
 
 @media (max-width: 900px) {
   .wiki-meta, .wiki-edit { grid-template-columns: minmax(0, 1fr); }
+  .wiki-meta .check { padding-top: 0; }
   .wiki-edit textarea, .wiki-body.wiki-preview { min-height: 320px; }
 }
+
+/* Wiki: sections, the editor's tools, and a page's section beside it. */
+.wiki-section + .wiki-section { margin-top: 36px; }
+.wiki-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.wiki-tools select { width: auto; min-width: 200px; }
+.wiki-tools .hint { flex-basis: 100%; }
+.btn input[type="file"] { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+label.btn { position: relative; cursor: pointer; }
+label.btn.busy { opacity: 0.6; cursor: progress; }
+label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
+.wiki-siblings { display: grid; gap: 2px; margin-bottom: 12px; }
+.wiki-siblings a { color: var(--muted); text-decoration: none; padding: 6px 0 6px 12px; border-left: 2px solid var(--rule); }
+.wiki-siblings a:hover { color: var(--bone); }
+.wiki-siblings a[aria-current="page"] { color: var(--bone); font-weight: 700; border-left-color: var(--bone); }
+/* A button that is a <label> (the picture upload) inside a field: a button, not the field's caps label. */
+.field label.btn { font-size: 0.875rem; font-weight: 700; letter-spacing: normal; text-transform: none; color: var(--bone); }
+.wiki-tools .btn { min-height: 44px; }
