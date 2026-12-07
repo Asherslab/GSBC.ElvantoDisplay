@@ -17,6 +17,7 @@ namespace GSBC.ElvantoDisplay.Tests;
 public sealed class DeskFactory : WebApplicationFactory<Program>, IAsyncLifetime
 {
     public const string PublicUrl = "https://desk.test";
+    public const string PrintPin = "4821";
 
     readonly PostgreSqlContainer _db = new PostgreSqlBuilder().WithImage("postgres:17-alpine").Build();
 
@@ -38,6 +39,7 @@ public sealed class DeskFactory : WebApplicationFactory<Program>, IAsyncLifetime
         builder.UseStaticWebAssets();   // the web UI (Web) as the build left it, as in Development
         builder.UseSetting("PUBLIC_URL", PublicUrl);
         builder.UseSetting("ELVANTO_KEY", "test");
+        builder.UseSetting("PRINT_PIN", PrintPin);
         builder.UseSetting("ConnectionStrings:desk", _db.GetConnectionString());
         builder.ConfigureServices(s => s.AddTransient<IStartupFilter, SignInRoute>());
     }
