@@ -277,6 +277,7 @@ static volatile bool sdBad = false;
 static RTC_NOINIT_ATTR uint32_t sdBadMark;
 static const uint32_t SD_BAD_MAGIC = 0x5DBAD5DB;
 static void markSdBad() { sdBad = true; sdBadMark = SD_BAD_MAGIC; }
+static float sdGb = 0;  // the card's size, for the fleet page
 
 static const uint32_t SD_HZ = 20000000;
 
@@ -286,6 +287,7 @@ static void initStorage() {
   if (SD.begin(10, SPI, SD_HZ)) {
     store = &SD;
     storeIsSd = true;
+    sdGb = SD.cardSize() / 1e9;
   } else if (haveFlashFs) {
     store = &LittleFS;
   }
@@ -1093,6 +1095,53 @@ static bool postSwipe() {
   return ok;
 }
 
+// This screen's state, for the server's fleet page (POST /device/state): sent STATE_FIRST_MS after the events stream
+// connects and every STATE_MS after. Not at once: at boot the fetch task's requests follow the stream's, and a third
+// TLS connection beside two open ones runs out of memory. A report that couldn't connect, or met a server error, is
+// tried again in STATE_RETRY_MS; any other answer (a server too old to take reports: 404) waits STATE_MS. Only an
+// approved screen's report is kept, so one without a token sends nothing (a 401 would start an enrolment of its own).
+// The server works out LAN or tunnel itself.
+static const uint32_t STATE_FIRST_MS = 15000, STATE_RETRY_MS = 30000, STATE_MS = 5 * 60000UL;
+
+static const char *resetCode() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power-on";
+    case ESP_RST_SW: return "software";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_EXT: return "external";
+    default: return "other";
+  }
+}
+
+// Returns false if it is worth trying again soon.
+static bool postState() {
+  if (!currentToken().length()) return true;
+  JsonDocument r;
+  r["firmware"] = *FW_VERSION ? FW_VERSION : "local build";
+  r["channel"] = conf.channel;
+  r["rssi"] = WiFi.RSSI();
+  r["ssid"] = WiFi.SSID();
+  r["uptime"] = (uint32_t)(esp_timer_get_time() / 1000000);
+  r["reset"] = resetCode();
+  r["sd"] = storeIsSd ? (sdBad ? "failing" : "ok") : "none";
+  if (storeIsSd) r["sd_gb"] = sdGb;
+  // Measured before this request's own handshake, so it shows what the screen runs with.
+  r["heap"] = ESP.getFreeHeap();
+  r["heap_lowest"] = ESP.getMinFreeHeap();
+  r["heap_largest"] = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+  r["psram"] = ESP.getFreePsram();
+  String body;
+  serializeJson(r, body);
+  WiFiClientSecure c;
+  int code = 0;
+  serverRequest(c, "POST", "/device/state", body, code);
+  c.stop();
+  if (code != 204) Serial.printf("state: report failed (%d)\n", code);
+  return code > 0 && code < 500;
+}
+
 static void handleEvent(const String &line) {
   if (!line.startsWith("data:")) return;  // pings (": ping") and anything else
   JsonDocument d;
@@ -1135,7 +1184,7 @@ static void eventsTask(void *) {
     retryMs = 1000;
     Serial.printf("events: connected%s (heap %u, largest %u)\n", chunked ? ", chunked" : "", ESP.getFreeHeap(),
                   heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-    uint32_t heard = millis(), postFailedMs = 0;
+    uint32_t heard = millis(), postFailedMs = 0, stateAt = millis(), stateWait = STATE_FIRST_MS;
     String line, size;
     long chunkLeft = chunked ? -1 : LONG_MAX;  // -1: reading a chunk's size line; -2: the CRLF after a chunk
     while (c.connected() || c.available()) {
@@ -1156,6 +1205,10 @@ static void eventsTask(void *) {
         if (chunked && --chunkLeft == 0) chunkLeft = -2;
         if (ch == '\n') { handleEvent(line); line = ""; }
         else if (ch != '\r' && line.length() < 2048) line += (char)ch;
+      }
+      if (millis() - stateAt > stateWait) {
+        stateWait = postState() ? STATE_MS : STATE_RETRY_MS;
+        stateAt = millis();
       }
       if (millis() - heard > STALE_MS) { Serial.println("events: nothing heard, reconnecting"); break; }
       ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));  // a swipe wakes it at once
