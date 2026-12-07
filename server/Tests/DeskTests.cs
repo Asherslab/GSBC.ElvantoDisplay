@@ -171,6 +171,34 @@ public sealed class DeskTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.Equal(HttpStatusCode.BadRequest, r.StatusCode);
     }
 
+    [Fact]
+    public async Task A_screen_reports_its_state_to_the_fleet_page()
+    {
+        HttpClient admin = await desk.SignedInAsync(Fleet);
+        string token = await EnrolAndApprove(admin, "aa:bb:cc:00:00:04", "Report screen");
+
+        var report = new
+        {
+            firmware = "1.5.0-beta.2", channel = "beta", rssi = -63, ssid = "GSBC", uptime = 93784, reset = "brownout",
+            sd = "ok", sd_gb = 31.9, heap = 41000, heap_lowest = 12000, heap_largest = 36000, psram = 7_000_000,
+        };
+        var viaTunnel = new HttpRequestMessage(HttpMethod.Post, "/device/state") { Content = JsonContent.Create(report) };
+        viaTunnel.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        viaTunnel.Headers.Add("CF-Connecting-IP", "203.0.113.9");
+        Assert.Equal(HttpStatusCode.NoContent, (await desk.Client().SendAsync(viaTunnel)).StatusCode);
+
+        FleetView fleet = await (await admin.GetAsync("/api/fleet")).JsonAsync<FleetView>();
+        DeviceView device = Assert.Single(fleet.Devices, d => d.Mac == "AA:BB:CC:00:00:04");
+        Assert.Equal("1.5.0-beta.2", device.Firmware);
+        ScreenStateView state = device.State!;
+        Assert.Equal("tunnel", state.Path);   // what the server saw, not what the screen says
+        Assert.Equal(("beta", -63, "GSBC", 93784L, "brownout", "ok", 31.9), (state.Channel, state.Rssi, state.Ssid, state.UptimeSec, state.Reset, state.Sd, state.SdGb));
+        Assert.Equal((41000, 12000, 36000), (state.Heap, state.HeapLowest, state.HeapLargest));
+
+        // Without a token, from the LAN or not: no report.
+        Assert.Equal(HttpStatusCode.Unauthorized, (await desk.Client().PostAsJsonAsync("/device/state", report)).StatusCode);
+    }
+
     // --- Helpers ---------------------------------------------------------------------------------------------------------
 
     static async Task<JsonElement> Enrol(HttpClient screen, string mac) =>

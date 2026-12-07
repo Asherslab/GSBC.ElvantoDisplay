@@ -43,10 +43,21 @@ public enum StationKind { Checklist, Overview }
 
 public sealed record StationView(Guid Id, string Name, StationKind Kind, int Order, string Colour);
 
-/// <summary>A screen as the fleet page lists it. <c>StationId</c> null: schedule only.</summary>
+/// <summary>A screen as the fleet page lists it. <c>StationId</c> null: schedule only. <c>State</c>: its last report, if any.</summary>
 public sealed record DeviceView(
     Guid Id, string Name, string Mac, Guid? StationId, string? Firmware,
-    DateTimeOffset ApprovedAt, string? ApprovedBy, DateTimeOffset? LastSeenAt, bool Revoked);
+    DateTimeOffset ApprovedAt, string? ApprovedBy, DateTimeOffset? LastSeenAt, bool Revoked, ScreenStateView? State = null);
+
+/// <summary>
+/// What a screen last said about itself (it reports when its event stream connects and every few minutes after).
+/// Path: lan | tunnel, as the server saw the request arrive. Reset: why it last restarted (power-on, software, panic,
+/// watchdog, brownout, external, other). Sd: ok | failing | none (running from internal flash). Memory in bytes:
+/// Heap is free internal RAM now, HeapLowest the least since boot, HeapLargest the biggest block (a TLS handshake needs
+/// about 40 KB).
+/// </summary>
+public sealed record ScreenStateView(
+    DateTimeOffset At, string? Channel, string Path, int? Rssi, string? Ssid, long UptimeSec, string? Reset,
+    string? Sd, double? SdGb, int? Heap, int? HeapLowest, int? HeapLargest, int? Psram);
 
 /// <summary>A screen waiting to be approved, found by the code it shows. <c>Known</c>: a screen already in the fleet (same MAC).</summary>
 public sealed record PendingDeviceView(string UserCode, string Mac, string? Firmware, DateTimeOffset RequestedAt, DateTimeOffset ExpiresAt, DeviceView? Known);

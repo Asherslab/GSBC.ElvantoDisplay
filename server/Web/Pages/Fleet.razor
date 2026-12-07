@@ -63,7 +63,17 @@
                             <i class="chip @(st is null ? "none" : "")" style="@Glass.Style(st?.Colour)" aria-hidden="true"></i>
                             <div>
                                 <div class="title">@d.Name</div>
-                                <div class="detail">@(st?.Name ?? "Schedule only") · @d.Mac@(d.Firmware is { } fw ? $" · {fw}" : "")</div>
+                                <div class="detail">@(st?.Name ?? "Schedule only") · @d.Mac@(d.Firmware is { } fw ? $" · {fw}" : "")@(d.State?.Channel is { } ch and not "stable" ? $" ({ch})" : "")</div>
+                                @if (d.State is { } s)
+                                {
+                                    <div class="detail health">
+                                        <span>@Health(s, Online(d))</span>
+                                        @foreach ((string text, string tone) in Flags(s))
+                                        {
+                                            <span class="tag @tone">@text</span>
+                                        }
+                                    </div>
+                                }
                             </div>
                             <div class="state">
                                 @if (d.Revoked)
@@ -142,6 +152,48 @@
     StationView? Station(Guid? id) => _fleet?.Stations.FirstOrDefault(s => s.Id == id);
 
     static bool Online(DeviceView d) => d.LastSeenAt is { } seen && DateTimeOffset.UtcNow - seen < TimeSpan.FromMinutes(2);
+
+    // The screen's last report as one line: "LAN · Office WiFi, signal -61 dBm · up 3 d 4 h · SD card 32 GB · 41 KB free".
+    // Offline, it leads with when that report came, since everything after it is as the screen last said.
+    static string Health(ScreenStateView s, bool online)
+    {
+        List<string> parts = [];
+        if (!online) parts.Add($"Last report {When.Ago(s.At, DateTimeOffset.UtcNow)}");
+        parts.Add(s.Path == "tunnel" ? "Tunnel" : "LAN");
+        if (s.Rssi is { } rssi) parts.Add($"{s.Ssid ?? "WiFi"}, signal {rssi} dBm");
+        parts.Add($"up {Uptime(s.UptimeSec)}");
+        parts.Add(s.Sd switch
+        {
+            "none" => "no SD card",
+            _ when s.SdGb is { } gb => $"SD card {gb:0.#} GB",
+            _ => "SD card",
+        });
+        if (s.Heap is { } heap) parts.Add($"{heap / 1024} KB free");
+        return string.Join(" · ", parts);
+    }
+
+    static string Uptime(long sec) => sec switch
+    {
+        < 3600 => $"{sec / 60} min",
+        < 86400 => $"{sec / 3600} h {sec / 60 % 60} min",
+        _ => $"{sec / 86400} d {sec / 3600 % 24} h",
+    };
+
+    // What needs a look: a failing card (its saved run sheet may not survive a restart), a restart that wasn't asked
+    // for, a weak signal, or memory that has nearly run out since it started (a TLS handshake needs about 40 KB; with
+    // its event stream open a screen has about that much, so the lowest point says more than the free memory now).
+    static IEnumerable<(string Text, string Tone)> Flags(ScreenStateView s)
+    {
+        if (s.Sd == "failing") yield return ("SD card failing", "ruby");
+        switch (s.Reset)
+        {
+            case "panic": yield return ("Restarted after a crash", "amber"); break;
+            case "watchdog": yield return ("Restarted: it hung", "amber"); break;
+            case "brownout": yield return ("Restarted: power dip", "amber"); break;
+        }
+        if (s.Rssi is < -75) yield return ("Weak signal", "amber");
+        if (s.HeapLowest is < 10 * 1024) yield return ("Ran low on memory", "amber");
+    }
 
     string Summary()
     {

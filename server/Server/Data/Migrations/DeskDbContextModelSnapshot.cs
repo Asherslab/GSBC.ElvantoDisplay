@@ -436,6 +436,51 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                         .WithMany()
                         .HasForeignKey("StationId")
                         .OnDelete(DeleteBehavior.SetNull);
+
+                    b.OwnsOne("GSBC.ElvantoDisplay.Server.Data.ScreenState", "State", b1 =>
+                        {
+                            b1.Property<Guid>("DeviceId");
+
+                            b1.Property<DateTimeOffset>("At");
+
+                            b1.Property<string>("Channel");
+
+                            b1.Property<int?>("Heap");
+
+                            b1.Property<int?>("HeapLargest");
+
+                            b1.Property<int?>("HeapLowest");
+
+                            b1.Property<string>("Path")
+                                .IsRequired();
+
+                            b1.Property<int?>("Psram");
+
+                            b1.Property<string>("Reset");
+
+                            b1.Property<int?>("Rssi");
+
+                            b1.Property<string>("Sd");
+
+                            b1.Property<double?>("SdGb");
+
+                            b1.Property<string>("Ssid");
+
+                            b1.Property<long>("UptimeSec");
+
+                            b1.HasKey("DeviceId");
+
+                            b1.ToTable("Devices");
+
+                            b1
+                                .ToJson("State")
+                                .HasColumnType("jsonb");
+
+                            b1.WithOwner()
+                                .HasForeignKey("DeviceId");
+                        });
+
+                    b.Navigation("State");
                 });
 
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.PersonRole", b =>
