@@ -6,8 +6,12 @@
 @inject NavigationManager Nav
 @inject IJSRuntime Js
 @using Microsoft.AspNetCore.Components.Forms
+@using Microsoft.AspNetCore.Components.Routing
 
 <PageTitle>@(_page?.Title ?? (IsNew ? "New page" : "Wiki")) · Desk</PageTitle>
+
+@* Unsaved changes: asked before leaving, within the app or out of it. *@
+<NavigationLock OnBeforeInternalNavigation="ConfirmLeaveAsync" ConfirmExternalNavigation="@Dirty" />
 
 @* One wiki page: read it, or (with wiki.edit) write it with a preview beside the Markdown. /wiki/new is a new page.
    Every save is kept, so the editor can bring back any earlier version. *@
@@ -205,6 +209,12 @@
             Result<WikiPageView> r = await Api.GetAsync<WikiPageView>($"api/wiki/pages/{Uri.EscapeDataString(Slug)}");
             _page = r.Value;
             _problem = r.Problem;
+            if (_page is { } moved && moved.Slug != Slug)
+            {
+                // Reached by an address it had before it was renamed: show the one it has now.
+                Nav.NavigateTo(Editing ? $"wiki/{moved.Slug}/edit" : $"wiki/{moved.Slug}", replace: true);
+                return;
+            }
             if (_page is { } p)
             {
                 (_title, _slug, _body, _desk, _slugTouched, _preview, _section) = (p.Title, p.Slug, p.Body, p.DeskLink, true, p.Html, p.Section);
@@ -214,6 +224,7 @@
         }
         if (Editing && !CanEdit)
             _problem = "Changing the wiki needs the wiki.edit permission.";
+        _saved = Snapshot();
         _loading = false;
     }
 
@@ -258,7 +269,10 @@
             new WikiPageRequest(_page?.Id, _slug ?? "", _title ?? "", _body ?? "", _desk, _page?.UpdatedAt, _section));
         _busy = false;
         if (r.Value is { } saved)
+        {
+            _saved = Snapshot();
             Nav.NavigateTo($"wiki/{saved.Slug}");
+        }
         else
             _problem = r.Problem;
     }
@@ -269,7 +283,10 @@
         Result<bool> r = await Api.PostAsync("api/wiki/pages/remove", new TaskIdRequest(_page!.Id));
         _busy = false;
         if (r.Ok)
+        {
+            _saved = Snapshot();
             Nav.NavigateTo("wiki");
+        }
         else
             _problem = r.Problem;
     }
@@ -286,6 +303,19 @@
         }
         (_title, _body) = (full.Title, full.Body ?? "");
         await BodyChanged(new ChangeEventArgs { Value = _body });
+    }
+
+    // What the editor held when it opened or last saved: anything else is unsaved.
+    (string?, string?, string?, string?, bool) _saved;
+
+    (string?, string?, string?, string?, bool) Snapshot() => (_title ?? "", _slug ?? "", _body ?? "", _section ?? "", _desk);
+
+    bool Dirty => Editing && CanEdit && !_loading && Snapshot() != _saved;
+
+    async Task ConfirmLeaveAsync(LocationChangingContext context)
+    {
+        if (Dirty && !await Js.InvokeAsync<bool>("confirm", "Leave this page? Your changes aren't saved."))
+            context.PreventNavigation();
     }
 
     static string SectionName(string section) => section.Length > 0 ? section : "General";

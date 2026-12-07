@@ -186,6 +186,26 @@ public sealed class WikiTests(DeskFactory desk) : IClassFixture<DeskFactory>
             .Select(f => f.Id).ToListAsync()).OrderBy(id => id == kept.Id ? 0 : 1));
     }
 
+    [Fact]
+    public async Task A_renamed_page_is_still_found_at_its_old_address_until_another_page_takes_it()
+    {
+        HttpClient editor = await desk.SignedInAsync(Permissions.WikiRead, Permissions.WikiEdit);
+        string renamed = Slug + "-new";
+        WikiPageView page = await (await Post(editor, "/api/wiki/pages", new WikiPageRequest(null, Slug, "Scenes", "x", true))).JsonAsync<WikiPageView>();
+        page = await (await Post(editor, "/api/wiki/pages", new WikiPageRequest(page.Id, renamed, "Scenes", "x", true, page.UpdatedAt))).JsonAsync<WikiPageView>();
+        Assert.Equal(renamed, (await (await editor.GetAsync($"/api/wiki/pages/{Slug}")).JsonAsync<WikiPageView>()).Slug);
+
+        // From the desk, a link by the old address opens the page through its own signed link.
+        WikiPageView linking = await (await Post(editor, "/api/wiki/pages", new WikiPageRequest(null, Slug + "-from", "From", $"[Scenes]({Slug})", true))).JsonAsync<WikiPageView>();
+        WikiLinks links = desk.Services.GetRequiredService<WikiLinks>();
+        string html = await desk.Client().GetStringAsync(new Uri(await links.UrlAsync(linking.Id)).AbsolutePath);
+        Assert.Contains("href=\"" + await links.UrlAsync(page.Id) + "\"", html);
+
+        // A new page may take the old address; then it's that page's.
+        WikiPageView taker = await (await Post(editor, "/api/wiki/pages", new WikiPageRequest(null, Slug, "Other", "y", false))).JsonAsync<WikiPageView>();
+        Assert.Equal(taker.Id, (await (await editor.GetAsync($"/api/wiki/pages/{Slug}")).JsonAsync<WikiPageView>()).Id);
+    }
+
     static Task<HttpResponseMessage> Upload(HttpClient client, byte[] bytes, string name)
     {
         var content = new MultipartFormDataContent { { new ByteArrayContent(bytes), "file", name } };

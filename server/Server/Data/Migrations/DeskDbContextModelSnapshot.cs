@@ -680,6 +680,21 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.ToTable("WikiFiles", (string)null);
                 });
 
+            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.WikiOldSlug", b =>
+                {
+                    b.Property<string>("Slug")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("PageId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Slug");
+
+                    b.HasIndex("PageId");
+
+                    b.ToTable("WikiOldSlugs", (string)null);
+                });
+
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.WikiPage", b =>
                 {
                     b.Property<Guid>("Id")
@@ -969,6 +984,15 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                         .IsRequired();
 
                     b.Navigation("Role");
+                });
+
+            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.WikiOldSlug", b =>
+                {
+                    b.HasOne("GSBC.ElvantoDisplay.Server.Data.WikiPage", null)
+                        .WithMany()
+                        .HasForeignKey("PageId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.WikiRevision", b =>
