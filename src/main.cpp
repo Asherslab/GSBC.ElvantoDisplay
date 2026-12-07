@@ -1881,13 +1881,25 @@ static void drawHeader(time_t now, const String &st) {
     header.setTextColor(C_TEXT);
     header.drawString("Run Sheet", 16, 18);
   } else {
-    header.setFont(&fonts::FreeSansBold18pt7b);
+    // The service's name, beside the clock: large if it fits, else smaller ("Wednesday Night Service" doesn't fit at
+    // 18 pt), and only then cut short, with "...".
     header.setTextColor(C_TEXT);
+    const int room = W - 130;
     String name = plan.name;
     meas.setFont(&fonts::FreeSansBold18pt7b);
-    while (name.length() > 3 && meas.textWidth(name) > W - 130) name = name.substring(0, name.length() - 1);
-    if (name != plan.name) name += ".";
-    header.drawString(name, 16, 18);
+    if (meas.textWidth(name) <= room) {
+      header.setFont(&fonts::FreeSansBold18pt7b);
+      header.drawString(name, 16, 18);
+    } else {
+      meas.setFont(&fonts::FreeSansBold12pt7b);
+      if (meas.textWidth(name) > room) {
+        while (name.length() > 3 && meas.textWidth(name + "...") > room) name = name.substring(0, name.length() - 1);
+        name.trim();
+        name += "...";
+      }
+      header.setFont(&fonts::FreeSansBold12pt7b);
+      header.drawString(name, 16, 24);
+    }
 
     struct tm l;
     localtime_r(&plan.start, &l);
