@@ -67,12 +67,21 @@ public static class ScreenCommands
     /// <summary>Install its update now, even during a service.</summary>
     public const string Update = "update";
 
+    /// <summary>
+    /// Move to another WiFi network (<see cref="WifiRequest"/>, never through <see cref="CommandRequest"/>): saved only once
+    /// joined and the server answers through it, else back to the old one. The fleet page sees the network's name only.
+    /// </summary>
+    public const string Wifi = "wifi";
+
     public static readonly string[] All = [Identify, Restart, Channel, Update];
 
     public static readonly string[] Channels = ["stable", "beta", "off"];
 }
 
 public sealed record CommandRequest(IReadOnlyList<Guid> DeviceIds, string Kind, string? Arg);
+
+/// <summary>One screen at a time: a network that doesn't work is found out on one screen, not the whole desk.</summary>
+public sealed record WifiRequest(Guid DeviceId, string Ssid, string? Password);
 
 /// <summary>Status: waiting (not sent yet), sent, done, failed, expired.</summary>
 public sealed record CommandView(Guid Id, string Kind, string? Arg, DateTimeOffset CreatedAt, string? CreatedBy, string Status, string? Result, DateTimeOffset? DoneAt);

@@ -283,6 +283,7 @@ button, input, select { font: inherit; color: inherit; }
 .fleet-row .health { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; white-space: normal; }
 .fleet-edit { grid-template-columns: minmax(0, 1fr) 200px 200px auto; align-items: end; padding: 14px 0; }
 .fleet-row .detail.warn, .lede.warn { color: var(--amber); }
+.fleet-edit .span-all { grid-column: 1 / -1; }
 .actions-line { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
 .fleet-row .actions { flex-wrap: wrap; }
 .person-row { grid-template-columns: minmax(0, 1fr) auto auto; }

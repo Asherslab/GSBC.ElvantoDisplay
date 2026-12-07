@@ -314,6 +314,42 @@ public sealed class DeskTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.Equal(HttpStatusCode.Unauthorized, await Send(""));
     }
 
+    [Fact]
+    public async Task A_wifi_move_reaches_the_screen_and_its_password_is_then_forgotten()
+    {
+        HttpClient admin = await desk.SignedInAsync(Fleet);
+        string token = await EnrolAndApprove(admin, "aa:bb:cc:00:00:08", "WiFi screen");
+        Guid id = (await (await admin.GetAsync("/api/fleet")).JsonAsync<FleetView>()).Devices.Single(d => d.Mac == "AA:BB:CC:00:00:08").Id;
+
+        Assert.Equal(HttpStatusCode.BadRequest, (await Post(admin, "/api/fleet/wifi", new WifiRequest(id, "Office", "short"))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Post(admin, "/api/fleet/command", new CommandRequest([id], ScreenCommands.Wifi, "{}"))).StatusCode);
+        (await Post(admin, "/api/fleet/wifi", new WifiRequest(id, "Office", "correct horse"))).EnsureSuccessStatusCode();
+
+        // The fleet page never sees the password, even while it waits.
+        DeviceView waiting = (await (await admin.GetAsync("/api/fleet")).JsonAsync<FleetView>()).Devices.Single(d => d.Id == id);
+        Assert.Equal("Office", waiting.LastCommand!.Arg);
+
+        var events = new HttpRequestMessage(HttpMethod.Get, "/events");
+        events.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using HttpResponseMessage stream = await desk.Client().SendAsync(events, HttpCompletionOption.ResponseHeadersRead, TestContext.Current.CancellationToken);
+        using var reader = new StreamReader(await stream.Content.ReadAsStreamAsync(TestContext.Current.CancellationToken));
+        JsonElement command = JsonDocument.Parse((await reader.ReadLineAsync(TestContext.Current.CancellationToken))!["data: ".Length..])
+            .RootElement.GetProperty("cmds")[0];
+        JsonElement arg = JsonDocument.Parse(command.GetProperty("arg").GetString()!).RootElement;
+        Assert.Equal(("Office", "correct horse"), (arg.GetProperty("ssid").GetString(), arg.GetProperty("pass").GetString()));
+
+        var ack = new HttpRequestMessage(HttpMethod.Post, "/device/ack")
+        {
+            Content = JsonContent.Create(new { id = command.GetProperty("id").GetGuid(), ok = true, result = "Joined Office, saved" }),
+        };
+        ack.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        (await desk.Client().SendAsync(ack, TestContext.Current.CancellationToken)).EnsureSuccessStatusCode();
+
+        using IServiceScope scope = desk.Services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<GSBC.ElvantoDisplay.Server.Data.DeskDbContext>();
+        Assert.DoesNotContain(db.DeviceCommands.Where(c => c.DeviceId == id).Select(c => c.Arg).ToList(), a => a != null && a.Contains("correct horse"));
+    }
+
     // --- Helpers ---------------------------------------------------------------------------------------------------------
 
     async Task<JsonElement> Update(string token, string running, bool force = false)
