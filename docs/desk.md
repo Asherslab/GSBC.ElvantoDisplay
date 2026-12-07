@@ -233,6 +233,10 @@ stateless; gsbc.argo's comments and README say otherwise today and change with i
    overwriting. Permissions wiki.read and wiki.edit, no spaces yet. A task's guide is a wiki page or an https
    address; a page's guide reaches the screen as /g/{token}, a 43-character HMAC token (page, expiry) made
    per 6-hour window and lasting 12 to 18 hours, opened only while the page is marked "may be opened from the
-   desk". No firmware change: the screen already shows "g" as a QR code. Claude (MCP) can read and write pages.*
+   desk". No firmware change: the screen already shows "g" as a QR code. Claude (MCP) can read and write pages.
+   Then: pages filed by section (the list groups them; a page shows its section's other pages); a link to another
+   page is its address ([Scenes](mixer-scenes)), and from the desk it opens as that page's own signed link if it
+   may be opened from the desk; pictures (PNG, JPEG, GIF, WebP, by their bytes; never SVG) are stored in the
+   database at /wiki-files/{id}, and a desk page shows only the pictures it uses, through its own link.*
 5. **Later:** ChurchApp sign-in; cues tied to run sheet items (for example "start recording" under the
    Sermon item on the Livestream screen).
