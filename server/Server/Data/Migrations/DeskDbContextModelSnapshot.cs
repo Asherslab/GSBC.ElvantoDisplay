@@ -650,6 +650,36 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.ToTable("TaskTicks", (string)null);
                 });
 
+            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.WikiFile", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<byte[]>("Bytes")
+                        .IsRequired()
+                        .HasColumnType("bytea");
+
+                    b.Property<string>("ContentType")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("CreatedBy")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.ToTable("WikiFiles", (string)null);
+                });
+
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.WikiPage", b =>
                 {
                     b.Property<Guid>("Id")
@@ -662,6 +692,10 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
 
                     b.Property<bool>("DeskLink")
                         .HasColumnType("boolean");
+
+                    b.Property<string>("Section")
+                        .IsRequired()
+                        .HasColumnType("text");
 
                     b.Property<string>("Slug")
                         .IsRequired()

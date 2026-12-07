@@ -4,6 +4,8 @@
 @inject Session Session
 @inject Api Api
 @inject NavigationManager Nav
+@inject IJSRuntime Js
+@using Microsoft.AspNetCore.Components.Forms
 
 <PageTitle>@(_page?.Title ?? (IsNew ? "New page" : "Wiki")) · Desk</PageTitle>
 
@@ -42,6 +44,17 @@
                 <input id="wiki-slug" value="@_slug" @oninput="e => { _slug = e.Value?.ToString(); _slugTouched = true; }" maxlength="60" spellcheck="false" autocomplete="off" placeholder="mixer-before-the-service" />
                 <span class="hint">Made from the title: the page opens at /wiki/@(string.IsNullOrEmpty(_slug) ? "…" : _slug)</span>
             </div>
+            <div class="field">
+                <label for="wiki-section">Section</label>
+                <input id="wiki-section" @bind="_section" @bind:event="oninput" maxlength="40" list="wiki-sections" placeholder="Mixer" autocomplete="off" />
+                <datalist id="wiki-sections">
+                    @foreach (string section in Sections())
+                    {
+                        <option value="@section"></option>
+                    }
+                </datalist>
+                <span class="hint">Pages are listed by section. Leave it empty for General.</span>
+            </div>
             <label class="check">
                 <input type="checkbox" @bind="_desk" />
                 <span>
@@ -54,9 +67,22 @@
         <div class="wiki-edit">
             <div class="field">
                 <label for="wiki-body">Markdown</label>
-                <textarea id="wiki-body" value="@_body" @oninput="BodyChanged" spellcheck="true"
+                <textarea id="wiki-body" @ref="_box" value="@_body" @oninput="BodyChanged" spellcheck="true"
                           placeholder="@BodyExample"></textarea>
-                <span class="hint">## heading · **bold** · 1. steps · - [ ] tick list · [link](https://…) · tables with |</span>
+                <div class="wiki-tools">
+                    <label class="btn @(_uploading ? "busy" : "")">
+                        @(_uploading ? "Adding picture…" : "Add picture")
+                        <InputFile OnChange="UploadAsync" accept="image/png,image/jpeg,image/gif,image/webp" disabled="@_uploading" />
+                    </label>
+                    <select aria-label="Link another page" @key="_linkKey" @onchange="LinkPageAsync">
+                        <option value="">Link a page…</option>
+                        @foreach (WikiPageSummary p in (_all ?? []).Where(p => p.Id != _page?.Id))
+                        {
+                            <option value="@p.Slug">@p.Title</option>
+                        }
+                    </select>
+                    <span class="hint">## heading · **bold** · 1. steps · - [ ] tick list · [link](https://…) · tables with |</span>
+                </div>
             </div>
             <div class="field">
                 <span class="label">Preview</span>
@@ -115,6 +141,16 @@
         <div class="columns">
             <article class="wiki-body">@((MarkupString)_page.Html)</article>
             <aside class="stack-tight">
+                @if (Siblings().ToList() is { Count: > 0 } siblings)
+                {
+                    <nav class="wiki-siblings" aria-label="@SectionName(_page.Section)">
+                        <h2 class="h2"><span>@SectionName(_page.Section)</span></h2>
+                        @foreach (WikiPageSummary p in siblings)
+                        {
+                            <a href="wiki/@p.Slug" aria-current="@(p.Id == _page.Id ? "page" : null)">@p.Title</a>
+                        }
+                    </nav>
+                }
                 @if (_page.DeskLink)
                 {
                     <p class="notice">Opens from the desk: a task using this page as its guide shows a QR code to it, readable without signing in.</p>
@@ -132,6 +168,12 @@
     [Parameter] public string? Mode { get; set; }
 
     WikiPageView? _page;
+    List<WikiPageSummary>? _all;
+    ElementReference _box;
+    IJSObjectReference? _module;
+    string? _section;
+    bool _uploading;
+    int _linkKey;  // a new select after each link, so it shows "Link a page…" again
     List<WikiRevisionView>? _history;
     string? _problem, _title, _slug, _body;
     string _preview = "";
@@ -153,9 +195,10 @@
         _loading = true;
         _page = null;
         _history = null;
+        _all = (await Api.GetAsync<List<WikiPageSummary>>("api/wiki")).Value;
         if (IsNew)
         {
-            (_title, _slug, _body, _desk, _slugTouched, _preview) = ("", "", "", false, false, "");
+            (_title, _slug, _body, _desk, _slugTouched, _preview, _section) = ("", "", "", false, false, "", "");
         }
         else
         {
@@ -164,7 +207,7 @@
             _problem = r.Problem;
             if (_page is { } p)
             {
-                (_title, _slug, _body, _desk, _slugTouched, _preview) = (p.Title, p.Slug, p.Body, p.DeskLink, true, p.Html);
+                (_title, _slug, _body, _desk, _slugTouched, _preview, _section) = (p.Title, p.Slug, p.Body, p.DeskLink, true, p.Html, p.Section);
                 if (Editing && CanEdit)
                     _history = (await Api.GetAsync<List<WikiRevisionView>>($"api/wiki/pages/{Uri.EscapeDataString(Slug)}/history")).Value;
             }
@@ -202,7 +245,7 @@
         {
             return;
         }
-        Result<WikiPreviewView> r = await Api.PostAsync<WikiPreviewView>("api/wiki/preview", new WikiPreviewRequest(_body ?? ""));
+        Result<WikiPreviewView> r = await Api.PostAsync<WikiPreviewView>("api/wiki/preview", new WikiPreviewRequest(_body ?? "", _slug));
         if (!delay.IsCancellationRequested && r.Value is { } v)
             _preview = v.Html;
     }
@@ -212,7 +255,7 @@
         _busy = true;
         _problem = null;
         Result<WikiPageView> r = await Api.PostAsync<WikiPageView>("api/wiki/pages",
-            new WikiPageRequest(_page?.Id, _slug ?? "", _title ?? "", _body ?? "", _desk, _page?.UpdatedAt));
+            new WikiPageRequest(_page?.Id, _slug ?? "", _title ?? "", _body ?? "", _desk, _page?.UpdatedAt, _section));
         _busy = false;
         if (r.Value is { } saved)
             Nav.NavigateTo($"wiki/{saved.Slug}");
@@ -245,5 +288,52 @@
         await BodyChanged(new ChangeEventArgs { Value = _body });
     }
 
-    public void Dispose() => _previewDelay?.Cancel();
+    static string SectionName(string section) => section.Length > 0 ? section : "General";
+
+    IEnumerable<string> Sections() => (_all ?? []).Select(p => p.Section).Where(s => s.Length > 0).Distinct().Order();
+
+    // The pages in this page's section, itself included, by title.
+    IEnumerable<WikiPageSummary> Siblings() =>
+        _page is null || (_all ?? []).Count(p => p.Section == _page.Section) < 2 ? [] : _all!.Where(p => p.Section == _page.Section).OrderBy(p => p.Title);
+
+    async Task InsertAsync(string markdown)
+    {
+        _module ??= await Js.InvokeAsync<IJSObjectReference>("import", "./js/wiki.js");
+        await _module.InvokeVoidAsync("insertAtCursor", _box, markdown);
+    }
+
+    async Task UploadAsync(InputFileChangeEventArgs e)
+    {
+        const long max = 8 * 1024 * 1024;
+        _problem = null;
+        if (e.File.Size > max)
+        {
+            _problem = "A picture can be up to 8 MB.";
+            return;
+        }
+        _uploading = true;
+        StateHasChanged();
+        await using Stream stream = e.File.OpenReadStream(max);
+        Result<WikiFileView> r = await Api.PostFileAsync<WikiFileView>("api/wiki/files", stream, e.File.Name, e.File.ContentType);
+        _uploading = false;
+        if (r.Value is { } file)
+            await InsertAsync(file.Markdown);
+        else
+            _problem = r.Problem;
+    }
+
+    async Task LinkPageAsync(ChangeEventArgs e)
+    {
+        if (e.Value?.ToString() is { Length: > 0 } slug && _all?.FirstOrDefault(p => p.Slug == slug) is { } p)
+        {
+            await InsertAsync($"[{p.Title}]({p.Slug})");
+            _linkKey++;
+        }
+    }
+
+    public void Dispose()
+    {
+        _previewDelay?.Cancel();
+        _ = _module?.DisposeAsync().AsTask();
+    }
 }

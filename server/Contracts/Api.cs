@@ -213,19 +213,22 @@ public sealed record CheckRequest(string ServiceId, Guid TaskId, bool Reopen);
 // --- Wiki ----------------------------------------------------------------------------------------------------------------
 
 /// <summary>A wiki page in the list. DeskLink: it may be opened from the desk (a screen's QR code, no sign-in).</summary>
-public sealed record WikiPageSummary(Guid Id, string Slug, string Title, bool DeskLink, DateTimeOffset UpdatedAt, string UpdatedBy);
+public sealed record WikiPageSummary(Guid Id, string Slug, string Title, bool DeskLink, DateTimeOffset UpdatedAt, string UpdatedBy, string Section = "");
 
 /// <summary>A wiki page: its Markdown, and that rendered as (safe) HTML.</summary>
-public sealed record WikiPageView(Guid Id, string Slug, string Title, string Body, string Html, bool DeskLink, DateTimeOffset UpdatedAt, string UpdatedBy);
+public sealed record WikiPageView(Guid Id, string Slug, string Title, string Body, string Html, bool DeskLink, DateTimeOffset UpdatedAt, string UpdatedBy, string Section = "");
 
 /// <summary>
 /// A new page (no Id) or a change to one. BaseUpdatedAt: the UpdatedAt the editor started from; if the page has changed
 /// since, the save is refused (409) rather than overwriting someone else's edit.
 /// </summary>
-public sealed record WikiPageRequest(Guid? Id, string Slug, string Title, string Body, bool DeskLink, DateTimeOffset? BaseUpdatedAt = null);
+public sealed record WikiPageRequest(Guid? Id, string Slug, string Title, string Body, bool DeskLink, DateTimeOffset? BaseUpdatedAt = null, string? Section = null);
 
 public sealed record WikiRevisionView(Guid Id, string Title, DateTimeOffset At, string By, string? Body = null);
 
-public sealed record WikiPreviewRequest(string Body);
+public sealed record WikiPreviewRequest(string Body, string? Slug = null);
+
+/// <summary>An uploaded picture: its address, and the Markdown that shows it.</summary>
+public sealed record WikiFileView(Guid Id, string Url, string Markdown);
 
 public sealed record WikiPreviewView(string Html);

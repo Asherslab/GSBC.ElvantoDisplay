@@ -39,26 +39,36 @@
     {
         <div class="field wiki-filter">
             <label for="wiki-filter">Find</label>
-            <input id="wiki-filter" @bind="_filter" @bind:event="oninput" placeholder="Title or address" autocomplete="off" />
+            <input id="wiki-filter" @bind="_filter" @bind:event="oninput" placeholder="Title, address or section" autocomplete="off" />
         </div>
-        <div class="rows">
-            @foreach (WikiPageSummary p in Shown())
-            {
-                <a class="row wiki-row" href="wiki/@p.Slug">
-                    <div>
-                        <div class="title">@p.Title</div>
-                        <div class="detail">/wiki/@p.Slug</div>
-                    </div>
-                    <span>
-                        @if (p.DeskLink)
-                        {
-                            <span class="tag bone" title="Opens from a screen's QR code, without signing in">Desk</span>
-                        }
-                    </span>
-                    <span class="state">@p.UpdatedBy · @When.DayAndTime(p.UpdatedAt)</span>
-                </a>
-            }
-        </div>
+        @foreach (IGrouping<string, WikiPageSummary> section in Shown().GroupBy(p => p.Section).OrderBy(g => g.Key.Length == 0 ? "" : "~" + g.Key))
+        {
+            <section class="wiki-section" aria-label="@(section.Key.Length > 0 ? section.Key : "General")">
+                <h2 class="h2"><span>@(section.Key.Length > 0 ? section.Key : "General")</span><span>@section.Count()</span></h2>
+                <div class="rows">
+                    @foreach (WikiPageSummary p in section.OrderBy(p => p.Title))
+                    {
+                        <a class="row wiki-row" href="wiki/@p.Slug">
+                            <div>
+                                <div class="title">@p.Title</div>
+                                <div class="detail">/wiki/@p.Slug</div>
+                            </div>
+                            <span>
+                                @if (p.DeskLink)
+                                {
+                                    <span class="tag bone" title="Opens from a screen's QR code, without signing in">Desk</span>
+                                }
+                            </span>
+                            <span class="state">@p.UpdatedBy · @When.DayAndTime(p.UpdatedAt)</span>
+                        </a>
+                    }
+                </div>
+            </section>
+        }
+        @if (!Shown().Any())
+        {
+            <p class="muted">No page matches "@_filter".</p>
+        }
     }
 </div>
 
@@ -77,5 +87,6 @@
 
     IEnumerable<WikiPageSummary> Shown() => string.IsNullOrWhiteSpace(_filter)
         ? _pages!
-        : _pages!.Where(p => p.Title.Contains(_filter.Trim(), StringComparison.OrdinalIgnoreCase) || p.Slug.Contains(_filter.Trim(), StringComparison.OrdinalIgnoreCase));
+        : _pages!.Where(p => p.Title.Contains(_filter.Trim(), StringComparison.OrdinalIgnoreCase) || p.Slug.Contains(_filter.Trim(), StringComparison.OrdinalIgnoreCase)
+            || p.Section.Contains(_filter.Trim(), StringComparison.OrdinalIgnoreCase));
 }
