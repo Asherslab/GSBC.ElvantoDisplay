@@ -206,6 +206,38 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.Contains(list.First().PersonId, new[] { "gus", "nia" });   // the only ones in the team and free
     }
 
+    [Fact]
+    public void The_handoff_says_what_to_enter_in_Elvanto_and_what_not_to()
+    {
+        RosterData data = Data(crews: false);
+        RosterPlan first = Plan(data);
+        RosterPlan.Slot am = first.Slots.First(s => s.Service is not null && s.Date >= Today && s.Team == "Sunday AM");
+        RosterPlan.Slot pm = first.Slots.First(s => s.Service is not null && s.Date == am.Date && s.Team == "Sunday PM");
+        RosterPlan.Slot later = first.Slots.First(s => s.Service is null && s.Team == "Sunday AM");
+        // Elvanto already has Gus on the night's Director.
+        data = data with { Services = [.. data.Services.Select(x => x.Id == pm.Service!.Id ? x with { People = [new DeskAssignment("Sunday PM/Director", "gus", "Gus Gray")] } : x)] };
+        RosterPick Pick(RosterPlan.Slot slot, string position, string id, string name) =>
+            new() { Slot = slot.Key, PositionId = $"{slot.Team}/{position}", Date = slot.Date, PersonId = id, PersonName = name, UpdatedAt = DateTimeOffset.UtcNow, UpdatedBy = "t" };
+        RosterPlan plan = Plan(data,
+            [Pick(am, "Mixer", "eve", "Eve Evans"), Pick(am, "Presenter PC", "ben", "Ben Brown"), Pick(pm, "Director", "fay", "Fay Ford"), Pick(later, "Mixer", "eve", "Eve Evans")],
+            away: [new RosterAway { Id = Guid.NewGuid(), PersonId = "ben", PersonName = "Ben Brown", From = am.Date, To = am.Date, Note = "Camping", CreatedAt = DateTimeOffset.UtcNow, CreatedBy = "t" }]);
+
+        RosterHandoff h = plan.Handoff(DateTimeOffset.UtcNow);
+        RosterEnterGroup group = h.ToEnter.Single();
+        Assert.Equal(am.Service!.Id, group.ServiceId);
+        Assert.Equal("Away: Camping", group.Lines.Single(l => l.PersonId == "ben").Warn);
+        Assert.Equal(new RosterConflict(pm.Service!.Id, pm.Name, pm.Start, "Sunday PM Director", "Gus Gray", "Fay Ford"), h.Conflicts.Single());
+        Assert.Equal(later.Key.Split('|')[1], h.Awaiting.First().Date.ToString("yyyy-MM-dd"));
+
+        // The brief: Eve to enter; Ben and Fay not, with why; the later Sunday waiting for Elvanto.
+        Assert.Contains("Enter 1 person on 1 service", h.Text);
+        Assert.Contains("   - Production Ministry > Sunday AM > Mixer: Eve Evans", h.Text);
+        Assert.DoesNotContain("> Presenter PC: Ben Brown", h.Text);
+        Assert.Contains("Ben Brown on Sunday AM Presenter PC. Away: Camping.", h.Text);
+        Assert.Contains("Elvanto has Gus Gray on Sunday PM Director, where Fay Ford was planned", h.Text);
+        Assert.Contains("Elvanto doesn't have these planned services yet", h.Text);
+    }
+
     // --- The API ----------------------------------------------------------------------------------------------------------
 
     [Fact]
@@ -236,7 +268,13 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
         view = await (await reader.GetAsync($"/api/roster/month?m={row.Date:yyyy-MM}", TestContext.Current.CancellationToken)).JsonAsync<RosterMonthView>();
         RosterCell cell = view.Rows.Single(r => r.Key == row.Key).Cells.Single(c => c.Column == "Mixer");
         Assert.Equal(new RosterName("eve", "Eve Evans", RosterStates.ToEnter, false), cell.People.Single());
-        Assert.Equal<RosterEntryLine>([new RosterEntryLine("Sunday AM Mixer", "Eve Evans")], view.ToEnter.Single(g => g.ServiceId == row.ServiceId).Lines);
+        Assert.Equal<RosterEntryLine>([new RosterEntryLine("Sunday AM Mixer", "Eve Evans", "Production Ministry", "Sunday AM", "Mixer", "eve")],
+            view.ToEnter.Single(g => g.ServiceId == row.ServiceId).Lines);
+
+        // The hand-off: the line by Elvanto's own names, in a brief for whoever enters it.
+        RosterHandoff handoff = await (await reader.GetAsync("/api/roster/handoff", TestContext.Current.CancellationToken)).JsonAsync<RosterHandoff>();
+        Assert.Contains($"(Elvanto service id {row.ServiceId})", handoff.Text);
+        Assert.Contains("   - Production Ministry > Sunday AM > Mixer: Eve Evans", handoff.Text);
 
         // Once it is entered in Elvanto, it's Elvanto's, and nothing is left to enter.
         RosterData data = desk.Roster.Data;

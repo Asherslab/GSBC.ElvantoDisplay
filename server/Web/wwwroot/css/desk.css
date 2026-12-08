@@ -538,6 +538,8 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
 
 .enter-row { grid-template-columns: minmax(0, 1fr); }
 .enter-line { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.enter-warn { margin: 2px 0 6px 18px; font-size: 0.8125rem; color: var(--amber); }
+.enter-tools { display: flex; gap: 8px; }
 .team-row { grid-template-columns: minmax(0, 1fr) auto auto; }
 .team-row .num { font-size: var(--t-big); font-weight: 800; }
 .person-edit { grid-template-columns: minmax(0, 1fr); padding: 4px 0 16px; border-top: 0; gap: 12px; }

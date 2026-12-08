@@ -94,6 +94,12 @@ months Elvanto doesn't have yet. Decided 2026-12-09:
   with departments) but can't assign anyone to a service position, and doesn't share unavailable dates. So the plan is
   ours, and a person enters it in Elvanto: "To enter in Elvanto" lists every planned name on a service Elvanto has but
   without them on it, and each line goes once Elvanto has it. People still get Elvanto's emails and reminders.
+- **Handing it to Elvanto:** "Copy for Elvanto" (and the MCP's `roster_handoff`) gives the lines as steps for
+  whoever enters them, a person or Claude in Chrome: each service with its date and Elvanto id, each person by
+  Elvanto's department > team > position. It reads Elvanto first, and leaves out, with why, anyone now away or on
+  hold and any position where Elvanto has someone else (Elvanto's stands). It lists the planned services Elvanto
+  doesn't have yet, and says not to create them unless asked. The steps say to change nothing else and to stop and ask
+  when Elvanto offers something unexpected. Checking is Refresh (or `roster_handoff` with fresh): entered lines go.
 - **The desk's department** is the Elvanto department with the most positions named like the stations (Production
   Ministry). Its members, by position, are who may be chosen: teams are kept in Elvanto. Each service's team is the
   sub-department rostered on it (Sunday AM, Sunday PM), else the one its type usually has.

@@ -157,12 +157,22 @@
                                 @foreach (RosterEntryLine line in g.Lines)
                                 {
                                     <div class="enter-line"><i class="mark to-enter" aria-hidden="true"></i><span class="muted">@line.Position</span> @line.Person</div>
+                                    @if (line.Warn is not null)
+                                    {
+                                        <div class="enter-warn">@line.Warn: left out of the copy for Elvanto</div>
+                                    }
                                 }
                             </div>
                         </div>
                     }
                 </div>
-                <p class="muted gap-top">Each line goes once Elvanto has it: Refresh after entering them.</p>
+                <div class="enter-tools gap-top">
+                    <button type="button" class="btn" disabled="@_busy" @onclick="CopyHandoffAsync">Copy for Elvanto</button>
+                </div>
+                <p class="muted gap-top">
+                    Copies these as steps for whoever enters them in Elvanto, a person or Claude in Chrome, with what not to
+                    enter. Each line goes once Elvanto has it: Refresh after entering them.
+                </p>
             }
             else if (_view is not null && _view.Problem is null)
             {
@@ -455,6 +465,30 @@
         {
             Snackbar.Add("This browser wouldn't copy: select the table instead.", Severity.Warning);
         }
+    }
+
+    // The hand-off read fresh from the server, so it says what Elvanto has now, not when the page was opened.
+    async Task CopyHandoffAsync()
+    {
+        _busy = true;
+        Result<RosterHandoff> r = await Api.GetAsync<RosterHandoff>("api/roster/handoff?fresh=true");
+        _busy = false;
+        if (r.Value is null)
+        {
+            Snackbar.Add(r.Problem ?? "Couldn't read Elvanto.", Severity.Warning);
+            return;
+        }
+        try
+        {
+            await Js.InvokeVoidAsync("navigator.clipboard.writeText", r.Value.Text);
+            int n = r.Value.ToEnter.Sum(g => g.Lines.Count(l => l.Warn is null));
+            Snackbar.Add(n == 0 ? "Copied: Elvanto already has everything planned." : $"Copied {n} to enter in Elvanto.", Severity.Normal);
+        }
+        catch (JSException)
+        {
+            Snackbar.Add("This browser wouldn't copy.", Severity.Warning);
+        }
+        await LoadAsync();
     }
 
     // --- People ------------------------------------------------------------------------------------------------------------

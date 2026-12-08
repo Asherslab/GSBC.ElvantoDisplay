@@ -48,6 +48,20 @@ internal sealed class RosterTools(DeskDbContext db, IHttpContextAccessor http, I
         };
     }
 
+    [McpServerTool(Name = "roster_handoff", Title = "The desk roster to enter in Elvanto", ReadOnly = true, Idempotent = true)]
+    [Description("""
+        What of the planned desk roster still has to be entered in Elvanto, which can't be written to through its API: for
+        each coming service Elvanto has, the people to add, by Elvanto's department, team and position names. Also what not
+        to enter (Elvanto has someone else there, or the person is now away), and the planned services Elvanto doesn't have
+        yet. text: all of it as a brief for whoever enters it in Elvanto's web app, such as Claude in Chrome. fresh: read
+        Elvanto again first (at most every 20 s), to check entries just made: an entered line drops out.
+        """)]
+    public async Task<RosterHandoff> Handoff(bool fresh = false)
+    {
+        (RosterPlan plan, RosterData data) = await RosterEndpoints.LoadAsync(source, db, fresh, CancellationToken.None);
+        return plan.Handoff(data.Fetched);
+    }
+
     [McpServerTool(Name = "record_away", Title = "Record someone away from the desk", Idempotent = false)]
     [Description("""
         Records that someone in the desk's Elvanto department is away from one date to another (both included, yyyy-MM-dd), so

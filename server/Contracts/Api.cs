@@ -278,10 +278,29 @@ public sealed record RosterAwayView(Guid Id, string PersonId, string Name, DateO
 public sealed record RosterPersonView(string PersonId, string Name, int ThisMonth, int Days, DateOnly? Last, DateOnly? Next,
     IReadOnlyList<string> Positions, int? MaxPerMonth, bool OnHold, IReadOnlyList<RosterAwayView> Away);
 
-public sealed record RosterEntryLine(string Position, string Person);
+/// <summary>
+/// A planned person to enter on a position in Elvanto. <c>Position</c>: "Sunday AM Mixer", to read; <c>Department</c>,
+/// <c>Team</c> and <c>PositionName</c>: Elvanto's own names, to find it there. <c>Warn</c>: why not to enter it after all
+/// (they're away that day, or on hold).
+/// </summary>
+public sealed record RosterEntryLine(string Position, string Person, string Department = "", string Team = "", string PositionName = "",
+    string PersonId = "", string? Warn = null);
 
 /// <summary>A service Elvanto has, with the planned people still to be entered on it there.</summary>
 public sealed record RosterEnterGroup(string ServiceId, string Name, DateTimeOffset Start, IReadOnlyList<RosterEntryLine> Lines);
+
+/// <summary>A planned position where Elvanto already has someone else: Elvanto's stands; changing it is a person's call.</summary>
+public sealed record RosterConflict(string ServiceId, string Name, DateTimeOffset Start, string Position, string InElvanto, string Planned);
+
+/// <summary>A coming service planned here that Elvanto doesn't have yet: its lines can be entered once it does.</summary>
+public sealed record RosterAwaiting(DateOnly Date, DateTimeOffset Start, string Name, string Team, int Planned);
+
+/// <summary>
+/// Everything to hand to whoever enters the plan in Elvanto (a person, or Claude in Chrome): the lines to enter, the
+/// positions where Elvanto differs, the planned services Elvanto lacks, and all of it as a brief in plain text.
+/// </summary>
+public sealed record RosterHandoff(string Text, IReadOnlyList<RosterEnterGroup> ToEnter, IReadOnlyList<RosterConflict> Conflicts,
+    IReadOnlyList<RosterAwaiting> Awaiting, DateTimeOffset Fetched);
 
 /// <summary>
 /// The roster for a month ("2027-01"). <c>Problem</c>: Elvanto couldn't be read (the rest is empty) or has no desk

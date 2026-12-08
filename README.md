@@ -144,7 +144,8 @@ The server has an MCP endpoint, `https://production.baptist.com.au/mcp`, so Clau
 see the fleet and act on it as you: list screens, identify, restart, update now, set the update channel, show
 firmware and hold the fleet on a version. It also reads and edits checklists and the wiki, and says who is
 rostered on a service and on each station (`roster`). It reads the desk roster for a month, planned weeks included
-(`desk_roster_month`), and records who is away (`record_away`). Add it once:
+(`desk_roster_month`), records who is away (`record_away`), and gives what is still to enter in Elvanto as steps (`roster_handoff`), for
+entering it there with Claude in Chrome. Add it once:
 
 ```sh
 claude mcp add --transport http --scope user desk https://production.baptist.com.au/mcp

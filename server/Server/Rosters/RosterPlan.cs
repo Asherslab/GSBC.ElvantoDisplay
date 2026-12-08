@@ -275,13 +275,90 @@ public sealed class RosterPlan
 
     /// <summary>Every coming service Elvanto has, with the planned people not yet on it there.</summary>
     public List<RosterEnterGroup> ToEnter() =>
-        [.. Slots.Where(s => s.Service is not null && s.Date >= _today)
+        [.. Slots.Where(s => s.Service is not null && !s.Skipped && s.Date >= _today)
             .Select(s => new RosterEnterGroup(s.Service!.Id, s.Name, s.Start, [.. s.Positions
                 .Where(p => !s.Service.People.Any(a => a.PositionId == p.Id))
                 .Select(p => (p, Pick: _picks.GetValueOrDefault((s.Key, p.Id))))
                 .Where(x => x.Pick is { PersonId.Length: > 0 })
-                .Select(x => new RosterEntryLine($"{s.Team} {x.p.Name}", x.Pick!.PersonName))]))
+                .Select(x => new RosterEntryLine($"{s.Team} {x.p.Name}", x.Pick!.PersonName, x.p.Department, x.p.Team, x.p.Name,
+                    x.Pick.PersonId, Warn(x.Pick.PersonId, s.Date)))]))
             .Where(g => g.Lines.Count > 0)];
+
+    // --- Handing the plan to Elvanto ----------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// What to enter in Elvanto, what not to (Elvanto has someone else; the person is away), and the planned services
+    /// Elvanto lacks, with a brief in plain text for whoever enters it: a person, or Claude in Chrome.
+    /// </summary>
+    public RosterHandoff Handoff(DateTimeOffset fetched)
+    {
+        List<RosterEnterGroup> enter = ToEnter();
+        List<RosterConflict> conflicts = [.. Slots.Where(s => s.Service is not null && !s.Skipped && s.Date >= _today)
+            .SelectMany(s => s.Positions.Select(p => (Slot: s, Pos: p, Pick: _picks.GetValueOrDefault((s.Key, p.Id)),
+                Elvanto: s.Service!.People.Where(a => a.PositionId == p.Id).ToList())))
+            .Where(x => x.Pick is { PersonId.Length: > 0 } && x.Elvanto.Count > 0 && x.Elvanto.All(a => a.PersonId != x.Pick.PersonId))
+            .Select(x => new RosterConflict(x.Slot.Service!.Id, x.Slot.Name, x.Slot.Start, $"{x.Slot.Team} {x.Pos.Name}",
+                string.Join(", ", x.Elvanto.Select(a => a.Name)), x.Pick!.PersonName))];
+        List<RosterAwaiting> awaiting = [.. Slots.Where(s => s.Service is null && !s.Skipped && s.Date >= _today)
+            .Select(s => (Slot: s, Planned: s.Positions.Count(p => _picks.GetValueOrDefault((s.Key, p.Id)) is { PersonId.Length: > 0 })))
+            .Where(x => x.Planned > 0)
+            .Select(x => new RosterAwaiting(x.Slot.Date, x.Slot.Start, x.Slot.Name, x.Slot.Team, x.Planned))];
+        return new RosterHandoff(Brief(enter, conflicts, awaiting, fetched), enter, conflicts, awaiting, fetched);
+    }
+
+    static readonly System.Globalization.CultureInfo Au = System.Globalization.CultureInfo.GetCultureInfo("en-AU");
+
+    static string When(DateTimeOffset t) => t.ToOffset(ElvantoClient.Local).ToString("dddd d MMMM yyyy, h:mm tt", Au).Replace("AM", "am").Replace("PM", "pm");
+
+    static string Brief(List<RosterEnterGroup> enter, List<RosterConflict> conflicts, List<RosterAwaiting> awaiting, DateTimeOffset fetched)
+    {
+        System.Text.StringBuilder b = new();
+        List<RosterEnterGroup> ready = [.. enter.Select(g => g with { Lines = [.. g.Lines.Where(l => l.Warn is null)] }).Where(g => g.Lines.Count > 0)];
+        List<(RosterEnterGroup Group, RosterEntryLine Line)> held = [.. enter.SelectMany(g => g.Lines.Where(l => l.Warn is not null).Select(l => (g, l)))];
+        b.AppendLine($"Desk roster to enter in Elvanto (from the Desk's Roster page; Elvanto as read at {When(fetched)}).");
+        b.AppendLine();
+        if (ready.Count == 0)
+            b.AppendLine("Nothing to enter: Elvanto already has every planned person on the services it has.");
+        else
+        {
+            int lines = ready.Sum(g => g.Lines.Count);
+            b.AppendLine($"Enter {lines} {(lines == 1 ? "person" : "people")} on {ready.Count} {(ready.Count == 1 ? "service" : "services")} in Elvanto's web app. " +
+                "Elvanto's API can't write rosters, so this is done by hand. For each service: open it in Elvanto (Services), go to its " +
+                "volunteers, find the position by its department, team and position, and add the person. Change nothing else: leave " +
+                "everyone already rostered as they are. If the person isn't offered for that position, or Elvanto asks anything " +
+                "unexpected (such as whether to email them), stop and ask rather than guessing.");
+            int n = 0;
+            foreach (RosterEnterGroup g in ready)
+            {
+                b.AppendLine();
+                b.AppendLine($"{++n}. {g.Name}: {When(g.Start)} (Elvanto service id {g.ServiceId})");
+                foreach (RosterEntryLine l in g.Lines)
+                    b.AppendLine($"   - {l.Department} > {l.Team} > {l.PositionName}: {l.Person}");
+            }
+        }
+        if (held.Count > 0 || conflicts.Count > 0)
+        {
+            b.AppendLine();
+            b.AppendLine("Don't enter these (tell the planner instead):");
+            foreach ((RosterEnterGroup g, RosterEntryLine l) in held)
+                b.AppendLine($"   - {g.Name}, {When(g.Start)}: {l.Person} on {l.Position}. {l.Warn}.");
+            foreach (RosterConflict c in conflicts)
+                b.AppendLine($"   - {c.Name}, {When(c.Start)}: Elvanto has {c.InElvanto} on {c.Position}, where {c.Planned} was planned. Elvanto's stands.");
+        }
+        if (awaiting.Count > 0)
+        {
+            b.AppendLine();
+            b.AppendLine($"Elvanto doesn't have these planned services yet, so their people can't be entered. Don't create them unless asked:");
+            foreach (RosterAwaiting a in awaiting.Take(12))
+                b.AppendLine($"   - {a.Name}, {When(a.Start)} ({a.Team}): {a.Planned} planned");
+            if (awaiting.Count > 12)
+                b.AppendLine($"   - and {awaiting.Count - 12} more, to {When(awaiting[^1].Start)}");
+        }
+        b.AppendLine();
+        b.AppendLine("To check afterwards: Refresh on the Desk's Roster page (or the desk MCP's roster_handoff with fresh): each line " +
+            "Elvanto has goes from the list.");
+        return b.ToString();
+    }
 
     /// <summary>Why someone shouldn't be on a service that day: away, or on hold.</summary>
     string? Warn(string personId, DateOnly date) =>

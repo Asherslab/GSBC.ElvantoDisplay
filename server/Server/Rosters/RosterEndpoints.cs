@@ -43,6 +43,13 @@ public static class RosterEndpoints
             }
         });
 
+        // What to enter in Elvanto, and a brief for whoever does (a person, or Claude in Chrome). ?fresh=true reads Elvanto again.
+        read.MapGet("/handoff", async (bool? fresh, IRosterSource source, DeskDbContext db, CancellationToken ct) =>
+        {
+            (RosterPlan roster, RosterData data) = await LoadAsync(source, db, fresh == true, ct);
+            return Results.Ok(roster.Handoff(data.Fetched));
+        });
+
         plan.MapGet("/candidates", async (string key, string position, IRosterSource source, DeskDbContext db, CancellationToken ct) =>
         {
             (RosterPlan roster, _) = await LoadAsync(source, db, false, ct);
