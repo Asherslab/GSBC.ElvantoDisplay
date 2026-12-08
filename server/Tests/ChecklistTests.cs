@@ -176,6 +176,7 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
             after.GetProperty("tasks")[0].GetProperty("at").GetInt64()));
         ChecklistView web = await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>();
         Assert.Equal(at, State(web, scene.Id).DoneAt!.Value.ToUnixTimeSeconds());
+        Assert.Equal("Asher Parry", web.Stations.Single(s => s.StationId == Mixer).Who);  // the Live page shows it too
 
         // The Director's screen: every other station's progress, and the task to check, which it checks.
         JsonElement overview = await (await Screen(director, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>();

@@ -33,8 +33,9 @@ public static class Checklists
     /// The service's checklists: its type's template plus its extras, minus the tasks turned off for it (kept, marked
     /// skipped, when <paramref name="withSkipped"/>: the services page turns them back on), with the ticks so far.
     /// </summary>
-    public static async Task<ChecklistView> ResolveAsync(DeskDbContext db, ServiceRef service, bool withSkipped = false)
+    internal static async Task<ChecklistView> ResolveAsync(DeskDbContext db, ServiceRef service, bool withSkipped = false, RunSheetCache? cache = null)
     {
+        List<RosterPosition> roster = cache?.Roster.FirstOrDefault(r => r.Id == service.Id)?.Positions ?? [];
         string? type = service.Type?.Id;
         List<Station> stations = await db.Stations.OrderBy(s => s.Order).ToListAsync();
         List<ChecklistTask> tasks = await db.ChecklistTasks.Where(t => (type != null && t.ServiceTypeId == type) || t.ServiceId == service.Id).ToListAsync();
@@ -46,7 +47,7 @@ public static class Checklists
             .OrderBy(t => t.Phase == TaskPhases.Before ? 0 : 1).ThenBy(t => t.Order).ThenBy(t => t.ServiceId is null ? 0 : 1).ThenBy(t => t.CreatedAt)
             .Select(t => View(t, service, skipped.Contains(t.Id), ticks.GetValueOrDefault(t.Id)))];
         return new ChecklistView(service.Id, service.Name, service.Start, service.Type?.Id, service.Type?.Name,
-            [.. stations.Select(s => new StationChecklist(s.Id, s.Name, s.Colour, s.Kind, [.. views.Where(v => v.StationId == s.Id)]))],
+            [.. stations.Select(s => new StationChecklist(s.Id, s.Name, s.Colour, s.Kind, [.. views.Where(v => v.StationId == s.Id)], ScreenChecklists.Who(roster, s.Name)))],
             [.. views.Where(v => v.NeedsCheck && v.State == TaskStates.Done && !v.Skipped)]);
     }
 

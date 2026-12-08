@@ -55,7 +55,7 @@ internal sealed class ChecklistTools(DeskDbContext db, IHttpContextAccessor http
     {
         Checklists.Checklists.ServiceRef service = (string.IsNullOrWhiteSpace(serviceId) ? Checklists.Checklists.Current(cache) : Checklists.Checklists.Find(cache, serviceId))
             ?? throw new McpException(string.IsNullOrWhiteSpace(serviceId) ? "No service is on show." : "That service isn't in the next three weeks.");
-        return await Checklists.Checklists.ResolveAsync(db, service, withSkipped: true);
+        return await Checklists.Checklists.ResolveAsync(db, service, withSkipped: true, cache);
     }
 
     [McpServerTool(Name = "checklist_templates", Title = "Checklist templates", ReadOnly = true, Idempotent = true)]
