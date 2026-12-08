@@ -24,10 +24,25 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
         DateTimeOffset start = DateTimeOffset.UtcNow.AddHours(3);
         var cache = desk.Services.GetRequiredService<RunSheetCache>();
         cache.Current = new RunSheet(today, "Morning Service", start, [], "", "", DateTimeOffset.UtcNow, Sunday);
-        cache.Roster = [new RosterService(today, "Morning Service", start, [], Sunday), new RosterService(next, "Morning Service", start.AddDays(7), [], Sunday)];
+        cache.Roster = [new RosterService(today, "Morning Service", start, [new RosterPosition("Sunday AM", "Mixer", ["Asher Parry"])], Sunday),
+            new RosterService(next, "Morning Service", start.AddDays(7), [], Sunday)];
         using IServiceScope scope = desk.Services.CreateScope();
         await Checklists.RememberTypesAsync(scope.ServiceProvider.GetRequiredService<DeskDbContext>(), [Sunday], CancellationToken.None);
         return (today, next);
+    }
+
+    [Fact]
+    public void A_station_is_matched_to_the_roster_position_named_like_it()
+    {
+        List<RosterPosition> roster =
+        [
+            new("Sunday AM", "Live Stream", ["Graham Inman", "Simon Grunwald"]),
+            new("Sunday AM", "Presenter PC", ["Joshua Holowaty"]),
+            new("Orchestra", "Grand Piano", ["Abi Zaarour"]),
+        ];
+        Assert.Equal("Graham Inman, Simon Grunwald", ScreenChecklists.Who(roster, "Livestream"));
+        Assert.Equal("Joshua Holowaty", ScreenChecklists.Who(roster, "presenter pc"));
+        Assert.Equal("", ScreenChecklists.Who(roster, "Mixer"));
     }
 
     [Fact]
@@ -147,6 +162,7 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
             task.GetProperty("st").GetString(), task.GetProperty("ph").GetString()));
         Assert.Equal(list.GetProperty("start").GetInt64() - 20 * 60, task.GetProperty("due").GetInt64());
         Assert.Equal(0, task.GetProperty("at").GetInt64());  // open: not done yet
+        Assert.Equal("Asher Parry", list.GetProperty("who").GetString());  // rostered on "Mixer" in Elvanto
         Assert.Equal(list.GetProperty("version").GetString(), await EventsVersionAsync(mixer));
 
         // Ticked (queued offline five minutes ago): done, as the Mixer, at that time; the version moves on.
