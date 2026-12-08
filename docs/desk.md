@@ -82,8 +82,40 @@ impeccable skill from the first screen.
 - **Live data over server-sent events**, the same stream model the screens use, so there is one realtime
   path. The browser reads it with streaming `fetch` (`SetBrowserResponseStreamingEnabled`). gRPC-Web would
   suit the browser but the ESP32 can't speak it; one protocol for both is less to build and secure.
-- **Areas:** live overview (the Director view, in the browser), templates, upcoming services and their
-  extras, history, wiki, fleet, people and roles.
+- **Areas:** live overview (the Director view, in the browser), the roster and its planner, templates, upcoming
+  services and their extras, history, wiki, fleet, people and roles.
+
+## Roster planner
+
+The Roster page (`/rosters`; `/roster` is the screens' JSON) shows the desk roster a month at a time, and plans the
+months Elvanto doesn't have yet. Decided 2026-12-09:
+
+- **Elvanto stays the roster of record.** Its API reads rosters (`services/getAll` with volunteers, `people/getAll`
+  with departments) but can't assign anyone to a service position, and doesn't share unavailable dates. So the plan is
+  ours, and a person enters it in Elvanto: "To enter in Elvanto" lists every planned name on a service Elvanto has but
+  without them on it, and each line goes once Elvanto has it. People still get Elvanto's emails and reminders.
+- **The desk's department** is the Elvanto department with the most positions named like the stations (Production
+  Ministry). Its members, by position, are who may be chosen: teams are kept in Elvanto. Each service's team is the
+  sub-department rostered on it (Sunday AM, Sunday PM), else the one its type usually has.
+- **Weeks Elvanto doesn't have yet** are expected from each weekly type's usual day and time (a service on the same
+  weekday in half the weeks of the last six months), a year past Elvanto's last desk service. A week with no service
+  is marked so. Only past every desk service Elvanto has: a missing week before then means no service (Carols Night
+  instead of the Sunday night).
+- **Auto-fill** fills a month's core positions (filled at half or more of the team's services in the last six months:
+  not trainees, nor a team no one has been rostered on lately, such as Wednesdays since April) that have no one in
+  Elvanto and no choice made by a person. "Redo the auto-fill" chooses again only for what auto-fill chose. It spreads
+  turns over the eight weeks either side, keeps turns apart, and keeps to away dates, someone's most days a month and
+  on hold. It learns from Elvanto's history whether the team does every service of a day: the desk does (two in three
+  of a Sunday night's people did that morning too), so a Sunday is one turn and its two services get the same people,
+  on the same positions where they can. Elvanto's own auto-roster has none of this.
+- **Choosing by hand:** a planner taps a cell for the people in Elvanto's team for that position, best first, each
+  with why (on that day's other service, a week after their last, 2 other days this month) or why not (away, on hold,
+  already on that service, at their most). Others in the department are listed apart. "Nobody" leaves a cell empty on
+  purpose. Elvanto's own names can't be changed here.
+- **Away dates and limits** are kept here, by Elvanto person id (MCP: `record_away`). A planned or Elvanto name on a
+  day its person is away is flagged.
+- Reading needs a signed-in person; planning needs `roster.plan` (Admin has it). Elvanto is read once every 10
+  minutes for the page, or on Refresh.
 
 ## Identity: hybrid
 
