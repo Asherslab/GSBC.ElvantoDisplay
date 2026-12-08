@@ -1946,9 +1946,18 @@ static void drawHeader(time_t now, const String &st) {
     header.setTextColor(color);
   } else {
     header.setTextColor(C_DIM);
-    int n = 0; for (auto &x : plan.items) if (!x.heading) n++;
-    line = String(n) + " items";
-    if (lastOk) line += "  -  updated " + fmtTime(lastOk, true);
+    long left = plan.start && now > 1700000000 ? (long)(plan.start - now) : -1;
+    if (left > 0 && left <= 3 * 3600) {
+      // Counting down to the start, for walk-in music and the stream: in the accent colour, instead of the count.
+      long m = (left + 59) / 60;
+      header.setTextColor(C_ACCENT);
+      line = "Starts in " + (m >= 60 ? String(m / 60) + " h " + (m % 60 ? String(m % 60) + " min" : String()) : String(m) + " min");
+      line.trim();  // the link icon shows whether it's current; "updated" won't fit beside this
+    } else {
+      int n = 0; for (auto &x : plan.items) if (!x.heading) n++;
+      line = String(n) + " items";
+      if (lastOk) line += "  -  updated " + fmtTime(lastOk, true);
+    }
   }
   header.drawString(line, 16, 100);
 
