@@ -9,3 +9,8 @@ config.json
 .idea/
 server/**/bin/
 server/**/obj/
+
+# tools/screen: its pictures, and uvc-util built from source
+.screen/
+tools/.bin/
+tools/__pycache__/

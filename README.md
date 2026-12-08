@@ -176,6 +176,37 @@ uv venv -p 3.14 .venv && uv pip install -p .venv platformio==6.2.0
 .venv/bin/pio run -t upload --upload-port /dev/cu.usbserial-10
 ```
 
+A screen on the stable or beta channel replaces a local build at its next restart. Set the one you're developing
+on to **off** (fleet page, or the MCP's `set_update_channel`) first.
+
+## The camera jig
+
+A Logitech C922 hangs over a dev board in a printed jig (`mount/jig.scad`), so a computer (Claude, in practice) can
+see the screen and touch it while working on the UI. `tools/screen` does both:
+
+```sh
+tools/screen flash                  # build, upload, wait for it to start
+tools/screen snap --grid 40         # .screen/latest.png: the screen straightened to 480x800 portrait
+tools/screen tap 360 22 --snap      # touch it (the picture's pixels are the screen's), then look
+tools/screen drag 240 600 240 200   # swipe
+tools/screen log -n 50              # the firmware's serial output
+```
+
+The board takes `tap X Y`, `drag X1 Y1 X2 Y2 MS` and `pattern MS` on USB serial (`pollSerial()`), and nothing
+else reads serial. Opening the port resets the board, so the tool keeps it open in a background server (`stop` lets
+go of it, for a serial monitor) and logs everything to `.screen/serial.log`.
+
+When the camera has been moved, `tools/screen calibrate` finds the screen again: it shows `pattern` (white, with a
+black 80 px square in the top-left corner), fits a line to each edge (and the lens's distortion, which is small),
+takes the square's corner for which way up it is, then straightens a second picture and measures the square to
+check. `tools/screen focus` sweeps the focus (about a minute) if the camera is nearer or further. Both save to
+`tools/screen.json`, with the camera's settings: manual focus and exposure (its autofocus can't lock at 12 cm, and
+auto exposure blooms white text), and white balance at 6500 K, so colours come out as the panel shows them. The
+camera forgets them when unplugged, so every command sets them again. Nothing else may have the camera open.
+
+It needs ffmpeg, the repo's `.venv` (for pyserial), and [uvc-util](https://github.com/jtfrey/uvc-util), which it
+builds from a pinned commit into `tools/.bin/` the first time.
+
 ## How the display is driven
 
 The panel has no memory of its own, so the ESP32 streams every pixel about 59 times a second.
