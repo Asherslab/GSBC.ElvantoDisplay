@@ -3123,16 +3123,20 @@ static int clTotal() {
 
 // What's left: this screen's open tasks, and on the Director's, the tasks to check. Late: one of them (or, on the
 // Director's, any station's) is overdue; soon: one is due within CL_SOON_S.
+// When a task is due: its own time, else a before-the-service task by the start (so one left open turns amber ten
+// minutes out and red once the service starts), else never (0).
+static time_t dueBy(const ClTask &t) { return t.due ? t.due : t.before ? cl.start : 0; }
+
 static int clLeft(time_t now, bool &late, bool &soon) {
   late = soon = false;
   int left = 0;
   auto due = [&](time_t t) { if (!t) return; if (now > t) late = true; else if (t - now < CL_SOON_S) soon = true; };
   for (auto &t : cl.tasks)
-    if (!clDone(t)) { left++; due(t.due); }
+    if (!clDone(t)) { left++; due(dueBy(t)); }
   if (cl.overview) {
     for (auto &c : cl.check) if (!clHandled(c.id)) left++;
     for (auto &st : cl.stations)
-      for (auto &t : st.tasks) if (!clDone(t)) due(t.due);
+      for (auto &t : st.tasks) if (!clDone(t)) due(dueBy(t));
   }
   return left;
 }
@@ -3234,7 +3238,9 @@ static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uin
   bool done = clDone(t), more = t.hint.length() || t.guide.length();
   const int bx = CX + 16, tx = CX + 72, right = CX + CW - (more ? 44 : 16);
   auto lines = wrap(t.title, fTitle, right - tx);
-  String when = dueText(t.due);
+  // A task without its own time shows the start once it's close (or past) and it isn't done.
+  time_t due = dueBy(t);
+  String when = t.due || (due && !done && now > due - CL_SOON_S) ? dueText(due) : String();
   bool notes = when.length() || note.length();
   int h = max(66, 14 + (int)lines.size() * 30 + (notes ? 24 : 0) + 10);
   if (s) {
@@ -3246,7 +3252,7 @@ static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uin
     s->setFont(fSmall);
     int nx = tx;
     if (when.length()) {
-      s->setTextColor(dueColour(t.due, done, now));
+      s->setTextColor(dueColour(due, done, now));
       s->drawString(when, nx, ty + 2);
       meas.setFont(fSmall);
       nx += meas.textWidth(when) + 14;
