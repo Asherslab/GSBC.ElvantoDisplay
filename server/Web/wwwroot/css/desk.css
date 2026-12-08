@@ -454,3 +454,107 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
   .nav .links { order: 3; flex-basis: 100%; flex-wrap: wrap; gap: 0 20px; overflow: visible; }
   .nav .links a { min-height: 44px; }
 }
+
+/* --- Roster ------------------------------------------------------------------------------------------------------------ */
+
+/* The month is the page: the team and what to enter beside it, narrower than elsewhere. */
+.roster-page { grid-template-columns: minmax(0, 1fr) 360px; }
+.month-nav { display: flex; flex-wrap: wrap; gap: 4px; }
+.month-nav .btn[aria-disabled="true"] { pointer-events: none; }
+.roster-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-bottom: 16px; }
+.roster-tools .spacer { flex: 1; }
+.roster-note { margin-bottom: 16px; }
+.key { display: inline-flex; flex-wrap: wrap; gap: 4px 14px; color: var(--muted); font-size: var(--t-small); }
+.key > span { display: inline-flex; align-items: center; gap: 6px; }
+
+/* Where a name stands against Elvanto: a small square before it. Bone: in Elvanto. Amber: still to enter there (someone has
+   something to do). An empty frame: planned, before Elvanto has the service. Status, never glass. */
+.mark { width: 8px; height: 8px; display: inline-block; flex: none; }
+.mark.elvanto { background: var(--bone); }
+.mark.to-enter { background: var(--amber); }
+.mark.planned { border: 1px solid var(--muted); }
+
+.roster-scroll { overflow-x: auto; border-bottom: 1px solid var(--rule); }
+.roster-scroll:focus-visible { outline-offset: -2px; }
+.roster { width: 100%; border-collapse: collapse; font-size: var(--t-body); }
+.roster th, .roster td { text-align: left; vertical-align: top; padding: 10px 12px 10px 0; border-top: 1px solid var(--rule); }
+.roster thead th {
+  border-top: 0; padding-top: 0; white-space: nowrap;
+  font-size: var(--t-caps); font-weight: 800; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted);
+}
+.roster thead .station-name { color: var(--muted); }
+.roster th.when { width: 1%; min-width: 220px; font-weight: 400; }
+.roster .when-in { display: grid; gap: 0 8px; grid-template-columns: auto 1fr; align-items: baseline; }
+.roster .when .day { font-weight: 800; white-space: nowrap; }
+.roster .when .time { color: var(--muted); font-size: var(--t-small); }
+.roster .when .svc { grid-column: 1 / -1; color: var(--muted); font-size: var(--t-small); }
+.roster .when .svc em { font-style: italic; }
+/* A text action inside a row: small, muted, underlined on hover; the row stays one line taller at most. */
+.link {
+  grid-column: 1 / -1; justify-self: start; padding: 2px 0; border: 0; background: none; cursor: pointer;
+  color: var(--muted); font-size: var(--t-small); text-decoration: underline; text-decoration-color: var(--rule); text-underline-offset: 3px;
+}
+.link:hover { color: var(--bone); text-decoration-color: var(--bone); }
+.link:disabled { opacity: 0.45; cursor: not-allowed; }
+.roster td { min-width: 120px; }
+.roster tr.now > * { background: var(--raised); }
+.roster tr.past { color: var(--muted); }
+.roster tr.past .who { font-weight: 500; }
+.roster tr.past .mark.elvanto { background: var(--muted); }
+.roster tr.skipped td { font-style: italic; }
+.roster .who { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.roster .who.planned, .roster .who.to-enter { font-weight: 500; }
+.roster .na { color: var(--rule); }
+.roster .gap { color: var(--amber); font-weight: 700; }
+.roster .planned-note { display: block; color: var(--muted); font-size: var(--t-small); padding-left: 16px; }
+.roster .warn-note { display: block; color: var(--ruby-text); font-size: var(--t-small); font-weight: 700; padding-left: 16px; }
+/* A cell a planner can change: the whole cell is the button. */
+.roster td:has(> .cell) { padding: 0; }
+.roster .cell {
+  display: block; width: 100%; min-height: 44px; padding: 10px 12px 10px 0; margin: 0; text-align: left;
+  background: transparent; border: 0; color: inherit; cursor: pointer;
+  transition: background-color 150ms ease-out;
+}
+.roster .cell:hover { background: var(--raised); }
+.roster td.open .cell { background: var(--raised-2); }
+.roster .picker-row td { padding: 0 0 16px; border-top: 0; }
+.picker { background: var(--raised); border: 1px solid var(--rule); padding: 12px 14px; display: grid; gap: 10px; }
+.picker-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.picker-head .spacer { flex: 1; }
+.candidates { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px; }
+.candidate {
+  display: grid; gap: 2px; min-height: 44px; padding: 8px 10px; text-align: left; cursor: pointer;
+  background: var(--ground); border: 1px solid var(--rule); color: var(--bone);
+  transition: border-color 150ms ease-out, background-color 150ms ease-out;
+}
+.candidate:hover:not(:disabled) { border-color: #3a3d46; background: var(--raised-2); }
+.candidate[aria-pressed="true"] { border-color: var(--bone); }
+.candidate:disabled { cursor: not-allowed; opacity: 0.55; }
+.candidate .name { font-weight: 700; }
+.candidate .why { color: var(--muted); font-size: var(--t-small); }
+.candidate .why.blocked { color: var(--ruby-text); }
+.others summary { cursor: pointer; color: var(--muted); font-size: var(--t-small); padding: 4px 0; }
+.others[open] summary { margin-bottom: 6px; }
+
+.enter-row { grid-template-columns: minmax(0, 1fr); }
+.enter-line { display: flex; align-items: center; gap: 8px; margin-top: 4px; }
+.team-row { grid-template-columns: minmax(0, 1fr) auto auto; }
+.team-row .num { font-size: var(--t-big); font-weight: 800; }
+.person-edit { grid-template-columns: minmax(0, 1fr); padding: 4px 0 16px; border-top: 0; gap: 12px; }
+.person-limits { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 8px; align-items: end; }
+.person-limits .toggle { min-height: 44px; }
+.away-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--amber); }
+.away-add { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; align-items: end; }
+.away-add .field:nth-child(3) { grid-column: 1 / -1; }
+.away-add .btn { grid-column: 1 / -1; justify-self: start; }
+
+@media (max-width: 900px) {
+  .roster-page { grid-template-columns: minmax(0, 1fr); }
+  /* The service stays in view while the positions scroll under it. */
+  .roster th.when { min-width: 132px; position: sticky; left: 0; z-index: 1; background: var(--ground); box-shadow: 1px 0 0 var(--rule); padding-left: 0; }
+  .roster tr.now th.when { background: var(--raised); }
+  .roster .when .svc { font-size: 0.75rem; }
+  .roster td { min-width: 112px; padding-left: 12px; }
+  .roster td:has(> .cell) { padding-left: 0; }
+  .roster .cell { padding-left: 12px; }
+}
