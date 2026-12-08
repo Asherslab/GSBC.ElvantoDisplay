@@ -32,7 +32,8 @@ time, red when overdue.
 ### A task on screen
 
 - **Title** in the row, about 40 characters, ASCII only (the screen's fonts). Tap the box to tick, with undo.
-- **Hint:** tap the text for a detail sheet: a few plain lines or numbered steps.
+- **Hint:** tap the text for a detail sheet (any task has one; an arrow means a hint or guide): a few plain
+  lines or numbered steps, with who did it and when.
 - **Guide:** the detail sheet shows a QR code to a wiki page, opened on a phone or the station PC.
 
 Tasks are independent, so they are ticked with a tap, not the run sheet's swipe (which means "done through
@@ -41,7 +42,7 @@ here").
 ### Director overview
 
 Stacked, top to bottom: **To check**, then one card per station (name, progress bar, outstanding tasks only,
-overdue in red; tap for the full list), then the Director's **own tasks**. The Director can tick any
+overdue in red; tap its name for the full list), then the Director's **own tasks**. The Director can tick any
 station's task; it is recorded as ticked by the Director.
 
 ## Checklists
@@ -225,8 +226,12 @@ stateless; gsbc.argo's comments and README say otherwise today and change with i
    service's extras and skips (Checklists page) and ticks and checks from the Live page; a screen fetches
    GET /device/checklist when /events' `cl` (its version) changes, ticks with POST /device/tick (queued on the
    card while offline, sent with the time it was ticked) and the Director's screen checks with POST
-   /device/check. The Director's overview shows only outstanding tasks per station (no full list yet); undo
-   is tapping the box again. Claude (MCP) can read and edit checklists too.*
+   /device/check. Undo is tapping the box again. Claude (MCP) can read and edit checklists too. Finished
+   2026-12-09: a station's card on the overview counts, and collapsed lists what's left of, the part of the
+   service it's in (before it until the run sheet's last item is swiped done, then after); tapping its name
+   shows the full list with who did each task. Every task opens a detail sheet (station, due time, who did it
+   and when, hint, QR code); Done there goes back to the list. The checklist's text stays in PSRAM, so a full
+   checklist with long hints costs internal RAM almost nothing (measured: 31 tasks, ~11 KB of hints).*
 4. **Wiki:** pages, permissions, signed links. *Built 2026-12-08 (server and web only). As built: Markdown
    pages by address (/wiki/{slug}), rendered on the server with raw HTML off and script links dropped; every
    save kept as a revision (the editor brings one back), and a save from a stale copy refused rather than

@@ -23,7 +23,7 @@ namespace GSBC.ElvantoDisplay.Server.Checklists;
 ///  "tasks": [task],                                   its own
 ///  "stations": [{"name", "colour", "tasks": [task]}], overview: every other station with tasks
 ///  "check": [{"id", "t", "station", "by"}]}           overview: done, waiting for the Director's check
-/// task: {"id", "ph": "b"|"a", "t", "h", "g", "due", "chk", "st": "o"|"d"|"c", "by", "re"}
+/// task: {"id", "ph": "b"|"a", "t", "h", "g", "due", "chk", "st": "o"|"d"|"c", "by", "at", "re"}   at: when it was done (0: open)
 /// "g": the guide's address for a QR code; a wiki page's is a signed link (Wiki/WikiLinks.cs), new every 6 hours.
 /// </code>
 /// A station's screen never sees "c" on its own tasks: the station never sees the Director's check.
@@ -60,7 +60,7 @@ public static class ScreenChecklists
                 id = t.Id, ph = t.Phase == TaskPhases.Before ? "b" : "a", t = t.Title, h = t.Hint ?? "", g = Guide(t), due = Unix(t.Due),
                 chk = t.NeedsCheck,
                 st = t.State == TaskStates.Open ? "o" : seesCheck && t.State == TaskStates.Checked ? "c" : "d",
-                by = Html.Ascii(t.DoneBy ?? ""), re = Html.Ascii(t.ReopenedBy ?? ""),
+                by = Html.Ascii(t.DoneBy ?? ""), at = Unix(t.DoneAt), re = Html.Ascii(t.ReopenedBy ?? ""),
             };
             body["service"] = service.Id;
             body["name"] = Html.Ascii(service.Name);

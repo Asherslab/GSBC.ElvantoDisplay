@@ -118,13 +118,21 @@ struct ClAction {
   uint32_t sentMs = 0;
 };
 static const char *CHECKLIST_FILE = "/checklist.json", *TICKS_FILE = "/ticks.json";
-static const size_t CL_MAX = 32 * 1024;
+// Parsed JSON that can be large goes in PSRAM: internal RAM is scarce, and TLS needs it in 16 KB pieces.
+struct PsramAllocator : ArduinoJson::Allocator {
+  void *allocate(size_t n) override { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM); }
+  void deallocate(void *p) override { heap_caps_free(p); }
+  void *reallocate(void *p, size_t n) override { return heap_caps_realloc(p, n, MALLOC_CAP_SPIRAM); }
+};
+static PsramAllocator psram;
+static const size_t CL_MAX = 128 * 1024;  // a full overview with long hints is tens of KB; PSRAM has megabytes
 static char *clJson = nullptr;            // CL_MAX bytes of PSRAM once there is a copy (under `lock`)
 static size_t clLen = 0;                  // 0: no checklist (under `lock`)
 static String clVersion;                  // clJson's version (under `lock`)
 static bool clChanged = false;            // clJson changed: the UI parses it again (under `lock`)
 static volatile bool planStale = false;  // /events has another run sheet version: the fetch task fetches it
 static volatile bool clWanted = false;    // /events has another version: the fetch task fetches it
+static uint32_t clRetryMs = 5000;         // after a failed fetch, doubling to 5 minutes (fetch task)
 static std::vector<ClAction> clQueue;     // under `lock`
 static uint32_t clSeq = 0;                // under `lock`
 static volatile bool clUnsent = false;    // clQueue has something to post
@@ -629,7 +637,7 @@ static void loadChecklistFiles() {
     size_t n = f.size();
     if (n > 0 && n <= CL_MAX && (clJson || (clJson = (char *)heap_caps_malloc(CL_MAX, MALLOC_CAP_SPIRAM)))) {
       clLen = f.read((uint8_t *)clJson, n);
-      JsonDocument filter, d;
+      JsonDocument filter(&psram), d(&psram);
       filter["version"] = true;
       if (clLen != n || deserializeJson(d, (const char *)clJson, clLen, DeserializationOption::Filter(filter))) clLen = 0;
       else { clVersion = d["version"] | ""; clChanged = true; }
@@ -1206,6 +1214,7 @@ static void fetchChecklist() {
   if (!serverRequest(c, "GET", "/device/checklist", "", status) || (status != 200 && status != 204)) {
     c.stop();
     if (status != 401) clWanted = true;  // tried again shortly
+    clRetryMs = std::min<uint32_t>(clRetryMs * 2, 5 * 60000UL);
     Serial.printf("checklist: fetch failed (%d)\n", status);
     return;
   }
@@ -1216,13 +1225,15 @@ static void fetchChecklist() {
     if (a > 0) n += c.read((uint8_t *)buf + n, std::min((size_t)a, CL_MAX - n));
     else vTaskDelay(pdMS_TO_TICKS(5));
   }
+  if (n >= CL_MAX && c.available()) Serial.printf("checklist: bigger than %u KB, keeping the copy we have\n", CL_MAX / 1024);
   c.stop();
-  JsonDocument filter, d;
+  JsonDocument filter(&psram), d(&psram);
   filter["version"] = true;
   if (status == 200 && (!buf || deserializeJson(d, (const char *)buf, n, DeserializationOption::Filter(filter)))) {
     free(buf);
     clWanted = true;
-    Serial.println("checklist: unreadable, trying again");
+    clRetryMs = std::min<uint32_t>(clRetryMs * 2, 5 * 60000UL);
+    Serial.printf("checklist: unreadable, trying again in %u s\n", clRetryMs / 1000);
     return;
   }
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -1237,6 +1248,7 @@ static void fetchChecklist() {
   String v = clVersion;
   xSemaphoreGive(lock);
   free(buf);
+  clRetryMs = 5000;
   Serial.printf("checklist: %s\n", v.length() ? v.c_str() : "none");
 }
 
@@ -1317,7 +1329,7 @@ static void fetchTask(void *) {
     if (enrolWanted) { enrol(); continue; }
     // The checklist when /events says it changed; the run sheet when it did, or every poll interval.
     static uint32_t planAtMs = 0, planWaitMs = 0, clTriedMs = 0;
-    if (clWanted && (!clTriedMs || millis() - clTriedMs > 5000)) { clTriedMs = millis() | 1; fetchChecklist(); }
+    if (clWanted && (!clTriedMs || millis() - clTriedMs > clRetryMs)) { clTriedMs = millis() | 1; fetchChecklist(); }
     if (!planStale && planAtMs && millis() - planAtMs < planWaitMs) {
       uint32_t wait = planWaitMs - (millis() - planAtMs);
       ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(clWanted ? std::min<uint32_t>(wait, 5000) : wait));
@@ -2128,12 +2140,24 @@ static bool IRAM_ATTR onBounce(esp_lcd_panel_handle_t, void *buf, int pos_px, in
   return r;
 }
 
+// Set by the "pattern" test command over USB serial: the whole panel white, for a camera to find its corners.
+static volatile bool testWhite = false;
+
 static bool IRAM_ATTR onBounceImpl(void *buf, int pos_px, int len_bytes) {
   if (pos_px == 0) {
     portENTER_CRITICAL_ISR(&frameMux);
     active = pending;
     portEXIT_CRITICAL_ISR(&frameMux);
     frameCount++;
+  }
+  if (testWhite) {
+    // White, with a black square in the portrait top-left corner so the camera can tell which way up the screen is.
+    // Native row r, pixel i is portrait (r, H-1-i): that corner is the first rows' last pixels.
+    memset(buf, 0xff, len_bytes);
+    uint16_t *d = (uint16_t *)buf;
+    for (int r = pos_px / H, n = 0; n < len_bytes / (H * 2); r++, n++)
+      if (r < 80) memset(d + n * H + H - 80, 0, 80 * 2);
+    return false;
   }
   uint16_t *dst = (uint16_t *)buf;
   int row = pos_px / H, rows = len_bytes / (H * 2);
@@ -2274,6 +2298,22 @@ static volatile int touchX = 0, touchY = 0;
 static volatile uint32_t injStart = 0, injMs = 0;
 static volatile int injX1, injY1, injX2, injY2;
 
+// A tap, caught here every 5 ms rather than by the UI loop, which can be busy drawing for longer than a quick tap
+// lasts: pressed and let go within 800 ms, never more than 24 px from where it went down. pollTap() takes it.
+static volatile bool tapReady = false;
+static volatile int tapX = 0, tapY = 0;  // portrait
+
+static inline int touchPortraitX(int y);
+static void watchTap(bool down, int x, int y) {
+  static bool was = false, moved = false;
+  static int sx, sy;
+  static uint32_t t0;
+  if (down && !was) { sx = x; sy = y; t0 = millis(); moved = false; }
+  if (down && (abs(x - sx) >= 24 || abs(y - sy) >= 24)) moved = true;
+  if (!down && was && !moved && millis() - t0 < 800) { tapX = sx; tapY = sy; tapReady = true; }
+  was = down;
+}
+
 static void touchTask(void *) {
   initTouch();  // installs the I2C driver (and its interrupt) on this core
   for (;;) {
@@ -2284,6 +2324,7 @@ static void touchTask(void *) {
       touchX = H - 1 - py;  // the inverse of the portrait mapping (touchPortraitX, H - 1 - touchX)
       touchY = px;
       touchDown = t < ms;
+      watchTap(t < ms, px, py);
       if (t >= ms + 100) injMs = 0;  // let go for a moment before the panel's own touches count again
       vTaskDelay(pdMS_TO_TICKS(5));
       continue;
@@ -2293,6 +2334,7 @@ static void touchTask(void *) {
     touchX = x;
     touchY = y;
     touchDown = d;
+    watchTap(d, touchPortraitX(y), H - 1 - x);
     vTaskDelay(pdMS_TO_TICKS(5));
   }
 }
@@ -2506,17 +2548,10 @@ static void swipeItem(int cy, time_t now) {
 
 // A tap: short press that barely moved. Reports where it started, in portrait screen coordinates.
 static bool pollTap(int &tx, int &ty) {
-  static bool was = false;
-  static int sx, sy, lx, ly;
-  static uint32_t t0;
-  bool down = touchDown;
-  int x = touchPortraitX(touchY), y = H - 1 - touchX;
-  if (down && !was) { sx = lx = x; sy = ly = y; t0 = millis(); }
-  if (down) { lx = x; ly = y; }
-  bool tap = !down && was && millis() - t0 < 800 && abs(lx - sx) < 24 && abs(ly - sy) < 24;
-  if (tap) { tx = sx; ty = sy; }
-  was = down;
-  return tap;
+  if (!tapReady) return false;
+  tx = tapX; ty = tapY;
+  tapReady = false;
+  return true;
 }
 
 struct Btn {
@@ -2949,14 +2984,30 @@ static void pageRoster(int d) {
 // screen has) and Checklist, or Overview on the Director's. The checklist tab has its own header (the station, the
 // service, what's left) and cards: on a station's screen one for before the service and one for after; on the
 // Director's, the tasks to check, a card per station (its outstanding tasks; tap its name for all of them) and its
-// own tasks. Tap a box to tick (again to undo); tap a task with a hint or guide for its detail sheet.
+// own tasks. Tap a box to tick (again to undo); tap a task for its detail sheet (an arrow: it has a hint or guide).
 //
 // Left alone for RETURN_IDLE_MS, the screen goes to the checklist tab from CL_BEFORE_S before the start while
 // before-tasks are open, and once the last item is swiped done while after-tasks are; else to the schedule.
 
-struct ClTask { String id, title, hint, guide, by, reopened; bool before = true, needsCheck = false; time_t due = 0; char st = 'o'; };
-struct ClStation { String name; uint8_t colour = C_ACCENT; std::vector<ClTask> tasks; };
-struct ClCheck { String id, title, station, by; };
+// The checklist's text stays in its parsed JSON, in PSRAM (clDoc), and tasks point into it: copied into Strings, a
+// full checklist's titles, hints and guides would take tens of KB of internal RAM, which TLS needs in 16 KB pieces.
+static JsonDocument clDoc(&psram);  // UI loop only; the text below lives until the next parseChecklist
+
+// Text in clDoc, used where a String would be.
+struct PStr {
+  const char *p = "";
+  PStr() {}
+  explicit PStr(const char *s) : p(s ? s : "") {}
+  size_t length() const { return strlen(p); }
+  const char *c_str() const { return p; }
+  operator String() const { return String(p); }
+  bool operator==(const String &o) const { return o == p; }
+  bool operator!=(const String &o) const { return !(o == p); }
+};
+
+struct ClTask { PStr id, title, hint, guide, by, reopened; bool before = true, needsCheck = false; time_t due = 0, at = 0; char st = 'o'; };
+struct ClStation { PStr name; uint8_t colour = C_ACCENT; std::vector<ClTask> tasks; };
+struct ClCheck { PStr id, title, station, by; };
 struct Checklist {
   String service, name, station;
   bool overview = false;
@@ -2984,18 +3035,19 @@ static uint8_t stationColour(int slot, const String &hex) {
 
 static ClTask taskFromJson(JsonObject o) {
   ClTask t;
-  t.id = o["id"] | ""; t.title = o["t"] | ""; t.hint = o["h"] | ""; t.guide = o["g"] | "";
-  t.by = o["by"] | ""; t.reopened = o["re"] | "";
-  t.before = String(o["ph"] | "b") == "b";
+  auto text = [&](const char *k) { return PStr(o[k].as<const char *>()); };
+  t.id = text("id"); t.title = text("t"); t.hint = text("h"); t.guide = text("g"); t.by = text("by"); t.reopened = text("re");
+  t.before = strcmp(o["ph"] | "b", "b") == 0;
   t.needsCheck = o["chk"] | false;
   t.due = o["due"] | 0L;
+  t.at = o["at"] | 0L;  // when it was done (servers before 2026-12-09 don't send it)
   t.st = (o["st"] | "o")[0];
   return t;
 }
 
 static void parseChecklist() {
-  cl = Checklist();
-  JsonDocument d;
+  cl = Checklist();  // before clDoc changes under its text
+  JsonDocument &d = clDoc;
   xSemaphoreTake(lock, portMAX_DELAY);
   DeserializationError e = clLen ? deserializeJson(d, (const char *)clJson, clLen) : DeserializationError::EmptyInput;
   xSemaphoreGive(lock);
@@ -3011,13 +3063,14 @@ static void parseChecklist() {
   for (JsonObject o : d["tasks"].as<JsonArray>()) cl.tasks.push_back(taskFromJson(o));
   for (JsonObject o : d["stations"].as<JsonArray>()) {
     ClStation st;
-    st.name = o["name"] | "";
+    st.name = PStr(o["name"].as<const char *>());
     st.colour = stationColour(slot++, o["colour"] | "");
     for (JsonObject x : o["tasks"].as<JsonArray>()) st.tasks.push_back(taskFromJson(x));
     cl.stations.push_back(st);
   }
   for (JsonObject o : d["check"].as<JsonArray>())
-    cl.check.push_back({o["id"] | "", o["t"] | "", o["station"] | "", o["by"] | ""});
+    cl.check.push_back({PStr(o["id"].as<const char *>()), PStr(o["t"].as<const char *>()), PStr(o["station"].as<const char *>()),
+                        PStr(o["by"].as<const char *>())});
 }
 
 static void snapshotQueue() {
@@ -3183,16 +3236,16 @@ static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uin
     if (more) s->fillTriangle(CX + CW - 30, y + h / 2 - 9, CX + CW - 30, y + h / 2 + 9, CX + CW - 20, y + h / 2, C_DIM);
     if (rule) s->drawFastHLine(tx, y + h - 1, CX + CW - 16 - tx, C_RULE);
     clHits.push_back({0, y, tx - 4, y + h, CH_TICK, t.id, done});
-    if (more) clHits.push_back({tx - 4, y, W, y + h, CH_DETAIL, t.id, done});
+    clHits.push_back({tx - 4, y, W, y + h, CH_DETAIL, t.id, done});  // every task has a sheet; the arrow means more to read
   }
   return h;
 }
 
 static String taskNote(const ClTask &t, bool done, uint8_t &color) {
   color = C_DIM;
-  if (!done && t.reopened.length()) { color = C_WARN; return "Reopened by " + t.reopened; }
-  if (done && t.by.length()) return (t.st == 'c' ? "Checked, done by " : "Done by ") + t.by;
-  if (t.needsCheck && !cl.overview) return "Director checks";
+  if (!done && t.reopened.length()) { color = C_WARN; return "Reopened by " + String(t.reopened); }
+  if (done && t.by.length()) return String(t.st == 'c' ? "Checked, done by " : "Done by ") + t.by.p;
+  if (t.needsCheck && !done) return cl.overview ? "Needs your check" : "Director checks";
   return "";
 }
 
@@ -3315,7 +3368,7 @@ static int checklistLayout(LGFX_Sprite *s, time_t now) {
             for (auto &l : lines) { c->drawString(l, tx, ty); ty += 30; }
             c->setFont(&fonts::FreeSans9pt7b);
             c->setTextColor(C_DIM);
-            c->drawString(k.station + (k.by.length() && k.by != k.station ? " - by " + k.by : String()), tx, ty + 2);
+            c->drawString(String(k.station) + (k.by.length() && strcmp(k.by.p, k.station.p) ? " - by " + String(k.by) : String()), tx, ty + 2);
             Btn ok{bx1, ry + (h - 46) / 2, bw, 46}, re{bx2, ry + (h - 46) / 2, bw, 46};
             button(*c, ok, "Check", C_OK, C_BG, &fonts::FreeSansBold9pt7b);
             button(*c, re, "Reopen", C_RULE, C_TEXT, &fonts::FreeSansBold9pt7b);
@@ -3328,21 +3381,30 @@ static int checklistLayout(LGFX_Sprite *s, time_t now) {
         }
         return ry;
       });
+    // A station's card counts, and collapsed shows what's left of, the part of the service it's in: before it until
+    // the last item is swiped done, then after it. So the Director doesn't scroll past pack-down before the service.
+    // Its name shows everything.
+    int phase = serviceOver() ? 1 : 0;
     for (auto &st : cl.stations) {
       bool all = expanded(st.name);
-      int done = countDone(st.tasks, 2), total = st.tasks.size();
-      y = card(s, y, st.colour, st.name, String(done) + " of " + total, done, total, all, [&](LGFX_Sprite *c, int ry) {
-        bool open = false;
-        for (auto &t : st.tasks) if (t.st == 'o') open = true;
-        if (!all && !open) {
+      int ph = countAll(st.tasks, phase) ? phase : 2;  // nothing in this part: count the lot
+      bool both = countAll(st.tasks, 0) && countAll(st.tasks, 1);
+      int done = countDone(st.tasks, ph), total = countAll(st.tasks, ph);
+      String count = String(done) + " of " + total + (both && ph != 2 ? (ph ? " after" : " before") : "");
+      y = card(s, y, st.colour, st.name, count, done, total, all, [&](LGFX_Sprite *c, int ry) {
+        if (all) return taskRows(c, ry, st.tasks, 2, false, now);
+        bool open = false, later = false;
+        for (auto &t : st.tasks)
+          if (t.st == 'o') (ph == 2 || t.before == (ph == 0) ? open : later) = true;
+        if (!open) {
           if (c) {
             c->setFont(&fonts::FreeSans9pt7b);
             c->setTextColor(C_OK);
-            c->drawString("All done", CX + 22, ry + 8);
+            c->drawString(later ? "All done before the service" : "All done", CX + 22, ry + 8);
           }
           return ry + 34;
         }
-        return taskRows(c, ry, st.tasks, 2, !all, now);
+        return taskRows(c, ry, st.tasks, ph, true, now);
       });
     }
     if (!cl.tasks.empty()) {
@@ -3362,20 +3424,33 @@ static int checklistLayout(LGFX_Sprite *s, time_t now) {
   return y + 10;
 }
 
-static const ClTask *findTask(const String &id) {
+// A task by id, and the station it's from on the Director's screen (null: this screen's own).
+static const ClTask *findTask(const String &id, const ClStation **from = nullptr) {
+  if (from) *from = nullptr;
   for (auto &t : cl.tasks) if (t.id == id) return &t;
   for (auto &st : cl.stations)
-    for (auto &t : st.tasks) if (t.id == id) return &t;
+    for (auto &t : st.tasks)
+      if (t.id == id) { if (from) *from = &st; return &t; }
   return nullptr;
 }
 
 // A task's detail sheet: its title, hint, and a QR code of its guide.
 static int detailLayout(LGFX_Sprite *s, time_t now) {
   clHits.clear();
-  const ClTask *t = findTask(clDetail);
+  const ClStation *from;
+  const ClTask *t = findTask(clDetail, &from);
   if (!t) return 0;
   bool done = clDone(*t);
   int y = 20;
+  if (from) {  // on the Director's screen, whose it is
+    if (s) {
+      s->fillRoundRect(20, y + 2, 6, 18, 3, from->colour);
+      s->setFont(&fonts::FreeSansBold9pt7b);
+      s->setTextColor(C_DIM);
+      s->drawString(from->name, 36, y + 2);
+    }
+    y += 32;
+  }
   for (auto &l : wrap(t->title, &fonts::FreeSansBold18pt7b, W - 40)) {
     if (s) { s->setFont(&fonts::FreeSansBold18pt7b); s->setTextColor(C_TEXT); s->drawString(l, 20, y); }
     y += 42;
@@ -3386,6 +3461,25 @@ static int detailLayout(LGFX_Sprite *s, time_t now) {
     s->drawString("By " + fmtTime(t->due, true) + (t->before ? ", before the service" : ""), 20, y);
   }
   if (t->due) y += 40;
+  // Who did it, or what's waiting on it.
+  String state;
+  uint8_t stateColor = C_DIM;
+  bool shown = false;  // ticked or reopened here, not yet back from the server
+  for (auto &a : clShown) if (a.task == t->id && a.service == cl.service) shown = true;
+  if (done && shown) { state = "Done"; stateColor = C_OK; }
+  else if (done) {
+    state = (t->st == 'c' ? "Checked, done by " : "Done by ") + (t->by.length() ? t->by : String("someone"));
+    if (t->at > 1700000000) state += " at " + fmtTime(t->at, true);
+    stateColor = C_OK;
+  } else if (t->reopened.length()) { state = "Reopened by " + String(t->reopened); stateColor = C_WARN; }
+  else if (t->needsCheck) state = cl.overview ? "Needs your check once it's done" : "The Director checks this one";
+  if (state.length()) {
+    for (auto &l : wrap(state, &fonts::FreeSans12pt7b, W - 40)) {
+      if (s) { s->setFont(&fonts::FreeSans12pt7b); s->setTextColor(stateColor); s->drawString(l, 20, y); }
+      y += 30;
+    }
+    y += 10;
+  }
   y += 10;
   if (t->hint.length())
     for (auto &l : wrap(t->hint, &fonts::FreeSans12pt7b, W - 40)) {
@@ -3518,7 +3612,10 @@ static void checklistTap(int x, int cy) {
     switch (hit.kind) {
       case CH_BACK: clDetail = ""; scrollY = savedClScroll; break;
       case CH_DETAIL: clDetail = hit.task; savedClScroll = scrollY; scrollY = 0; break;
-      case CH_TICK: clQueueAction('t', hit.task, !hit.done); break;
+      case CH_TICK:
+        clQueueAction('t', hit.task, !hit.done);
+        if (clDetail.length() && !hit.done) { clDetail = ""; scrollY = savedClScroll; }  // done with it
+        break;
       case CH_CHECK: clQueueAction('c', hit.task, true); break;
       case CH_REOPEN: clQueueAction('r', hit.task, false); break;
       case CH_EXPAND: {
@@ -4289,10 +4386,13 @@ static void devPoll() {
   if (devPage == DEV_MAIN && millis() - devDrawnMs > 2000) drawDevScreen();
 }
 
-// Test gestures over USB serial: "tap X Y" or "drag X1 Y1 X2 Y2 MS" (portrait pixels; MS how long the finger moves).
+// Test gestures over USB serial: "tap X Y" or "drag X1 Y1 X2 Y2 MS" (portrait pixels; MS how long the finger moves),
+// and "pattern MS": the whole panel white for MS, for tools/screen to find the screen in its camera's picture.
 // Only from the USB port: the screen reads nothing else from serial, and the network never reaches this.
 static void pollSerial() {
   static String line;
+  static uint32_t whiteStart = 0, whiteMs = 0;
+  if (testWhite && millis() - whiteStart >= whiteMs) testWhite = false;
   while (Serial.available()) {
     char c = Serial.read();
     if (c != '\n' && c != '\r') { if (line.length() < 80) line += c; continue; }
@@ -4303,7 +4403,10 @@ static void pollSerial() {
     } else if (sscanf(line.c_str(), "drag %d %d %d %d %d", &a, &b, &x, &y, &ms) == 5) {
       injX1 = a; injY1 = b; injX2 = x; injY2 = y; injStart = millis(); injMs = constrain(ms, 50, 5000);
       Serial.printf("test: drag %d %d to %d %d over %d ms\n", a, b, x, y, ms);
-    } else if (line.length()) Serial.printf("test: unknown \"%s\" (tap X Y, drag X1 Y1 X2 Y2 MS)\n", line.c_str());
+    } else if (sscanf(line.c_str(), "pattern %d", &ms) == 1) {
+      whiteStart = millis(); whiteMs = constrain(ms, 100, 10000); testWhite = true;
+      Serial.printf("test: pattern for %d ms\n", (int)whiteMs);
+    } else if (line.length()) Serial.printf("test: unknown \"%s\" (tap X Y, drag X1 Y1 X2 Y2 MS, pattern MS)\n", line.c_str());
     line = "";
   }
 }
@@ -4414,7 +4517,7 @@ void loop() {
   }
 
   int tx, ty;
-  bool tap = pollTap(tx, ty);
+  bool tap = pollTap(tx, ty), tapped = tap;  // tapped: even one the tabs take, for the idle timers
   // Holding the clock for 3 s opens the developer menu.
   static uint32_t holdStart = 0;
   static bool holdFired = false;
@@ -4464,7 +4567,7 @@ void loop() {
     // Taps in content coordinates (the roster scrolls); a sideways swipe pages.
     int cy = ty - topH() + (int)scrollY, hy = ty - tabsH;
     int swiped = updateScroll(dt);  // every pass, so it sees each touch end
-    if (touchDown) rosterIdleMs = ms;
+    if (touchDown || tapped) rosterIdleMs = ms;
     bool close = tap && ((hy >= 0 && hy < HEADER_H && tx >= W - 134 && tx < W - 74) || (ty >= topH() && rosterClose.hit(tx, cy)));
     if (close || ms - rosterIdleMs > ROSTER_IDLE_MS) {
       closeRoster(now);
@@ -4477,7 +4580,7 @@ void loop() {
     // checklist's time (clWantsScreen); a change from the server, and each minute (due times), redraw it.
     int cy = ty - topH() + (int)scrollY;
     updateScroll(dt);
-    if (touchDown) clIdleMs = ms;
+    if (touchDown || tapped) clIdleMs = ms;
     bool close = !haveChecklist || enrolNow.active;
     if (!close && tap && ty >= topH()) checklistTap(tx, cy);
     else if (!close && !touchDown && velocity == 0 && (clRedraw || ms - clDrawnMs > 60000)) drawChecklist();
@@ -4509,9 +4612,10 @@ void loop() {
   static uint32_t statMs = 0, statFrames = 0;
   if (ms - statMs > 5000) {
     uint32_t calls = dbgCalls;
-    Serial.printf("panel %.1f fps  bounce calls %u  avg %u us  max %u us\n",
+    Serial.printf("panel %.1f fps  bounce calls %u  avg %u us  max %u us  heap %u largest %u\n",
                   (frameCount - statFrames) * 1000.0f / (ms - statMs), calls,
-                  calls ? dbgSumCycles / calls / 240 : 0, dbgMaxCycles / 240);
+                  calls ? dbgSumCycles / calls / 240 : 0, dbgMaxCycles / 240,
+                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     dbgMaxCycles = dbgSumCycles = dbgCalls = 0;
     statFrames = frameCount;
     statMs = ms;
