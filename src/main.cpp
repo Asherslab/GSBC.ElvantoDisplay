@@ -1872,7 +1872,8 @@ static void rebuildContent(time_t now) {
 
 static void publishHeader(int next);
 struct Checklist;
-static String clHeaderTitle(), clHeaderWhen();
+static String clHeaderTitle(), clHeaderWhen(), clHeaderWho();
+static String fitHead(const String &s, const lgfx::IFont *font, int maxW);
 static String clStatusLine(time_t now, uint8_t &color);
 
 static void drawHeader(time_t now, const String &st) {
@@ -1884,8 +1885,14 @@ static void drawHeader(time_t now, const String &st) {
     // The checklist tab's header: the station, then the service.
     header.setFont(&fonts::FreeSansBold18pt7b);
     header.setTextColor(C_TEXT);
-    header.drawString(clHeaderTitle(), 16, 18);
+    String title = clHeaderTitle();
+    header.drawString(title, 16, 18);
+    int wx = 16 + header.textWidth(title) + 14;
     header.setFont(&fonts::FreeSans12pt7b);
+    if (clHeaderWho().length() && W - 130 - wx > 60) {  // who's rostered on this station
+      header.setTextColor(C_DIM);
+      header.drawString(fitHead(clHeaderWho(), &fonts::FreeSans12pt7b, W - 130 - wx), wx, 26);
+    }
     header.setTextColor(C_ACCENT);
     header.drawString(clHeaderWhen(), 16, 62);
   } else if (plan.items.empty()) {
@@ -3006,10 +3013,10 @@ struct PStr {
 };
 
 struct ClTask { PStr id, title, hint, guide, by, reopened; bool before = true, needsCheck = false; time_t due = 0, at = 0; char st = 'o'; };
-struct ClStation { PStr name; uint8_t colour = C_ACCENT; std::vector<ClTask> tasks; };
+struct ClStation { PStr name, who; uint8_t colour = C_ACCENT; std::vector<ClTask> tasks; };
 struct ClCheck { PStr id, title, station, by; };
 struct Checklist {
-  String service, name, station;
+  String service, name, station, who;  // who: rostered on this station in Elvanto ("" if nobody, or an older server)
   bool overview = false;
   time_t start = 0;
   uint8_t colour = C_ACCENT;
@@ -3056,6 +3063,7 @@ static void parseChecklist() {
   cl.service = d["service"] | "";
   cl.name = d["name"] | "";
   cl.station = d["station"] | "";
+  cl.who = d["who"] | "";
   cl.overview = String(d["kind"] | "") == "overview";
   cl.start = d["start"] | 0L;
   int slot = 0;
@@ -3064,6 +3072,7 @@ static void parseChecklist() {
   for (JsonObject o : d["stations"].as<JsonArray>()) {
     ClStation st;
     st.name = PStr(o["name"].as<const char *>());
+    st.who = PStr(o["who"].as<const char *>());
     st.colour = stationColour(slot++, o["colour"] | "");
     for (JsonObject x : o["tasks"].as<JsonArray>()) st.tasks.push_back(taskFromJson(x));
     cl.stations.push_back(st);
@@ -3131,6 +3140,7 @@ static String clStatusLine(time_t now, uint8_t &color) {
 }
 
 static String clHeaderTitle() { return cl.station; }
+static String clHeaderWho() { return cl.who; }
 static String clHeaderWhen() {
   if (!cl.service.length()) return "No service on show";
   struct tm l;
@@ -3249,10 +3259,11 @@ static String taskNote(const ClTask &t, bool done, uint8_t &color) {
   return "";
 }
 
-// A card: measured with body(nullptr, y), then drawn behind body(s, y). Returns where the next card goes.
+// A card: measured with body(nullptr, y), then drawn behind body(s, y). Returns where the next card goes. The title
+// has who's on it beside it, dimmer, when there's room.
 template <typename Body>
 static int card(LGFX_Sprite *s, int y, uint8_t colour, const String &title, const String &count, int done, int total,
-                int expand, Body body) {
+                int expand, Body body, const String &who = String()) {
   const int headH = total ? 60 : 52;
   int end = body(nullptr, y + headH) + 8;
   if (s) {
@@ -3273,6 +3284,12 @@ static int card(LGFX_Sprite *s, int y, uint8_t colour, const String &title, cons
     s->setTextDatum(textdatum_t::top_right);
     s->drawString(count, rx, y + 18);
     s->setTextDatum(textdatum_t::top_left);
+    if (who.length()) {
+      s->setFont(&fonts::FreeSansBold12pt7b);
+      int wx = CX + 22 + s->textWidth(title) + 10, room = rx - s->textWidth(count) - 12 - wx;
+      s->setFont(&fonts::FreeSans9pt7b);
+      if (room > 40) s->drawString(fitHead(who, &fonts::FreeSans9pt7b, room), wx, y + 18);
+    }
     if (total) {
       int bx = CX + 22, bw = CW - 38;
       s->fillRoundRect(bx, y + 46, bw, 6, 3, C_RULE);
@@ -3405,7 +3422,7 @@ static int checklistLayout(LGFX_Sprite *s, time_t now) {
           return ry + 34;
         }
         return taskRows(c, ry, st.tasks, ph, true, now);
-      });
+      }, String(st.who));
     }
     if (!cl.tasks.empty()) {
       int done = countDone(cl.tasks, 2), total = cl.tasks.size();
