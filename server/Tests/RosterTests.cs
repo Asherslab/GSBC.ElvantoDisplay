@@ -1,0 +1,330 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using GSBC.ElvantoDisplay.Contracts;
+using GSBC.ElvantoDisplay.Server;
+using GSBC.ElvantoDisplay.Server.Data;
+using GSBC.ElvantoDisplay.Server.Rosters;
+
+namespace GSBC.ElvantoDisplay.Tests;
+
+/// <summary>The roster planner: the plan itself (no database), and its API over a fake Elvanto.</summary>
+public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
+{
+    static readonly TimeSpan Local = ElvantoClient.Local;
+    static readonly (string, string)[] Stations = [("Presenter PC", "#2f5fd0"), ("Mixer", "#1f9e6e"), ("Livestream", "#8b5cf6"), ("Director", "#d9d4c7")];
+    static readonly ServiceType Morning = new("type-am", "Sunday Morning Service"), Night = new("type-pm", "Sunday Night Service");
+
+    // The desk's department: two teams, the same positions in each. A trainee position filled now and then.
+    static DeskPosition P(string team, string name) => new($"{team}/{name}", "Production Ministry", team, name);
+    static readonly string[] Core = ["Presenter PC", "Mixer", "Live Stream", "Director"];
+    static readonly DeskPosition Song = new("song", "Services", "Stage leadership", "Song Leader");
+
+    static List<DeskPosition> Team(string team) => [.. Core.Select(n => P(team, n)), P(team, "Mixer - Trainee"), P(team, "Ministry Leader")];
+
+    sealed record Who(string Id, string Name, params string[] Positions);
+
+    // Eight people. Ann and Ben do anything; the rest one or two positions. Hal is in another department only.
+    static readonly Who[] Everyone =
+    [
+        new("ann", "Ann Archer", "Presenter PC", "Mixer", "Live Stream", "Director"),
+        new("ben", "Ben Brown", "Presenter PC", "Mixer", "Live Stream", "Director"),
+        new("cat", "Cat Clark", "Presenter PC"),
+        new("dan", "Dan Dodd", "Presenter PC", "Live Stream"),
+        new("eve", "Eve Evans", "Mixer"),
+        new("fay", "Fay Ford", "Mixer", "Director"),
+        new("gus", "Gus Gray", "Live Stream", "Director"),
+        new("ivy", "Ivy Irwin", "Mixer - Trainee"),
+    ];
+
+    /// <summary>Signed in, sending Origin as a browser does: the server refuses a signed-in POST without it.</summary>
+    async Task<HttpClient> SignedInAsync(params string[] permissions)
+    {
+        HttpClient client = await desk.SignedInAsync(permissions);
+        client.DefaultRequestHeaders.Add("Origin", DeskFactory.PublicUrl);
+        return client;
+    }
+
+    static DateOnly Today => RosterPlan.Day(DateTimeOffset.UtcNow);
+
+    static DateTimeOffset At(DateOnly d, int hour) => new(d.ToDateTime(new TimeOnly(hour, 30)), Local);
+
+    /// <summary>
+    /// Sundays from 26 weeks ago to <paramref name="weeksAhead"/> on, morning and night. Past ones fully rostered by
+    /// rotating everyone; with <paramref name="crews"/>, the night has the morning's people. Future ones in Elvanto, empty.
+    /// </summary>
+    static RosterData Data(bool crews, int weeksAhead = 2)
+    {
+        DateOnly sunday = Today.AddDays(-(int)Today.DayOfWeek);   // this week's Sunday (today, if it is one)
+        List<ElvantoService> services = [];
+        for (int w = -26; w <= weeksAhead; w++)
+        {
+            DateOnly d = sunday.AddDays(7 * w);
+            bool past = d < Today;
+            foreach ((ServiceType type, string team, int hour) in new[] { (Morning, "Sunday AM", 10), (Night, "Sunday PM", 18) })
+            {
+                List<DeskPosition> positions = [.. Team(team), Song];
+                List<DeskAssignment> people = [];
+                if (past)
+                {
+                    // The morning's people, by position, for a crew; else people who weren't on it, where they can be.
+                    HashSet<string> morning = [.. services.LastOrDefault(s => s.Type == Morning && RosterPlan.Day(s.Start) == d)?.People.Select(a => a.PersonId) ?? []];
+                    foreach ((string pos, int k) in Core.Select((p, i) => (p, i)))
+                    {
+                        Who[] can = [.. Everyone.Where(e => e.Positions.Contains(pos))];
+                        Who who = can[(((w + k) % can.Length) + can.Length) % can.Length];
+                        if (team == "Sunday PM" && !crews)
+                            who = can.Where(c => !morning.Contains(c.Id) && people.All(a => a.PersonId != c.Id)).Append(who).First();
+                        if (people.Any(a => a.PersonId == who.Id)) who = can.First(c => people.All(a => a.PersonId != c.Id));
+                        people.Add(new DeskAssignment($"{team}/{pos}", who.Id, who.Name));
+                    }
+                    if (w % 5 == 0) people.Add(new DeskAssignment($"{team}/Mixer - Trainee", "ivy", "Ivy Irwin"));
+                }
+                services.Add(new ElvantoService($"{team}-{d:yyyyMMdd}", type.Name, At(d, hour).ToUniversalTime(), type, positions, people));
+            }
+        }
+        List<ElvantoPerson> members = [.. Everyone.Select(e => new ElvantoPerson(e.Id, e.Name,
+            [.. new[] { "Sunday AM", "Sunday PM" }.SelectMany(t => e.Positions.Select(n => P(t, n)))]))];
+        members.Add(new ElvantoPerson("hal", "Hal Hill", [Song]));
+        members.Add(new ElvantoPerson("nia", "Nia New", [P("Sunday AM", "Director")]));   // new to the team: never rostered
+        return new RosterData(services, members, At(sunday.AddDays(-7 * 26), 0), DateTimeOffset.UtcNow);
+    }
+
+    static RosterPlan Plan(RosterData data, IEnumerable<RosterPick>? picks = null, IEnumerable<RosterAway>? away = null, IEnumerable<RosterPerson>? rules = null,
+        IEnumerable<RosterSkip>? skips = null) =>
+        new(data, Stations, picks ?? [], skips ?? [], away ?? [], rules ?? [], DateTimeOffset.UtcNow);
+
+    static (int Year, int Month) NextMonth() => (Today.AddMonths(1).Year, Today.AddMonths(1).Month);
+
+    [Fact]
+    public void The_desk_department_teams_and_weekly_services_come_from_Elvanto()
+    {
+        RosterPlan plan = Plan(Data(crews: false));
+        Assert.Equal("Production Ministry", plan.Department);
+        DateOnly until = plan.ElvantoUntil!.Value;
+        // Past Elvanto's last service, both weekly types are expected each Sunday, at their usual time.
+        List<RosterPlan.Slot> expected = [.. plan.Slots.Where(s => s.Service is null)];
+        Assert.NotEmpty(expected);
+        Assert.All(expected, s => Assert.True(s.Date > until && s.Date.DayOfWeek == DayOfWeek.Sunday));
+        Assert.All(expected.Where(s => s.Team == "Sunday PM"), s => Assert.True(s.Start.ToOffset(Local).Hour == 18));
+        // Core: the four positions filled every week; not the trainee (now and then) nor Ministry Leader (never: not shown).
+        RosterPlan.Slot next = expected.First(s => s.Team == "Sunday AM");
+        Assert.Equal(4, next.Core.Count);
+        Assert.Equal<string>([.. Core, "Mixer - Trainee"], next.Positions.Select(p => p.Name));
+    }
+
+    [Fact]
+    public void Auto_fill_fills_the_core_positions_fairly_and_keeps_to_away_dates_and_limits()
+    {
+        RosterData data = Data(crews: false);
+        (int year, int month) = NextMonth();
+        DateOnly first = new(year, month, 1);
+        RosterAway away = new() { Id = Guid.NewGuid(), PersonId = "ann", PersonName = "Ann Archer", From = first, To = first.AddDays(13) };
+        RosterPerson fay = new() { PersonId = "fay", PersonName = "Fay Ford", MaxPerMonth = 1 };
+        RosterPlan plan = Plan(data, away: [away], rules: [fay]);
+
+        (List<RosterPick> save, _, int left) = plan.Fill(year, month, redo: false, "Tester");
+        Assert.Equal(0, left);
+        List<RosterPlan.Slot> slots = [.. plan.Slots.Where(s => s.Date.Year == year && s.Date.Month == month)];
+        Assert.Equal(slots.Count * 4, save.Count);
+        Assert.All(save, p => Assert.True(p.Auto && !p.PositionId.EndsWith("Trainee")));
+        // Everyone on a position they're in Elvanto's team for, once per service, never while away, Fay once at most.
+        foreach (RosterPick p in save)
+            Assert.Contains(p.PositionId, data.People.Single(e => e.Id == p.PersonId).Positions.Select(x => x.Id));
+        Assert.All(save.GroupBy(p => p.Slot), g => Assert.True(g.Select(p => p.PersonId).Distinct().Count() == 4));
+        Assert.All(save.Where(p => p.PersonId == "ann"), p => Assert.True(p.Date > away.To));
+        Assert.True(save.Where(p => p.PersonId == "fay").Select(p => p.Date).Distinct().Count() <= 1);
+        // Fair: of those who could do the same positions, no one gets far more than another.
+        int Count(string id) => save.Count(p => p.PersonId == id);
+        Assert.True(Math.Abs(Count("eve") - Count("ben")) <= slots.Count);
+        Assert.True(save.Select(p => p.PersonId).Distinct().Count() >= 6);
+    }
+
+    [Fact]
+    public void A_team_that_does_both_services_of_a_day_is_rostered_as_a_crew()
+    {
+        RosterPlan crews = Plan(Data(crews: true)), apart = Plan(Data(crews: false));
+        Assert.True(crews.SameDayCrews);
+        Assert.False(apart.SameDayCrews);
+
+        (int year, int month) = NextMonth();
+        (List<RosterPick> save, _, _) = crews.Fill(year, month, false, "Tester");
+        // Night and morning of the same Sunday: mostly the same people, on the same positions.
+        int same = 0, total = 0;
+        foreach (var day in save.GroupBy(p => p.Date))
+        {
+            var am = day.Where(p => p.PositionId.StartsWith("Sunday AM")).ToDictionary(p => p.PositionId.Split('/')[1], p => p.PersonId);
+            foreach (RosterPick p in day.Where(p => p.PositionId.StartsWith("Sunday PM")))
+            {
+                total++;
+                if (am.GetValueOrDefault(p.PositionId.Split('/')[1]) == p.PersonId) same++;
+            }
+        }
+        Assert.True(total > 0);
+        Assert.True((same * 2) >= total);
+
+        (List<RosterPick> spread, _, _) = apart.Fill(year, month, false, "Tester");
+        Assert.True(spread.GroupBy(p => (p.Date, p.PersonId)).Count(g => g.Count() > 1) < spread.Count / 4);
+    }
+
+    [Fact]
+    public void Redoing_auto_fill_keeps_choices_made_by_a_person()
+    {
+        RosterData data = Data(crews: false);
+        (int year, int month) = NextMonth();
+        RosterPlan.Slot slot = Plan(data).Slots.First(s => s.Date.Year == year && s.Date.Month == month && s.Team == "Sunday AM");
+        RosterPick mine = new() { Slot = slot.Key, PositionId = "Sunday AM/Mixer", Date = slot.Date, PersonId = "eve", PersonName = "Eve Evans" };
+        RosterPick nobody = new() { Slot = slot.Key, PositionId = "Sunday AM/Director", Date = slot.Date, PersonId = "", PersonName = "" };
+        RosterPlan plan = Plan(data, picks: [mine, nobody]);
+        (List<RosterPick> save, _, _) = plan.Fill(year, month, redo: true, "Tester");
+        Assert.DoesNotContain(save, p => p.Slot == slot.Key && (p.PositionId == mine.PositionId || p.PositionId == nobody.PositionId));
+        // Eve, on the Mixer, isn't put on another position of that service.
+        Assert.All(save.Where(p => p.Slot == slot.Key), p => Assert.True(p.PersonId != "eve"));
+    }
+
+    [Fact]
+    public void Candidates_say_why_someone_cannot_or_should_not()
+    {
+        RosterData data = Data(crews: false);
+        (int year, int month) = NextMonth();
+        string key = Plan(data).Slots.First(s => s.Date.Year == year && s.Date.Month == month && s.Team == "Sunday AM").Key;
+        RosterPlan.Slot slot = Plan(data).Find(key)!;
+        RosterAway away = new() { Id = Guid.NewGuid(), PersonId = "ben", PersonName = "Ben Brown", From = slot.Date, To = slot.Date, Note = "Camping" };
+        RosterPerson hold = new() { PersonId = "fay", PersonName = "Fay Ford", OnHold = true };
+        RosterPick mixer = new() { Slot = slot.Key, PositionId = "Sunday AM/Mixer", Date = slot.Date, PersonId = "ann", PersonName = "Ann Archer" };
+        RosterPlan plan = Plan(data, picks: [mixer], away: [away], rules: [hold]);
+        slot = plan.Find(key)!;
+
+        List<RosterCandidate> list = plan.Candidates(slot, slot.Positions.Single(p => p.Name == "Director"));
+        Assert.Equal("Away: Camping", list.Single(c => c.PersonId == "ben").Blocked);
+        Assert.Equal("On hold", list.Single(c => c.PersonId == "fay").Blocked);
+        Assert.Equal("On Mixer at this service", list.Single(c => c.PersonId == "ann").Blocked);
+        Assert.False(list.Single(c => c.PersonId == "cat").InTeam);
+        Assert.DoesNotContain(list, c => c.PersonId == "hal");   // not in the department
+        Assert.Contains("Nothing else near", list.Single(c => c.PersonId == "nia").Notes);
+        Assert.Contains(list.First().PersonId, new[] { "gus", "nia" });   // the only ones in the team and free
+    }
+
+    // --- The API ----------------------------------------------------------------------------------------------------------
+
+    [Fact]
+    public async Task Anyone_signed_in_reads_the_month_and_only_planners_change_it()
+    {
+        desk.Roster.Data = Data(crews: false);
+        HttpClient reader = await SignedInAsync();
+        HttpClient planner = await SignedInAsync(Permissions.Roster);
+        // The month of the next Sunday: Elvanto has it, and the one after.
+        string month = $"{Today.AddDays((7 - (int)Today.DayOfWeek) % 7):yyyy-MM}";
+
+        RosterMonthView view = await (await reader.GetAsync($"/api/roster/month?m={month}", TestContext.Current.CancellationToken)).JsonAsync<RosterMonthView>();
+        Assert.Null(view.Problem);
+        Assert.Equal("Production Ministry", view.Department);
+        Assert.Equal<string>(["Presenter PC", "Mixer", "Mixer - Trainee", "Live Stream", "Director"], view.Columns.Select(c => c.Name));
+        Assert.Equal("#1f9e6e", view.Columns.Single(c => c.Name == "Mixer").Colour);
+        Assert.Equal("#1f9e6e", view.Columns.Single(c => c.Name == "Mixer - Trainee").Colour);
+        Assert.Equal("#8b5cf6", view.Columns.Single(c => c.Name == "Live Stream").Colour);
+        Assert.DoesNotContain("hal", view.People.Select(p => p.PersonId));
+
+        // The next Sunday in Elvanto, empty: plan its mixer. Elvanto has the service, so it's to be entered there.
+        RosterRow row = view.Rows.First(r => !r.Past && r.ServiceId is not null && r.Team == "Sunday AM");
+        RosterPickRequest pick = new(row.Key, "Sunday AM/Mixer", "eve");
+        Assert.Equal(HttpStatusCode.Forbidden, (await reader.PostAsJsonAsync("/api/roster/pick", pick, TestContext.Current.CancellationToken)).StatusCode);
+        (await planner.PostAsJsonAsync("/api/roster/pick", pick, TestContext.Current.CancellationToken)).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.BadRequest, (await planner.PostAsJsonAsync("/api/roster/pick", pick with { PersonId = "hal" }, TestContext.Current.CancellationToken)).StatusCode);
+
+        view = await (await reader.GetAsync($"/api/roster/month?m={row.Date:yyyy-MM}", TestContext.Current.CancellationToken)).JsonAsync<RosterMonthView>();
+        RosterCell cell = view.Rows.Single(r => r.Key == row.Key).Cells.Single(c => c.Column == "Mixer");
+        Assert.Equal(new RosterName("eve", "Eve Evans", RosterStates.ToEnter, false), cell.People.Single());
+        Assert.Equal<RosterEntryLine>([new RosterEntryLine("Sunday AM Mixer", "Eve Evans")], view.ToEnter.Single(g => g.ServiceId == row.ServiceId).Lines);
+
+        // Once it is entered in Elvanto, it's Elvanto's, and nothing is left to enter.
+        RosterData data = desk.Roster.Data;
+        desk.Roster.Data = data with
+        {
+            Services = [.. data.Services.Select(s => s.Id == row.ServiceId ? s with { People = [new DeskAssignment("Sunday AM/Mixer", "eve", "Eve Evans")] } : s)],
+        };
+        view = await (await reader.GetAsync($"/api/roster/month?m={row.Date:yyyy-MM}", TestContext.Current.CancellationToken)).JsonAsync<RosterMonthView>();
+        Assert.Equal(RosterStates.Elvanto, view.Rows.Single(r => r.Key == row.Key).Cells.Single(c => c.Column == "Mixer").People.Single().State);
+        Assert.DoesNotContain(view.ToEnter, g => g.ServiceId == row.ServiceId);
+        // And Elvanto's own can't be changed here.
+        Assert.Equal(HttpStatusCode.Conflict, (await planner.PostAsJsonAsync("/api/roster/pick", pick with { PersonId = "fay" }, TestContext.Current.CancellationToken)).StatusCode);
+    }
+
+    [Fact]
+    public async Task A_planner_fills_a_month_skips_a_week_and_records_who_is_away()
+    {
+        desk.Roster.Data = Data(crews: false, weeksAhead: 0);
+        HttpClient planner = await SignedInAsync(Permissions.Roster);
+        (int year, int month) = NextMonth();
+        string m = $"{year:0000}-{month:00}";
+        CancellationToken ct = TestContext.Current.CancellationToken;
+
+        RosterMonthView view = await (await planner.GetAsync($"/api/roster/month?m={m}", ct)).JsonAsync<RosterMonthView>();
+        RosterRow first = view.Rows.First(r => r.Expected);
+        // A week with no service: not filled, and not a gap.
+        (await planner.PostAsJsonAsync("/api/roster/skip", new RosterSkipRequest(first.Key, true), ct)).EnsureSuccessStatusCode();
+        // Gus is away all month.
+        RosterAwayView away = await (await planner.PostAsJsonAsync("/api/roster/away",
+            new RosterAwayRequest("gus", new DateOnly(year, month, 1), new DateOnly(year, month, 1).AddMonths(1).AddDays(-1), "Overseas"), ct)).JsonAsync<RosterAwayView>();
+
+        RosterFillResult filled = await (await planner.PostAsJsonAsync("/api/roster/fill", new RosterFillRequest(m, false), ct)).JsonAsync<RosterFillResult>();
+        Assert.Equal(0, filled.Left);
+        Assert.Equal((view.Rows.Count - 1) * 4, filled.Filled);
+
+        view = await (await planner.GetAsync($"/api/roster/month?m={m}", ct)).JsonAsync<RosterMonthView>();
+        Assert.Equal(0, view.Gaps);
+        Assert.True(view.Rows.Single(r => r.Key == first.Key).Skipped);
+        Assert.All(view.Rows.Single(r => r.Key == first.Key).Cells, c => Assert.True(c.People.Count == 0));
+        Assert.All(view.Rows.Where(r => !r.Skipped).SelectMany(r => r.Cells).Where(c => c.Core), c => Assert.True(c.People.Single().State == RosterStates.Planned && c.People.Single().Auto));
+        Assert.DoesNotContain(view.Rows.SelectMany(r => r.Cells).SelectMany(c => c.People), p => p.PersonId == "gus");
+        Assert.Equal(away, view.People.Single(p => p.PersonId == "gus").Away.Single());
+
+        // Filling again changes nothing; candidates for a cell put the away last.
+        Assert.Equal(0, (await (await planner.PostAsJsonAsync("/api/roster/fill", new RosterFillRequest(m, false), ct)).JsonAsync<RosterFillResult>()).Filled);
+        RosterRow row = view.Rows.First(r => !r.Skipped);
+        List<RosterCandidate> list = await (await planner.GetAsync($"/api/roster/candidates?key={Uri.EscapeDataString(row.Key)}&position={Uri.EscapeDataString(row.Team + "/Director")}", ct))
+            .JsonAsync<List<RosterCandidate>>();
+        Assert.Equal("gus", list.Last(c => c.InTeam).PersonId);
+        Assert.Equal("Away: Overseas", list.Single(c => c.PersonId == "gus").Blocked);
+
+        (await planner.PostAsJsonAsync("/api/roster/away/remove", new RosterAwayIdRequest(away.Id), ct)).EnsureSuccessStatusCode();
+        (await planner.PostAsJsonAsync("/api/roster/person", new RosterPersonRequest("gus", 2, false), ct)).EnsureSuccessStatusCode();
+        view = await (await planner.GetAsync($"/api/roster/month?m={m}", ct)).JsonAsync<RosterMonthView>();
+        RosterPersonView gus = view.People.Single(p => p.PersonId == "gus");
+        Assert.Empty(gus.Away);
+        Assert.Equal(2, gus.MaxPerMonth);
+    }
+
+    [Fact]
+    public async Task The_screens_roster_gives_each_position_its_station_glass()
+    {
+        var cache = desk.Services.GetRequiredService<RunSheetCache>();
+        DateTimeOffset start = DateTimeOffset.UtcNow.AddHours(2);
+        cache.Current = new RunSheet("svc-glass", "Morning", start, [], "", "", DateTimeOffset.UtcNow);
+        cache.Roster = [new RosterService("svc-glass", "Morning", start,
+            [new("Sunday AM", "Live Stream", ["Isaac Stanley"]), new("Sunday AM", "Mixer - Trainee", ["Danny Tran"]), new("Stage leadership", "Song Leader", ["Tim Haycock"])])];
+        HttpClient client = await SignedInAsync();
+        JsonElement json = await (await client.GetAsync("/roster", TestContext.Current.CancellationToken)).JsonAsync<JsonElement>();
+        Assert.Equal<string?>(["#8b5cf6", "#1f9e6e", ""],
+            json.GetProperty("services")[0].GetProperty("positions").EnumerateArray().Select(p => p.GetProperty("c").GetString()));
+    }
+
+    [Fact]
+    public async Task Elvanto_failing_is_said_in_words()
+    {
+        HttpClient reader = await SignedInAsync();
+        desk.Roster.Fail = new InvalidOperationException("Elvanto: Invalid API Key.");
+        try
+        {
+            RosterMonthView view = await (await reader.GetAsync("/api/roster/month?m=2026-13", TestContext.Current.CancellationToken)).JsonAsync<RosterMonthView>();
+            Assert.Equal($"{Today:yyyy-MM}", view.Month);   // not a month: this one
+            Assert.Equal("Couldn't read Elvanto: Elvanto: Invalid API Key.", view.Problem);
+            Assert.Empty(view.Rows);
+        }
+        finally
+        {
+            desk.Roster.Fail = null;
+        }
+    }
+}

@@ -233,3 +233,80 @@ public sealed record WikiPreviewRequest(string Body, string? Slug = null);
 public sealed record WikiFileView(Guid Id, string Url, string Markdown);
 
 public sealed record WikiPreviewView(string Html);
+
+// --- Roster (docs/desk.md, "Roster planner") ----------------------------------------------------------------------------
+
+/// <summary>Where a name on the roster stands against Elvanto, which can't be written to: the plan is entered there by hand.</summary>
+public static class RosterStates
+{
+    /// <summary>Rostered in Elvanto (planned here or not).</summary>
+    public const string Elvanto = "elvanto";
+
+    /// <summary>Planned here; Elvanto has the service, but not this person on it yet.</summary>
+    public const string ToEnter = "to-enter";
+
+    /// <summary>Planned here; Elvanto has no such service yet.</summary>
+    public const string Planned = "planned";
+}
+
+/// <summary>A column of the month: a position name ("Mixer", "Mixer - Trainee"), in its station's glass if it has one.</summary>
+public sealed record RosterColumn(string Name, string? Colour, bool Core);
+
+/// <summary>Someone on a cell. <c>Warn</c>: why they shouldn't be ("Away: Camping", "On hold"), as the plan stands now.</summary>
+public sealed record RosterName(string PersonId, string Name, string State, bool Auto = false, string? Warn = null);
+
+/// <summary>
+/// One position of one service. <c>PositionId</c> null: the service has no such position. <c>Core</c>: filled at most
+/// services, so auto-fill fills it. <c>Planned</c>: who was planned, when Elvanto has someone else. <c>Nobody</c>: left
+/// empty on purpose.
+/// </summary>
+public sealed record RosterCell(string Column, string? PositionId, bool Core, IReadOnlyList<RosterName> People, string? Planned = null, bool Nobody = false);
+
+/// <summary>
+/// A service in the month. <c>Key</c>: the plan's slot. <c>ServiceId</c>: Elvanto's, once it has the service.
+/// <c>Expected</c>: not in Elvanto yet, expected from its type's weekly pattern; <c>Skipped</c>: marked as no service.
+/// </summary>
+public sealed record RosterRow(string Key, DateOnly Date, DateTimeOffset Start, string Name, string Team, string? ServiceId,
+    bool Past, bool Expected, bool Skipped, IReadOnlyList<RosterCell> Cells);
+
+public sealed record RosterAwayView(Guid Id, string PersonId, string Name, DateOnly From, DateOnly To, string? Note);
+
+/// <summary>
+/// Someone on the team: their services and days on the desk this month, the nearest before and after, their positions in
+/// Elvanto, and the planner's limits (<c>MaxPerMonth</c>: days).
+/// </summary>
+public sealed record RosterPersonView(string PersonId, string Name, int ThisMonth, int Days, DateOnly? Last, DateOnly? Next,
+    IReadOnlyList<string> Positions, int? MaxPerMonth, bool OnHold, IReadOnlyList<RosterAwayView> Away);
+
+public sealed record RosterEntryLine(string Position, string Person);
+
+/// <summary>A service Elvanto has, with the planned people still to be entered on it there.</summary>
+public sealed record RosterEnterGroup(string ServiceId, string Name, DateTimeOffset Start, IReadOnlyList<RosterEntryLine> Lines);
+
+/// <summary>
+/// The roster for a month ("2027-01"). <c>Problem</c>: Elvanto couldn't be read (the rest is empty) or has no desk
+/// department. <c>Gaps</c>: core positions of coming services with nobody. <c>ElvantoUntil</c>: its last desk service.
+/// <c>ToEnter</c>: every coming service's, not just this month's. <c>SameDayCrews</c>: the team mostly does every service of
+/// a day, so the planner counts days, not services (Rosters/RosterPlan.cs).
+/// </summary>
+public sealed record RosterMonthView(string Month, string Department, DateTimeOffset? Fetched, string? Problem,
+    IReadOnlyList<RosterColumn> Columns, IReadOnlyList<RosterRow> Rows, IReadOnlyList<RosterPersonView> People,
+    IReadOnlyList<RosterEnterGroup> ToEnter, int Gaps, DateOnly? ElvantoUntil, string? EarliestMonth = null, bool SameDayCrews = false);
+
+/// <summary>Who could fill a cell, best first. <c>Blocked</c>: why they can't (away, on hold, already on this service).</summary>
+public sealed record RosterCandidate(string PersonId, string Name, string? Blocked, IReadOnlyList<string> Notes, bool InTeam);
+
+/// <summary>PersonId null: clear the cell (auto-fill may fill it); "": nobody, on purpose.</summary>
+public sealed record RosterPickRequest(string Key, string PositionId, string? PersonId);
+
+public sealed record RosterFillRequest(string Month, bool Redo);
+
+public sealed record RosterFillResult(int Filled, int Left);
+
+public sealed record RosterSkipRequest(string Key, bool Skip);
+
+public sealed record RosterAwayRequest(string PersonId, DateOnly From, DateOnly To, string? Note);
+
+public sealed record RosterAwayIdRequest(Guid Id);
+
+public sealed record RosterPersonRequest(string PersonId, int? MaxPerMonth, bool OnHold);

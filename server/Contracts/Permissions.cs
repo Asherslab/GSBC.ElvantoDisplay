@@ -25,6 +25,9 @@ public static class Permissions
     /// <summary>Write, rename and remove wiki pages, and choose which may be opened from the desk.</summary>
     public const string WikiEdit = "wiki.edit";
 
+    /// <summary>Plan the desk roster, auto-fill it, and record who is away.</summary>
+    public const string Roster = "roster.plan";
+
     /// <summary>Every permission, with what it allows, for the people page and the built-in Admin role.</summary>
     public static readonly IReadOnlyList<(string Name, string Description)> All =
     [
@@ -34,6 +37,7 @@ public static class Permissions
         (Direct, "Tick any station's tasks and check them as Director"),
         (WikiRead, "Read the wiki"),
         (WikiEdit, "Write and remove wiki pages"),
+        (Roster, "Plan the desk roster and record who is away"),
     ];
 
     /// <summary>The claim a signed-in person carries once for each permission they hold.</summary>

@@ -24,6 +24,9 @@ public sealed class DeskFactory : WebApplicationFactory<Program>, IAsyncLifetime
     /// <summary>The releases the server sees, in place of GitHub's.</summary>
     public FakeReleases Releases { get; } = new();
 
+    /// <summary>Elvanto's rosters and teams, as a test sets them, for the roster planner.</summary>
+    public FakeRoster Roster { get; } = new();
+
     readonly PostgreSqlContainer _db = new PostgreSqlBuilder().WithImage("postgres:17-alpine").Build();
 
     public async ValueTask InitializeAsync()
@@ -51,6 +54,7 @@ public sealed class DeskFactory : WebApplicationFactory<Program>, IAsyncLifetime
         {
             s.AddTransient<IStartupFilter, SignInRoute>();
             s.AddSingleton<IReleaseSource>(Releases);   // never GitHub
+            s.AddSingleton<GSBC.ElvantoDisplay.Server.Rosters.IRosterSource>(Roster);   // never Elvanto
         });
     }
 
@@ -123,4 +127,16 @@ public sealed class FakeReleases : IReleaseSource
     public Task<List<Release>> ListAsync(CancellationToken ct) { lock (List) return Task.FromResult(List.ToList()); }
 
     public Task<byte[]> DownloadAsync(Release release, CancellationToken ct) { lock (List) return Task.FromResult(Bytes[release.Version]); }
+}
+
+/// <summary>Elvanto's services and department members, as a test sets them.</summary>
+public sealed class FakeRoster : GSBC.ElvantoDisplay.Server.Rosters.IRosterSource
+{
+    public GSBC.ElvantoDisplay.Server.Rosters.RosterData Data { get; set; } = new([], [], DateTimeOffset.UtcNow.AddMonths(-6), DateTimeOffset.UtcNow);
+
+    /// <summary>Set: Elvanto can't be read.</summary>
+    public Exception? Fail { get; set; }
+
+    public Task<GSBC.ElvantoDisplay.Server.Rosters.RosterData> GetAsync(bool fresh = false, CancellationToken ct = default) =>
+        Fail is { } e ? Task.FromException<GSBC.ElvantoDisplay.Server.Rosters.RosterData>(e) : Task.FromResult(Data);
 }

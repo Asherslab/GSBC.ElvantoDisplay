@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using GSBC.ElvantoDisplay.Contracts;
 using GSBC.ElvantoDisplay.Server;
+using GSBC.ElvantoDisplay.Server.Rosters;
 using GSBC.ElvantoDisplay.Server.Accounts;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -81,6 +82,35 @@ public sealed class McpTests(DeskFactory desk) : IClassFixture<DeskFactory>
         JsonElement live = roster.GetProperty("stations").EnumerateArray().Single(s => s.GetProperty("station").GetString() == "Livestream");
         Assert.Equal("Graham Inman", live.GetProperty("who").GetString());
         Assert.True((await CallAsync(token, "roster", new { serviceId = "no-such" })).GetProperty("isError").GetBoolean());
+    }
+
+    [Fact]
+    public async Task The_desk_roster_month_reads_for_anyone_and_away_needs_the_roster_permission()
+    {
+        DeskPosition mixer = new("pos-mixer", "Production Ministry", "Sunday AM", "Mixer");
+        desk.Roster.Data = new RosterData(
+            [new ElvantoService("svc-month", "Sunday Morning Service", DateTimeOffset.UtcNow.AddDays(3), null, [mixer], [new DeskAssignment("pos-mixer", "p-eve", "Eve Evans")])],
+            [new ElvantoPerson("p-eve", "Eve Evans", [mixer])], DateTimeOffset.UtcNow.AddMonths(-6), DateTimeOffset.UtcNow);
+        string month = $"{DateTimeOffset.UtcNow.AddDays(3).ToOffset(ElvantoClient.Local):yyyy-MM}";
+
+        (string reader, _) = await ConnectAsync(await desk.SignedInAsync());
+        JsonElement r = await CallAsync(reader, "desk_roster_month", new { month });
+        Assert.False(r.TryGetProperty("isError", out JsonElement e) && e.GetBoolean(), r.GetRawText());
+        JsonElement view = JsonDocument.Parse(r.GetProperty("content")[0].GetProperty("text").GetString()!).RootElement;
+        Assert.Equal("Production Ministry", view.GetProperty("department").GetString());
+        JsonElement person = view.GetProperty("services")[0].GetProperty("positions")[0].GetProperty("people")[0];
+        Assert.Equal("Eve Evans", person.GetProperty("name").GetString());
+        Assert.Equal(RosterStates.Elvanto, person.GetProperty("state").GetString());
+
+        object away = new { name = "eve evans", from = "2030-01-01", to = "2030-01-07", note = "Holidays" };
+        JsonElement refused = await CallAsync(reader, "record_away", away);
+        Assert.True(refused.GetProperty("isError").GetBoolean());
+        Assert.Contains("roster.plan permission", refused.GetRawText());
+
+        (string planner, _) = await ConnectAsync(await desk.SignedInAsync(Permissions.Roster));
+        JsonElement ok = await CallAsync(planner, "record_away", away);
+        Assert.False(ok.TryGetProperty("isError", out e) && e.GetBoolean(), ok.GetRawText());
+        Assert.Contains("Eve Evans", ok.GetRawText());
     }
 
     [Fact]

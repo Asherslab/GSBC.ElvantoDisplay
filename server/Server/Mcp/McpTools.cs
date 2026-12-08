@@ -25,7 +25,8 @@ public static class McpEndpoint
             .WithHttpTransport(o => o.Stateless = true)
             .WithTools<FleetTools>()
             .WithTools<ChecklistTools>()
-            .WithTools<WikiTools>();
+            .WithTools<WikiTools>()
+            .WithTools<RosterTools>();
     }
 
     public static void MapMcpEndpoint(this WebApplication app)
