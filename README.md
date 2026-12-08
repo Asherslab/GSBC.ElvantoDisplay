@@ -28,6 +28,22 @@ the server pushes it to every display over the events stream, so it shows on the
 
 ## Connection to the server
 
+The server is `production.baptist.com.au`, always over TLS, its certificate checked against ESP-IDF's built-in
+root store. On site a display connects to the node's IP (`192.168.3.150`, the `server` in `config.json`) and
+names the host for TLS, since nobody here controls the building's DNS; anywhere else that fails and it goes
+through the Cloudflare tunnel by name, trying the LAN again every 5 minutes. The developer menu shows which.
+A TLS handshake costs the ESP32 1.3 to 1.8 s (elliptic-curve maths in software), so nothing the screen waits on
+opens a connection when it can avoid it.
+
+### Approving a screen
+
+Every request carries the screen's token. A screen without one, or whose token was revoked, shows **Approve
+this screen** with a QR code and a code (`BCDF-GHJK`): scan it with a phone signed in to the web UI (or type
+the code on its Fleet page), pick a name and station, and approve; the screen carries on within seconds. The
+token is kept in internal flash only (`/devtoken`), never on the card or in `config.json`, and survives
+updates. Until every screen is approved the server also answers token-less screens on the LAN
+(`REQUIRE_DEVICE_AUTH` off), never from the internet.
+
 Each display holds one long-lived `GET /events` connection (server-sent events). The server sends
 `{"service", "done", "sheet", "fetched"}` on connecting and whenever any of it changes, and a ping
 comment every 15 seconds. `sheet` is the run sheet's version: when it differs from the display's
@@ -47,9 +63,10 @@ goes back to the current item too.
 Tap the people icon in the header (left of the printer) to see who is rostered: the service on show
 first, then every service with a plan in the next three weeks. Page between them with the arrows or
 a sideways swipe; tap the icon or Close to go back (it also closes itself after 2 minutes untouched).
-Everyone Elvanto has on the service is listed whatever their reply, grouped by sub-department. It is
-fetched from the server (`GET /roster`) each time it opens, and the server refreshes it with the run
-sheet every minute.
+Everyone Elvanto has on the service is listed whatever their reply, grouped by sub-department. The
+display fetches it from the server (`GET /roster`) in the background every 10 minutes and opens that copy
+at once (fetching first only if it is over an hour old); the server refreshes it with the run sheet every
+minute.
 
 ## Configuration
 
@@ -78,10 +95,17 @@ It is used only when neither the card nor internal flash has a config; it never 
 ## Updates
 
 Every push to `main` builds the firmware in GitHub Actions and publishes a release (`VERSION` holds
-MAJOR.MINOR; the patch number counts up). The display checks for a release **on every boot**
-and every 6 hours, and installs it if it is newer, so rebooting it is "update now". A new version
-only confirms itself after a successful Elvanto fetch; if it never gets that far, the next reset
-rolls back to the previous version.
+MAJOR.MINOR; the patch number counts up). **The server decides what each approved screen runs.** It reads
+the releases every hour (and at once on the repository's release webhook, `POST /webhooks/github`, when
+`GITHUB_WEBHOOK_SECRET` is set), keeps the images a screen may want (the latest stable, the newest beta whose
+file matches GitHub's digest, and a held version) and serves them itself at `/firmware/<sha256>.bin`, so a
+screen talks to one host only and updates work with the internet down. A screen asks `GET /device/update`
+on boot, every 6 hours, and whenever its event stream's `fw` names a version other than its own; it
+downloads the image from the server and installs it only if its SHA-256 matches. Nothing is installed during
+a service (an hour before the start until it ends) or over a local `999.x` build unless someone asked for it
+(the Fleet page's **Update**, or the developer menu). A screen without a token, or a server too old to say,
+checks GitHub directly as before. A new version only confirms itself after a successful Elvanto fetch; if it
+never gets that far, the next reset rolls back to the previous version.
 
 The update downloads into PSRAM first, then copies to flash in about 5 s with the backlight off
 (flash writes upset the panel). Each boot tests the SD card (one 64 KB write, under a second)
@@ -89,16 +113,46 @@ before WiFi starts. A card that fails a write three times running, even after be
 re-initialised, shows a red SD card icon in the header until the display is unplugged.
 
 **Testing builds without releasing them:** push any other branch and the same workflow publishes a
-pre-release, `v<next version>-beta.<run>`. Only displays on the **Beta** channel install it. Hold
-the clock for 3 s for the developer menu (its code is the server's `DEV_PIN`), which sets a
-display's channel: **Stable** (releases from `main`; also leaves a beta build), **Beta** (the newest
-build of any kind) or **Off** (never update, for a build flashed over USB). The footer shows the
-channel when it isn't Stable.
+pre-release, `v<next version>-beta.<run>`. Only displays on the **Beta** channel install it. A screen's
+channel is set on the Fleet page (**Edit**), or in the developer menu (hold the clock for 3 s; its code is
+the server's `DEV_PIN`): **Stable** (releases from `main`; also leaves a beta build), **Beta** (the newest
+build of any kind) or **Off** (never update, for a build flashed over USB). The Fleet page's setting wins
+and is sent to the screen; without one, the server uses the screen's own. **Hold every screen on** a
+version (the Fleet page) puts the whole fleet on it, whatever their channels. The footer shows the channel
+when it isn't Stable.
+
+## Fleet page
+
+Every approved screen reports its state (`POST /device/state`) 15 s after its event stream connects and
+every 5 minutes after: firmware, channel, WiFi and signal, uptime, why it last restarted, SD card and memory.
+The server adds LAN or tunnel from how the request arrived. The Fleet page shows it, with tags for a failing
+card, a crash, hang or power dip, a weak signal, or memory that ran low.
+
+From the Fleet page: **Identify** (its name full-screen for 30 s), **Restart**, **Update** (now, even during
+a service), **WiFi** (move it to another network, with the developer menu's safe switch: kept only once the
+server answers through it, else back to the old one; the password is forgotten once the screen answers), and
+**Edit** (name, station, update channel). Each goes down the screen's event stream inside the state line
+(`"cmds"`), is acknowledged with its outcome (`POST /device/ack`), and is sent again until it is, or expires
+after 10 minutes. The page updates itself as reports and acknowledgements come in.
+
+## Claude (MCP)
+
+The server has an MCP endpoint, `https://production.baptist.com.au/mcp`, so Claude Code (or another MCP app) can
+see the fleet and act on it as you: list screens, identify, restart, update now, set the update channel, show
+firmware and hold the fleet on a version. Add it once:
+
+```sh
+claude mcp add --transport http --scope user desk https://production.baptist.com.au/mcp
+```
+
+then run `/mcp` in Claude Code and pick **desk** to sign in: the browser opens Desk's **Connect** page, you sign
+in with your passkey and say yes. The app can do what your roles allow, nothing more; the **Apps** link at the top
+of Desk lists the apps connected as you and disconnects them (docs/desk.md, "Apps: MCP with OAuth").
 
 ## Developer menu
 
 Hold the clock (top right) for 3 s and enter the developer code: the server's `DEV_PIN`. A
-screen that can't reach the server checks the code against the last one the server accepted on that
+screen that can't reach the server, or isn't approved yet and is off site, checks the code against the last one the server accepted on that
 screen (a hash in internal flash), so each screen must be unlocked once while online first. Wrong
 codes lock out for 10 minutes after 5 tries, on the server and offline alike.
 
@@ -121,6 +175,37 @@ PlatformIO 6.2 on Python 3.10 to 3.14 (the pioarduino platform rejects newer Pyt
 uv venv -p 3.14 .venv && uv pip install -p .venv platformio==6.2.0
 .venv/bin/pio run -t upload --upload-port /dev/cu.usbserial-10
 ```
+
+A screen on the stable or beta channel replaces a local build at its next restart. Set the one you're developing
+on to **off** (fleet page, or the MCP's `set_update_channel`) first.
+
+## The camera jig
+
+A Logitech C922 hangs over a dev board in a printed jig (`mount/jig.scad`), so a computer (Claude, in practice) can
+see the screen and touch it while working on the UI. `tools/screen` does both:
+
+```sh
+tools/screen flash                  # build, upload, wait for it to start
+tools/screen snap --grid 40         # .screen/latest.png: the screen straightened to 480x800 portrait
+tools/screen tap 360 22 --snap      # touch it (the picture's pixels are the screen's), then look
+tools/screen drag 240 600 240 200   # swipe
+tools/screen log -n 50              # the firmware's serial output
+```
+
+The board takes `tap X Y`, `drag X1 Y1 X2 Y2 MS` and `pattern MS` on USB serial (`pollSerial()`), and nothing
+else reads serial. Opening the port resets the board, so the tool keeps it open in a background server (`stop` lets
+go of it, for a serial monitor) and logs everything to `.screen/serial.log`.
+
+When the camera has been moved, `tools/screen calibrate` finds the screen again: it shows `pattern` (white, with a
+black 80 px square in the top-left corner), fits a line to each edge (and the lens's distortion, which is small),
+takes the square's corner for which way up it is, then straightens a second picture and measures the square to
+check. `tools/screen focus` sweeps the focus (about a minute) if the camera is nearer or further. Both save to
+`tools/screen.json`, with the camera's settings: manual focus and exposure (its autofocus can't lock at 12 cm, and
+auto exposure blooms white text), and white balance at 6500 K, so colours come out as the panel shows them. The
+camera forgets them when unplugged, so every command sets them again. Nothing else may have the camera open.
+
+It needs ffmpeg, the repo's `.venv` (for pyserial), and [uvc-util](https://github.com/jtfrey/uvc-util), which it
+builds from a pinned commit into `tools/.bin/` the first time.
 
 ## How the display is driven
 

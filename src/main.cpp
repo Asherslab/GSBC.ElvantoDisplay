@@ -20,6 +20,7 @@
 #include <HTTPUpdate.h>
 #include <esp_ota_ops.h>
 #include <mbedtls/sha256.h>
+#include <lgfx/utility/lgfx_qrcode.h>
 #if __has_include("secrets.h")
 #include "secrets.h"  // local builds only: the config for a screen that has none (see loadConfig)
 #endif
@@ -31,9 +32,9 @@
 static const char *OTA_REPO = "Asherslab/GSBC.ElvantoDisplay";
 static const uint32_t OTA_CHECK_MS = 6 * 3600 * 1000UL;
 
-// WiFi credentials and the server's address, read from /config.json (SD card, else internal flash).
+// WiFi credentials and the server's LAN address, read from /config.json (SD card, else internal flash).
 static const char *DEFAULT_SERVER = "192.168.3.150";        // the on-site k3s node
-static const char *DEFAULT_HOST = "elvanto-display.adp.au";  // its ingress host (LAN only)
+static const char *DEFAULT_HOST = "elvanto-display.adp.au";  // its old plain-HTTP host (kept in config.json, no longer used)
 // channel: which GitHub releases to install. "stable" (the latest release), "beta" (the newest
 // release of any kind, pre-releases from other branches included) or "off" (never update).
 struct Config { String ssid, pass, server, host, channel = "stable"; };
@@ -48,15 +49,20 @@ static Config conf;
 
 // Sprites are drawn in portrait (rotation 1) but stored in the panel's native landscape layout:
 // portrait (x, y) lands at native (width-1-y, x), so each portrait column is one native row.
-static LGFX_Sprite contentSpr[2], headerSpr[2], meas;
-static int contentCur = 0, headerCur = 0;
+static LGFX_Sprite contentSpr[2], headerSpr[2], tabsSpr[2], meas;
+static int contentCur = 0, headerCur = 0, tabsCur = 0;
 
-static const int W = 480, H = 800, HEADER_H = 136;
-static const int VIEW_H = H - HEADER_H;
+static const int W = 480, H = 800, HEADER_H = 136, TABS_H = 52;
+// A station's screen has tabs above the header (Schedule | Checklist, or Schedule | Overview), and its content is
+// that much shorter: VIEW_H is the content's height as things stand, tabsH the tabs' (0 or TABS_H). See setTabs.
+static int tabsH = 0;
+static int VIEW_H = H - HEADER_H;
+static inline int topH() { return tabsH + HEADER_H; }
 static const int TEXT_X = 20;  // left edge of item text (clear of the current-item bar)
 
 // Sprites are 4-bit palette images: these are palette indices, expanded to RGB565 by onBounce().
-enum : uint8_t { C_BG, C_HEADER, C_TEXT, C_DIM, C_FAINT, C_ACCENT, C_SONG, C_RULE, C_HEADING, C_LIVE, C_ERR, C_OK, C_WARN };
+enum : uint8_t { C_BG, C_HEADER, C_TEXT, C_DIM, C_FAINT, C_ACCENT, C_SONG, C_RULE, C_HEADING, C_LIVE, C_ERR, C_OK, C_WARN,
+                 C_ST0, C_ST1, C_ST2 };  // the last three: stations' colours (stationColour)
 static const uint8_t PALETTE[][3] = {
   {14, 17, 22}, {22, 27, 34}, {236, 239, 244}, {150, 158, 170}, {80, 88, 100}, {255, 184, 64},
   {120, 190, 255}, {38, 44, 54}, {30, 36, 46}, {48, 40, 22}, {255, 120, 100}, {90, 205, 120}, {240, 210, 70},
@@ -92,26 +98,142 @@ static String status = "Connecting...";
 static time_t lastOk = 0;
 static SemaphoreHandle_t lock;
 static bool rosterMode = false;  // the roster screen is up (see openRoster)
+static bool checklistMode = false;  // the checklist screen is up (see openChecklist)
+
+// ---------- checklists: shared state ----------
+// A screen with a station shows that station's checklist for the service (docs/desk.md, "Screens and stations").
+// /events carries its version as "cl" ("" for none); when it differs from our copy's, the fetch task fetches
+// GET /device/checklist into clJson (raw JSON in PSRAM, saved to the card as CHECKLIST_FILE). The UI parses it.
+// Ticks (and the Director's checks) go into clQueue at once, show at once, and are posted by the events task,
+// as swipes are; unsent ones are saved to the card (TICKS_FILE), so a restart or a lost server never drops one.
+// A sent one keeps showing until a checklist fetched after it arrives.
+
+struct ClAction {
+  uint32_t seq;
+  String service, task;
+  char kind;      // 't' tick (done says which way), 'c' check, 'r' reopen (the Director's)
+  bool done;
+  long at;        // when, Unix seconds (0: clock not set)
+  bool sent = false;
+  uint32_t sentMs = 0;
+};
+static const char *CHECKLIST_FILE = "/checklist.json", *TICKS_FILE = "/ticks.json";
+// Parsed JSON that can be large goes in PSRAM: internal RAM is scarce, and TLS needs it in 16 KB pieces.
+struct PsramAllocator : ArduinoJson::Allocator {
+  void *allocate(size_t n) override { return heap_caps_malloc(n, MALLOC_CAP_SPIRAM); }
+  void deallocate(void *p) override { heap_caps_free(p); }
+  void *reallocate(void *p, size_t n) override { return heap_caps_realloc(p, n, MALLOC_CAP_SPIRAM); }
+};
+static PsramAllocator psram;
+static const size_t CL_MAX = 128 * 1024;  // a full overview with long hints is tens of KB; PSRAM has megabytes
+static char *clJson = nullptr;            // CL_MAX bytes of PSRAM once there is a copy (under `lock`)
+static size_t clLen = 0;                  // 0: no checklist (under `lock`)
+static String clVersion;                  // clJson's version (under `lock`)
+static bool clChanged = false;            // clJson changed: the UI parses it again (under `lock`)
+static volatile bool planStale = false;  // /events has another run sheet version: the fetch task fetches it
+static volatile bool clWanted = false;    // /events has another version: the fetch task fetches it
+static uint32_t clRetryMs = 5000;         // after a failed fetch, doubling to 5 minutes (fetch task)
+static std::vector<ClAction> clQueue;     // under `lock`
+static uint32_t clSeq = 0;                // under `lock`
+static volatile bool clUnsent = false;    // clQueue has something to post
+static void queueChecklistSave();         // call with `lock` held
+static void queueTicksSave();             // call with `lock` held
 
 // ---------- server ----------
-// The run sheet comes from the on-site server (server/ in this repo), which does the Elvanto work.
-// Plain HTTP to the node's IP with the ingress Host header, so no DNS and no TLS here; Arduino's
-// HTTPClient won't let the Host header be overridden, hence the hand-written request.
+// The server (server/ in this repo) is production.baptist.com.au, always over TLS with its certificate checked
+// against ESP-IDF's built-in root store. Nobody here controls the building's DNS, so on site the screen connects to
+// the node's IP (conf.server, 192.168.3.150) and names the host for TLS (SNI); anywhere else that fails and it goes
+// through Cloudflare's tunnel by name. The way that last worked is tried first; while on the tunnel, the LAN is tried
+// again every LAN_RETRY_MS. HTTP/1.0 with Connection: close, so there are no chunked bodies to undo; Arduino's
+// HTTPClient won't connect to an IP under another name, hence the hand-written request.
+//
+// Each request carries this screen's token (see "enrolment"). A 401 means the server wants one it hasn't got (none
+// yet, or it was revoked), and the screen enrols. Wrong print or developer codes are 403, never 401.
 
-// Sends a request and leaves `c` positioned at the response body.
-static bool serverRequest(WiFiClient &c, const char *method, const char *path, const String &body, int &status) {
+static const char *PUBLIC_HOST = "production.baptist.com.au";
+static const uint32_t LAN_RETRY_MS = 5 * 60000UL;
+static volatile bool viaTunnel = false;
+static volatile uint32_t tunnelSinceMs = 0;
+static String deviceToken;                  // under `lock`; empty until this screen is approved
+static volatile bool enrolWanted = false;   // the server asked for a token: the fetch task enrols
+static TaskHandle_t fetchTaskHandle = nullptr;
+static void forgetToken();
+
+static String currentToken() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  String t = deviceToken;
+  xSemaphoreGive(lock);
+  return t;
+}
+
+// One TLS handshake at a time: each takes ~40 KB of internal RAM at its peak, and three at once (fetch, events and
+// a WiFi switch's check) ran out.
+static SemaphoreHandle_t tlsGate;  // made in setup()
+
+static bool connectServerNow(WiFiClientSecure &c);
+static bool connectServer(WiFiClientSecure &c) {
+  xSemaphoreTake(tlsGate, portMAX_DELAY);
+  bool ok = connectServerNow(c);
+  xSemaphoreGive(tlsGate);
+  if (!ok) Serial.printf("server: no connection (heap %u, largest %u)\n", ESP.getFreeHeap(), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+  return ok;
+}
+
+static bool connectServerNow(WiFiClientSecure &c) {
+  c.useBuiltinCACertBundle();
+  c.setHandshakeTimeout(15);  // seconds
+  IPAddress ip;
+  bool tryLan = ip.fromString(conf.server) && (!viaTunnel || millis() - tunnelSinceMs > LAN_RETRY_MS);
+  if (tryLan) {
+    c.setConnectionTimeout(3000);
+    if (c.connect(ip, 443, PUBLIC_HOST, nullptr, nullptr, nullptr)) {
+      if (viaTunnel) Serial.println("server: on the LAN");
+      viaTunnel = false;
+      return true;
+    }
+    c.stop();
+  }
+  c.setConnectionTimeout(10000);
+  if (!c.connect(PUBLIC_HOST, 443)) return false;
+  if (!viaTunnel) Serial.println("server: through the tunnel");
+  if (!viaTunnel || tryLan) tunnelSinceMs = millis();
+  viaTunnel = true;
+  return true;
+}
+
+// Sends a request and leaves `c` positioned at the response body. withToken false: enrolment's own requests.
+// stream: HTTP/1.1, for /events. Cloudflare holds back a streamed body from an HTTP/1.0 client (it can't be chunked),
+// so the stream is asked for as 1.1 and `chunked` says whether the reader must undo chunking.
+static bool serverRequest(WiFiClientSecure &c, const char *method, const char *path, const String &body, int &status,
+                          bool withToken = true, bool stream = false, bool *chunked = nullptr, const String &headers = "") {
+  if (chunked) *chunked = false;
   status = 0;
-  if (!c.connect(conf.server.c_str(), 80, 5000)) return false;
+  uint32_t t0 = millis();
+  if (!connectServer(c)) return false;
+  uint32_t tConn = millis();
   c.setTimeout(10000);
-  c.printf("%s %s HTTP/1.0\r\nHost: %s\r\nConnection: close\r\n", method, path, conf.host.c_str());
-  if (body.length()) c.printf("Content-Type: application/json\r\nContent-Length: %u\r\n", (unsigned)body.length());
-  c.print("\r\n");
-  c.print(body);
+  String token = withToken ? currentToken() : String();
+  String req = String(method) + " " + path + (stream ? " HTTP/1.1" : " HTTP/1.0") + "\r\nHost: " + PUBLIC_HOST + "\r\nConnection: close\r\n" +
+               "User-Agent: GSBC.ElvantoDisplay/" + (*FW_VERSION ? FW_VERSION : "local") + "\r\n";
+  if (token.length()) req += "Authorization: Bearer " + token + "\r\n";
+  req += headers;
+  if (body.length()) req += "Content-Type: application/json\r\nContent-Length: " + String(body.length()) + "\r\n";
+  req += "\r\n" + body;
+  c.print(req);
   String line = c.readStringUntil('\n');  // "HTTP/1.1 200 OK"
   if (line.length() > 12) status = line.substring(9, 12).toInt();
   while (c.connected() || c.available()) {
     line = c.readStringUntil('\n');
     if (line.length() <= 1) break;  // blank line ends the headers
+    line.toLowerCase();
+    if (chunked && line.startsWith("transfer-encoding:") && line.indexOf("chunked") > 0) *chunked = true;
+  }
+  Serial.printf("server: %s %s %d, connect %u ms, answer %u ms\n", method, path, status, tConn - t0, millis() - tConn);
+  if (status == 401 && withToken) {
+    if (token.length()) forgetToken();  // revoked, or this screen was removed from the fleet
+    if (!enrolWanted) Serial.printf("server: %s wants an approved screen, enrolling\n", path);
+    enrolWanted = true;
+    if (fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
   }
   return status > 0;
 }
@@ -145,12 +267,13 @@ static bool planFromJson(JsonDocument &d, Plan &p, time_t &fetched) {
 static volatile int pinLength = 0;
 
 static bool fetchPlan(Plan &out, time_t &fetched, String &err) {
-  WiFiClient c;
+  WiFiClientSecure c;
   int status;
   if (!serverRequest(c, "GET", "/display", "", status)) { err = "Server unreachable"; return false; }
   JsonDocument d;
   DeserializationError e = deserializeJson(d, c);
   c.stop();
+  if (status == 401) { err = "Waiting for approval"; return false; }
   if (status != 200) { err = String("Server: ") + (d["error"] | "error"); return false; }
   if (e) { err = String("JSON ") + e.c_str(); return false; }
   pinLength = d["pin_length"] | 0;
@@ -200,6 +323,7 @@ static volatile bool sdBad = false;
 static RTC_NOINIT_ATTR uint32_t sdBadMark;
 static const uint32_t SD_BAD_MAGIC = 0x5DBAD5DB;
 static void markSdBad() { sdBad = true; sdBadMark = SD_BAD_MAGIC; }
+static float sdGb = 0;  // the card's size, for the fleet page
 
 static const uint32_t SD_HZ = 20000000;
 
@@ -209,6 +333,7 @@ static void initStorage() {
   if (SD.begin(10, SPI, SD_HZ)) {
     store = &SD;
     storeIsSd = true;
+    sdGb = SD.cardSize() / 1e9;
   } else if (haveFlashFs) {
     store = &LittleFS;
   }
@@ -397,8 +522,20 @@ static Plan planToSave;
 static time_t planToSaveFetched = 0;
 static Config configToSave;
 static String storageInfo = "Storage: ...";  // for the developer menu (under `lock`)
+static bool checklistSaveWanted = false, ticksSaveWanted = false;
+static String checklistToSave, ticksToSave;
 static volatile bool storeBusy = false;
 static volatile bool cardChecked = false;  // the boot card test has finished (or there is no card)
+
+// Writes a whole file to the card (read back; see "saved copy") or internal flash. Storage task only.
+static bool storeWrite(const char *path, const String &s) {
+  if (storeIsSd) return sdWriteFile(path, s);
+  File f = LittleFS.open(path, "w");
+  bool ok = f && f.print(s) == s.length();
+  if (f) f.close();
+  afterFlashWrite();
+  return ok;
+}
 
 static void storeTask(void *) {
   if (storeIsSd) {
@@ -411,12 +548,15 @@ static void storeTask(void *) {
     for (;;) {
       xSemaphoreTake(lock, portMAX_DELAY);
       bool doPlan = planSaveWanted, doConfig = configSaveWanted, doInfo = storageInfoWanted;
+      bool doChecklist = checklistSaveWanted, doTicks = ticksSaveWanted;
+      String clData = doChecklist ? checklistToSave : String(), tickData = doTicks ? ticksToSave : String();
+      checklistSaveWanted = ticksSaveWanted = false;
       Plan p;
       time_t fetched = planToSaveFetched;
       Config c = configToSave;
       if (doPlan) p = planToSave;
       planSaveWanted = configSaveWanted = storageInfoWanted = false;
-      storeBusy = doPlan || doConfig || doInfo;
+      storeBusy = doPlan || doConfig || doInfo || doChecklist || doTicks;
       xSemaphoreGive(lock);
       if (!storeBusy) break;
 
@@ -432,6 +572,8 @@ static void storeTask(void *) {
         }
         Serial.printf("save: %s\n", ok ? "ok" : "FAILED");
       }
+      if (doChecklist && store) Serial.printf("save: checklist %s\n", storeWrite(CHECKLIST_FILE, clData) ? "ok" : "FAILED");
+      if (doTicks && store) Serial.printf("save: ticks %s\n", storeWrite(TICKS_FILE, tickData) ? "ok" : "FAILED");
       if (doConfig) {
         if (storeIsSd) writeConfig(SD, c);
         if (haveFlashFs) writeConfig(LittleFS, c);
@@ -462,6 +604,58 @@ static void queuePlanSave(const Plan &p, time_t fetched) {
   if (storeTaskHandle) xTaskNotifyGive(storeTaskHandle);
 }
 
+// Call with `lock` held: the checklist as it now is ("" when there is none).
+static void queueChecklistSave() {
+  checklistToSave = clLen ? String(clJson, clLen) : String();
+  checklistSaveWanted = true;
+  if (storeTaskHandle) xTaskNotifyGive(storeTaskHandle);
+}
+
+// Call with `lock` held: the ticks still to send.
+static void queueTicksSave() {
+  JsonDocument d;
+  JsonArray a = d.to<JsonArray>();
+  bool unsent = false;
+  for (auto &x : clQueue) {
+    if (x.sent) continue;
+    unsent = true;
+    JsonObject o = a.add<JsonObject>();
+    o["s"] = x.service; o["t"] = x.task; o["k"] = String(x.kind); o["d"] = x.done; o["a"] = x.at;
+  }
+  clUnsent = unsent;
+  ticksToSave = "";
+  serializeJson(d, ticksToSave);
+  ticksSaveWanted = true;
+  if (storeTaskHandle) xTaskNotifyGive(storeTaskHandle);
+}
+
+// The saved checklist and unsent ticks, at boot (before the storage task owns the card).
+static void loadChecklistFiles() {
+  if (!store) return;
+  File f = store->open(CHECKLIST_FILE, "r");
+  if (f) {
+    size_t n = f.size();
+    if (n > 0 && n <= CL_MAX && (clJson || (clJson = (char *)heap_caps_malloc(CL_MAX, MALLOC_CAP_SPIRAM)))) {
+      clLen = f.read((uint8_t *)clJson, n);
+      JsonDocument filter(&psram), d(&psram);
+      filter["version"] = true;
+      if (clLen != n || deserializeJson(d, (const char *)clJson, clLen, DeserializationOption::Filter(filter))) clLen = 0;
+      else { clVersion = d["version"] | ""; clChanged = true; }
+    }
+    f.close();
+  }
+  f = store->open(TICKS_FILE, "r");
+  if (f) {
+    JsonDocument d;
+    if (!deserializeJson(d, f))
+      for (JsonObject o : d.as<JsonArray>())
+        clQueue.push_back({++clSeq, o["s"] | "", o["t"] | "", (o["k"] | "t")[0], o["d"] | false, o["a"] | 0L});
+    f.close();
+  }
+  clUnsent = !clQueue.empty();
+  Serial.printf("load: checklist %s, %d ticks to send\n", clLen ? clVersion.c_str() : "none", (int)clQueue.size());
+}
+
 // Saves the config (as changed by the developer menu) to every copy: the card and internal flash.
 static void saveConfig() {
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -489,7 +683,7 @@ static void flushStorage(uint32_t ms) {
   uint32_t t0 = millis();
   for (;;) {
     xSemaphoreTake(lock, portMAX_DELAY);
-    bool pending = planSaveWanted || configSaveWanted || storeBusy;
+    bool pending = planSaveWanted || configSaveWanted || checklistSaveWanted || ticksSaveWanted || storeBusy;
     xSemaphoreGive(lock);
     if (!pending || millis() - t0 > ms) return;
     delay(20);
@@ -595,8 +789,11 @@ static bool installUpdate(const uint8_t *img, int size) {
   return err == ESP_OK;
 }
 
-// Set by the developer menu to check now rather than wait for the next scheduled check.
-static volatile bool updateNow = false;
+// Set by the developer menu, or the fleet page's "update now", to check now rather than wait for the next scheduled
+// check, even during a service. updateSoon: the server's events say there is a version for this screen (not forced).
+static volatile bool updateNow = false, updateSoon = false;
+// The fleet page's "update now" waiting for its outcome: acknowledged once the check has decided (see commands).
+static void ackUpdate(bool ok, const String &result);
 static String updateMsg;  // the last check's outcome, for the developer menu (under `lock`)
 
 static void setUpdateMsg(const String &m) {
@@ -605,9 +802,103 @@ static void setUpdateMsg(const String &m) {
   xSemaphoreGive(lock);
 }
 
-static void checkForUpdate() {
+// The server's image (GET /firmware/<sha256>.bin) into PSRAM, resuming with a Range request if the connection drops.
+static bool downloadFromServer(const String &path, int size, uint8_t *&img) {
+  img = (uint8_t *)ps_malloc(size);
+  if (!img) { Serial.printf("update: no PSRAM for %d bytes\n", size); return false; }
+  int got = 0;
+  for (int attempt = 0; attempt < 4 && got < size; attempt++) {
+    WiFiClientSecure c;
+    int code = 0;
+    String range = got ? "Range: bytes=" + String(got) + "-\r\n" : String();
+    if (!serverRequest(c, "GET", path.c_str(), "", code, true, false, nullptr, range) || code != (got ? 206 : 200)) {
+      c.stop();
+      Serial.printf("update: download HTTP %d (have %d)\n", code, got);
+      vTaskDelay(pdMS_TO_TICKS(2000));
+      continue;
+    }
+    uint32_t lastData = millis();
+    while (got < size && millis() - lastData < 20000) {
+      int avail = c.available();
+      if (avail <= 0) { vTaskDelay(pdMS_TO_TICKS(10)); continue; }
+      int n = c.read(img + got, std::min({4096, avail, size - got}));
+      if (n > 0) { got += n; lastData = millis(); }
+    }
+    c.stop();
+    if (got < size) Serial.printf("update: download stopped at %d of %d bytes, resuming\n", got, size);
+  }
+  if (got == size) return true;
+  free(img);
+  img = nullptr;
+  return false;
+}
+
+// What the server offers (GET /device/update): downloaded, checked against its SHA-256, installed, restarted. Returns
+// false if anything failed; true if it was up to date (or held back), with the reason in the developer menu.
+static bool updateFromServer(JsonDocument &offer) {
+  if (offer["version"].isNull()) {
+    String reason = offer["reason"] | "Up to date";
+    setUpdateMsg(reason);
+    Serial.printf("update: server says %s\n", reason.c_str());
+    return true;
+  }
+  String version = offer["version"] | "", sha = offer["sha256"] | "", path = offer["url"] | "";
+  int size = offer["size"] | 0;
+  const esp_partition_t *part = esp_ota_get_next_update_partition(nullptr);
+  if (size <= 0 || !part || (size_t)size > part->size || !path.startsWith("/")) { setUpdateMsg("The server's offer makes no sense"); return false; }
+  setUpdateMsg("Downloading " + version + "...");
+  Serial.printf("update: downloading %s from the server (%d bytes)\n", version.c_str(), size);
+  uint8_t *img;
+  if (!downloadFromServer(path, size, img)) { setUpdateMsg("Download of " + version + " failed"); return false; }
+  uint8_t digest[32];
+  mbedtls_sha256(img, size, digest, 0);
+  char hex[65];
+  for (int i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", digest[i]);
+  if (sha != hex) {
+    free(img);
+    Serial.printf("update: %s's SHA-256 is %s, not %s\n", version.c_str(), hex, sha.c_str());
+    setUpdateMsg(version + " arrived damaged (SHA-256), not installed");
+    return false;
+  }
+  ackUpdate(true, "Installing " + version);  // now: a successful install restarts without coming back
+  Serial.printf("update: installing %s\n", version.c_str());
+  otaTag = "v" + version;
+  otaMessage = true;
+  vTaskDelay(pdMS_TO_TICKS(500));  // let loop() show the message first
+  digitalWrite(2, LOW);            // backlight off for the flash writes
+  bool ok = installUpdate(img, size);
+  free(img);
+  if (ok) {
+    flushStorage(3000);
+    esp_restart();
+  }
+  digitalWrite(2, HIGH);
+  resyncWanted = true;
+  setUpdateMsg("Installing " + version + " failed");
+  return false;
+}
+
+// The server decides what an approved screen runs (its channel on the fleet page, a hold, no updates during a
+// service unless asked). GitHub directly, as before, only for a screen without a token, a server too old to say
+// (404), or a check asked for in the developer menu while the server is out of reach. `asked`: someone asked (the
+// developer menu, or the fleet page's "update now").
+static bool checkForUpdate(bool asked) {
+  if (currentToken().length()) {
+    WiFiClientSecure c;
+    int st = 0;
+    JsonDocument offer;
+    bool ok = serverRequest(c, "GET", asked ? "/device/update?force=true" : "/device/update", "", st) && st == 200 &&
+              !deserializeJson(offer, c);
+    c.stop();
+    if (ok) return updateFromServer(offer);
+    if (st == 401) return false;  // enrolment takes over
+    if (st != 404 && !asked) {
+      setUpdateMsg("Check failed (server " + String(st) + ")");
+      return false;
+    }
+  }
   String channel = conf.channel;
-  if (channel == "off") { setUpdateMsg("Updates are off"); Serial.println("update: channel off"); return; }
+  if (channel == "off") { setUpdateMsg("Updates are off"); Serial.println("update: channel off"); return true; }
   bool beta = channel == "beta";
   WiFiClientSecure client;
   client.setInsecure();
@@ -617,11 +908,11 @@ static void checkForUpdate() {
   // Stable: the latest release (GitHub's "latest" skips pre-releases). Beta: the newest release of
   // any kind (the list is newest first).
   String api = String("https://api.github.com/repos/") + OTA_REPO + (beta ? "/releases?per_page=5" : "/releases/latest");
-  if (!http.begin(client, api)) return;
+  if (!http.begin(client, api)) return false;
   http.addHeader("User-Agent", "GSBC.ElvantoDisplay");
   http.addHeader("Accept", "application/vnd.github+json");
   int code = http.GET();
-  if (code != 200) { setUpdateMsg("Check failed (HTTP " + String(code) + ")"); Serial.printf("update: check HTTP %d\n", code); http.end(); return; }
+  if (code != 200) { setUpdateMsg("Check failed (HTTP " + String(code) + ")"); Serial.printf("update: check HTTP %d\n", code); http.end(); return false; }
   JsonDocument one;
   one["tag_name"] = true;
   one["draft"] = true;
@@ -633,7 +924,7 @@ static void checkForUpdate() {
   JsonDocument d;
   DeserializationError e = deserializeJson(d, http.getStream(), DeserializationOption::Filter(filter));
   http.end();
-  if (e) { setUpdateMsg(String("Check failed (") + e.c_str() + ")"); Serial.printf("update: %s\n", e.c_str()); return; }
+  if (e) { setUpdateMsg(String("Check failed (") + e.c_str() + ")"); Serial.printf("update: %s\n", e.c_str()); return false; }
 
   JsonObject rel;
   if (beta) {
@@ -650,13 +941,14 @@ static void checkForUpdate() {
   if (!want) {
     setUpdateMsg(String("Up to date (latest ") + (*tag ? tag : "none") + ")");
     Serial.printf("update: up to date on %s (%s, latest %s)\n", channel.c_str(), *FW_VERSION ? FW_VERSION : "local build", tag);
-    return;
+    return true;
   }
   String url;
   for (JsonObject a : rel["assets"].as<JsonArray>())
     if (strcmp(a["name"] | "", "firmware.bin") == 0) url = a["browser_download_url"] | "";
-  if (!url.length()) { setUpdateMsg(String(tag) + " has no firmware"); Serial.printf("update: %s has no firmware.bin\n", tag); return; }
+  if (!url.length()) { setUpdateMsg(String(tag) + " has no firmware"); Serial.printf("update: %s has no firmware.bin\n", tag); return false; }
   setUpdateMsg(String("Downloading ") + tag + "...");
+  ackUpdate(true, String("Installing ") + tag);  // said now: a successful install restarts without coming back here
 
   // Download into PSRAM in the background (the display is undisturbed), then copy to flash in one
   // short burst (~5 s) with the backlight off, so the glitching isn't seen. If that fails, fall
@@ -692,14 +984,216 @@ static void checkForUpdate() {
   t_httpUpdate_return r = httpUpdate.update(dl, url);
   // Only reached on failure (success reboots).
   Serial.printf("update: failed (%d) %s\n", r, httpUpdate.getLastErrorString().c_str());
+  setUpdateMsg("Installing " + String(tag) + " failed");
   resyncWanted = true;  // the flash writes will have upset the panel
+  return false;
+}
+
+// ---------- enrolment ----------
+// A screen the server doesn't know (no token, or a revoked one) enrols: it asks for a code (POST /device/code),
+// shows it with a QR code of the approve link, and asks for its token (POST /device/token) every few seconds until
+// someone with the fleet permission approves it on their phone. RFC 8628's device flow. The fetch task runs it.
+//
+// The token is kept in internal flash (/devtoken), written once per approval, and read once at boot: not on the SD
+// card (which can be taken out and read elsewhere) and not in config.json (which is copied to and from the card).
+// A flash write stalls the panel, so afterFlashWrite() resyncs it.
+
+static const char *TOKEN_FILE = "/devtoken";
+
+struct Enrol {
+  bool active = false;
+  String code, url, note;
+  uint8_t noteColor = 0;
+};
+static Enrol enrolState;               // under `lock`; drawn by loop()
+static volatile bool enrolChanged = false;
+static String screenName;              // as approved, for the developer menu (under `lock`)
+
+static void loadToken() {
+  if (!haveFlashFs) return;
+  File f = LittleFS.open(TOKEN_FILE, "r");
+  if (!f) return;
+  String t = f.readString();
+  f.close();
+  t.trim();
+  deviceToken = t;
+  Serial.printf("enrol: token %s\n", t.length() ? "found" : "file empty");
+}
+
+static void saveToken(const String &t) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  deviceToken = t;
+  xSemaphoreGive(lock);
+  if (!haveFlashFs) return;
+  File f = LittleFS.open(TOKEN_FILE, "w");
+  if (f) { f.print(t); f.close(); }
+  afterFlashWrite();
+}
+
+static void forgetToken() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  bool had = deviceToken.length() > 0;
+  deviceToken = "";
+  xSemaphoreGive(lock);
+  if (!had) return;
+  Serial.println("enrol: token refused by the server, forgotten");
+  if (haveFlashFs && LittleFS.exists(TOKEN_FILE)) {
+    LittleFS.remove(TOKEN_FILE);
+    afterFlashWrite();
+  }
+}
+
+static void showEnrol(bool active, const String &code, const String &url, const String &note, uint8_t color) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  enrolState.active = active;
+  enrolState.code = code;
+  enrolState.url = url;
+  enrolState.note = note;
+  enrolState.noteColor = color;
+  enrolChanged = true;
+  xSemaphoreGive(lock);
+}
+
+static bool postDevice(const char *path, const String &body, JsonDocument &res, int &status) {
+  WiFiClientSecure c;
+  bool ok = serverRequest(c, "POST", path, body, status, false) && !deserializeJson(res, c);
+  c.stop();
+  return ok;
+}
+
+static TaskHandle_t eventsTaskHandle = nullptr;
+
+// One code, from asking for it until it is approved, turned away or expires. Returns with enrolWanted still set
+// unless the screen was approved; the fetch task then calls it again for a new code.
+static void enrol() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  status = "Waiting for approval";
+  xSemaphoreGive(lock);
+  JsonDocument req;
+  req["mac"] = WiFi.macAddress();
+  req["firmware"] = *FW_VERSION ? FW_VERSION : "local build";
+  String body;
+  serializeJson(req, body);
+  JsonDocument res;
+  int code = 0;
+  if (!postDevice("/device/code", body, res, code) || code != 200) {
+    Serial.printf("enrol: asking for a code failed (%d)\n", code);
+    showEnrol(true, "", "", "Can't reach the server for a code. Trying again...", C_ERR);
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(15000));
+    return;
+  }
+  String deviceCode = res["device_code"] | "", userCode = res["user_code"] | "", url = res["verification_uri_complete"] | "";
+  uint32_t interval = (res["interval"] | 5) * 1000UL, expires = millis() + (res["expires_in"] | 900) * 1000UL;
+  Serial.printf("enrol: showing code %s\n", userCode.c_str());
+  showEnrol(true, userCode, url, "Waiting for approval", C_DIM);
+
+  JsonDocument poll;
+  poll["device_code"] = deviceCode;
+  String pollBody;
+  serializeJson(poll, pollBody);
+  bool unreachable = false;
+  while ((int32_t)(millis() - expires) < 0) {
+    vTaskDelay(pdMS_TO_TICKS(interval));
+    if (WiFi.status() != WL_CONNECTED) continue;
+    JsonDocument r;
+    int st = 0;
+    if (!postDevice("/device/token", pollBody, r, st)) {
+      if (!unreachable) showEnrol(true, userCode, url, "Server unreachable, still trying", C_ERR);
+      unreachable = true;
+      continue;
+    }
+    if (unreachable) showEnrol(true, userCode, url, "Waiting for approval", C_DIM);
+    unreachable = false;
+    String err = r["error"] | "";
+    if (st == 200 && r["access_token"].is<const char *>()) {
+      saveToken(r["access_token"].as<String>());
+      String name = r["name"] | "", station = r["station"] | "";
+      xSemaphoreTake(lock, portMAX_DELAY);
+      screenName = station.length() ? name + " (" + station + ")" : name;
+      status = "";
+      xSemaphoreGive(lock);
+      Serial.printf("enrol: approved as %s\n", name.c_str());
+      enrolWanted = false;
+      showEnrol(false, "", "", "", C_DIM);
+      if (eventsTaskHandle) xTaskNotifyGive(eventsTaskHandle);
+      return;
+    }
+    if (err == "authorization_pending") continue;
+    if (err == "slow_down") { interval += 5000; continue; }
+    if (err == "access_denied") {
+      Serial.println("enrol: turned away");
+      showEnrol(true, "", "", "Turned away. A new code in a minute.", C_ERR);
+      vTaskDelay(pdMS_TO_TICKS(60000));
+      return;
+    }
+    Serial.printf("enrol: code ended (%s)\n", err.c_str());
+    return;  // expired_token, invalid_grant: a new code
+  }
+}
+
+// The print and developer codes, as the server's salted hashes (GET /device/codes), so a typed code is checked here
+// at once instead of costing a ~2 s TLS handshake. Fetched with the roster (every 10 minutes); held in memory only.
+// Only an approved screen gets them; one without falls back to asking the server each time.
+struct Codes { String salt, print, dev; bool known = false; };
+static Codes codes;  // under `lock`
+static uint32_t codesAtMs = 0;
+
+static String saltedHash(const String &salt, const String &code) {
+  String in = salt + ":" + code;
+  uint8_t out[32];
+  mbedtls_sha256((const unsigned char *)in.c_str(), in.length(), out, 0);
+  char hex[65];
+  for (int i = 0; i < 32; i++) sprintf(hex + 2 * i, "%02x", out[i]);
+  return String(hex);
+}
+
+static Codes currentCodes() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  Codes c = codes;
+  xSemaphoreGive(lock);
+  return c;
+}
+
+static void refreshCodes() {
+  if (!currentToken().length() || (codes.known && millis() - codesAtMs < 10 * 60000UL)) return;
+  WiFiClientSecure c;
+  int st = 0;
+  JsonDocument d;
+  bool ok = serverRequest(c, "GET", "/device/codes", "", st) && st == 200 && !deserializeJson(d, c);
+  c.stop();
+  if (!ok) { Serial.printf("codes: fetch failed (%d)\n", st); return; }
+  xSemaphoreTake(lock, portMAX_DELAY);
+  codes.salt = d["salt"] | "";
+  codes.print = d["print"] | "";
+  codes.dev = d["dev"] | "";
+  codes.known = codes.salt.length() > 0;
+  codesAtMs = millis();
+  xSemaphoreGive(lock);
+}
+
+// At boot, with a token: who the server says this screen is. A refused token is forgotten (serverRequest), so the
+// next screen request enrols.
+static void checkToken() {
+  // No token: enrol now, though on site the server still answers without one (REQUIRE_DEVICE_AUTH off), so every
+  // screen is approved before tokens are required.
+  if (!currentToken().length()) { enrolWanted = true; return; }
+  WiFiClientSecure c;
+  int st = 0;
+  JsonDocument d;
+  bool ok = serverRequest(c, "GET", "/device/me", "", st) && st == 200 && !deserializeJson(d, c);
+  c.stop();
+  if (!ok) { Serial.printf("enrol: token check %d\n", st); return; }
+  String name = d["name"] | "", station = d["station"] | "";
+  xSemaphoreTake(lock, portMAX_DELAY);
+  screenName = station.length() ? name + " (" + station + ")" : name;
+  xSemaphoreGive(lock);
+  Serial.printf("enrol: this is %s\n", name.c_str());
 }
 
 // The run sheet is fetched when the events stream says the server has a different version (it wakes
 // this task), and otherwise every PLAN_POLL_MS as a fallback: often while the stream is down, rarely
 // while it is up.
 static const uint32_t PLAN_POLL_MS = 60000, PLAN_POLL_LINKED_MS = 15 * 60000UL;
-static TaskHandle_t fetchTaskHandle = nullptr;
 static String sheetLoaded;  // the version of the last plan fetched (under `lock`)
 enum Link : uint8_t { LINK_DOWN, LINK_TRYING, LINK_UP };
 static volatile Link linkState = LINK_DOWN;  // the events stream, for the header's link icon
@@ -707,9 +1201,105 @@ static volatile Link linkState = LINK_DOWN;  // the events stream, for the heade
 // WiFi alone rather than reconnecting (which would cut the scan or the attempt short).
 static volatile bool wifiHold = false;
 
+static void refreshRoster();
+
+// ---------- checklists: server ----------
+
+// Fetches this screen's checklist (fetch task). 204: none. Sent ticks it already reflects stop being shown over it.
+static void fetchChecklist() {
+  clWanted = false;
+  uint32_t t0 = millis();
+  WiFiClientSecure c;
+  int status;
+  if (!serverRequest(c, "GET", "/device/checklist", "", status) || (status != 200 && status != 204)) {
+    c.stop();
+    if (status != 401) clWanted = true;  // tried again shortly
+    clRetryMs = std::min<uint32_t>(clRetryMs * 2, 5 * 60000UL);
+    Serial.printf("checklist: fetch failed (%d)\n", status);
+    return;
+  }
+  char *buf = status == 200 ? (char *)heap_caps_malloc(CL_MAX, MALLOC_CAP_SPIRAM) : nullptr;
+  size_t n = 0;
+  while (buf && (c.connected() || c.available()) && n < CL_MAX && millis() - t0 < 15000) {
+    int a = c.available();
+    if (a > 0) n += c.read((uint8_t *)buf + n, std::min((size_t)a, CL_MAX - n));
+    else vTaskDelay(pdMS_TO_TICKS(5));
+  }
+  if (n >= CL_MAX && c.available()) Serial.printf("checklist: bigger than %u KB, keeping the copy we have\n", CL_MAX / 1024);
+  c.stop();
+  JsonDocument filter(&psram), d(&psram);
+  filter["version"] = true;
+  if (status == 200 && (!buf || deserializeJson(d, (const char *)buf, n, DeserializationOption::Filter(filter)))) {
+    free(buf);
+    clWanted = true;
+    clRetryMs = std::min<uint32_t>(clRetryMs * 2, 5 * 60000UL);
+    Serial.printf("checklist: unreadable, trying again in %u s\n", clRetryMs / 1000);
+    return;
+  }
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (status == 200 && !clJson) clJson = (char *)heap_caps_malloc(CL_MAX, MALLOC_CAP_SPIRAM);
+  if (status == 200 && clJson) { memcpy(clJson, buf, n); clLen = n; clVersion = d["version"] | ""; }
+  else { clLen = 0; clVersion = ""; }
+  for (size_t i = 0; i < clQueue.size();)
+    if (clQueue[i].sent && (int32_t)(t0 - clQueue[i].sentMs) >= 0) clQueue.erase(clQueue.begin() + i);
+    else i++;
+  clChanged = true;
+  queueChecklistSave();
+  String v = clVersion;
+  xSemaphoreGive(lock);
+  free(buf);
+  clRetryMs = 5000;
+  Serial.printf("checklist: %s\n", v.length() ? v.c_str() : "none");
+}
+
+// Posts queued ticks and checks, oldest first (events task). False if one couldn't be sent (it stays queued). One the
+// server refuses (gone from the checklist, another station's) is dropped.
+static bool postActions() {
+  // A sent one shows until a checklist fetched after it arrives; without one (the stream is down), for ten minutes.
+  xSemaphoreTake(lock, portMAX_DELAY);
+  for (size_t i = 0; i < clQueue.size();)
+    if (clQueue[i].sent && millis() - clQueue[i].sentMs > 10 * 60000UL) clQueue.erase(clQueue.begin() + i);
+    else i++;
+  xSemaphoreGive(lock);
+  for (int n = 0; n < 4 && clUnsent; n++) {
+    xSemaphoreTake(lock, portMAX_DELAY);
+    ClAction a;
+    bool any = false;
+    for (auto &x : clQueue) if (!x.sent) { a = x; any = true; break; }
+    if (!any) clUnsent = false;
+    xSemaphoreGive(lock);
+    if (!any) return true;
+    JsonDocument r;
+    r["service"] = a.service;
+    r["task"] = a.task;
+    if (a.kind == 't') { r["done"] = a.done; r["at"] = a.at; }
+    else r["reopen"] = a.kind == 'r';
+    String body;
+    serializeJson(r, body);
+    WiFiClientSecure c;
+    int code;
+    bool reached = serverRequest(c, "POST", a.kind == 't' ? "/device/tick" : "/device/check", body, code);
+    c.stop();
+    bool ok = reached && code >= 200 && code < 300;
+    bool refused = reached && code >= 400 && code < 500 && code != 401 && code != 408 && code != 429;
+    Serial.printf("checklist: %c %s %s (%d)\n", a.kind, a.task.c_str(), ok ? "sent" : refused ? "refused" : "FAIL", code);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    for (size_t i = 0; i < clQueue.size(); i++)
+      if (clQueue[i].seq == a.seq) {
+        if (ok) { clQueue[i].sent = true; clQueue[i].sentMs = millis(); }
+        else if (refused) clQueue.erase(clQueue.begin() + i);
+        break;
+      }
+    if (ok || refused) queueTicksSave();
+    xSemaphoreGive(lock);
+    if (!ok && !refused) return false;
+  }
+  return true;
+}
+
 static void fetchTask(void *) {
   uint32_t lastUpdateCheck = 0;
-  bool updateChecked = false;
+  bool updateChecked = false, tokenChecked = false;
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
       if (wifiHold) { vTaskDelay(pdMS_TO_TICKS(500)); continue; }
@@ -724,12 +1314,28 @@ static void fetchTask(void *) {
     // On every boot (so a reboot updates) and every OTA_CHECK_MS after. A local (USB) build has no
     // version, so any release replaces it. To test a local build without that, flash it with a high
     // version: FW_VERSION=999.0.0 pio run -t upload
-    if (!updateChecked || updateNow || millis() - lastUpdateCheck > OTA_CHECK_MS) {
+    if (!updateChecked || updateNow || updateSoon || millis() - lastUpdateCheck > OTA_CHECK_MS) {
+      bool asked = updateNow;
       updateChecked = true;
-      updateNow = false;
+      updateNow = updateSoon = false;
       lastUpdateCheck = millis();
-      checkForUpdate();
+      bool ok = checkForUpdate(asked);
+      xSemaphoreTake(lock, portMAX_DELAY);
+      String outcome = updateMsg;
+      xSemaphoreGive(lock);
+      ackUpdate(ok, outcome);  // only if the fleet page asked
     }
+    if (!tokenChecked) { tokenChecked = true; checkToken(); }
+    if (enrolWanted) { enrol(); continue; }
+    // The checklist when /events says it changed; the run sheet when it did, or every poll interval.
+    static uint32_t planAtMs = 0, planWaitMs = 0, clTriedMs = 0;
+    if (clWanted && (!clTriedMs || millis() - clTriedMs > clRetryMs)) { clTriedMs = millis() | 1; fetchChecklist(); }
+    if (!planStale && planAtMs && millis() - planAtMs < planWaitMs) {
+      uint32_t wait = planWaitMs - (millis() - planAtMs);
+      ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(clWanted ? std::min<uint32_t>(wait, 5000) : wait));
+      continue;
+    }
+    planStale = false;
     Plan p;
     time_t fetched = 0;
     String err;
@@ -752,8 +1358,10 @@ static void fetchTask(void *) {
     }
     xSemaphoreGive(lock);
     Serial.printf("fetch: %s %s\n", ok ? "ok" : "FAIL", err.c_str());
+    if (ok) { refreshRoster(); refreshCodes(); }
     // Failures (often a truncated response) retry soon; a version change from the stream wakes it early.
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(!ok ? 5000 : linkState == LINK_UP ? PLAN_POLL_LINKED_MS : PLAN_POLL_MS));
+    planAtMs = millis() | 1;
+    planWaitMs = !ok ? 5000 : linkState == LINK_UP ? PLAN_POLL_LINKED_MS : PLAN_POLL_MS;
   }
 }
 
@@ -769,7 +1377,6 @@ static void fetchTask(void *) {
 // connection has quietly died: reconnect.
 
 static const uint32_t STALE_MS = 40000, RETRY_MAX_MS = 30000;
-static TaskHandle_t eventsTaskHandle = nullptr;
 // Shared with the events task (under `lock`).
 static String postService, postDone;  // a local swipe still to send
 static bool postPending = false;
@@ -798,7 +1405,7 @@ static bool postSwipe() {
   xSemaphoreGive(lock);
   if (!post) return true;
 
-  WiFiClient c;
+  WiFiClientSecure c;
   int code;
   JsonDocument d;
   // 409: the server's service has moved on; its reply is still the current state.
@@ -812,18 +1419,233 @@ static bool postSwipe() {
   return ok;
 }
 
+// This screen's state, for the server's fleet page (POST /device/state): sent STATE_FIRST_MS after the events stream
+// connects and every STATE_MS after. Not at once: at boot the fetch task's requests follow the stream's, and a third
+// TLS connection beside two open ones runs out of memory. A report that couldn't connect, or met a server error, is
+// tried again in STATE_RETRY_MS; any other answer (a server too old to take reports: 404) waits STATE_MS. Only an
+// approved screen's report is kept, so one without a token sends nothing (a 401 would start an enrolment of its own).
+// The server works out LAN or tunnel itself.
+static const uint32_t STATE_FIRST_MS = 15000, STATE_RETRY_MS = 30000, STATE_MS = 5 * 60000UL;
+
+static const char *resetCode() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON: return "power-on";
+    case ESP_RST_SW: return "software";
+    case ESP_RST_PANIC: return "panic";
+    case ESP_RST_INT_WDT: case ESP_RST_TASK_WDT: case ESP_RST_WDT: return "watchdog";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_EXT: return "external";
+    default: return "other";
+  }
+}
+
+// Returns false if it is worth trying again soon.
+static bool postState() {
+  if (!currentToken().length()) return true;
+  JsonDocument r;
+  r["firmware"] = *FW_VERSION ? FW_VERSION : "local build";
+  r["channel"] = conf.channel;
+  r["rssi"] = WiFi.RSSI();
+  r["ssid"] = WiFi.SSID();
+  r["uptime"] = (uint32_t)(esp_timer_get_time() / 1000000);
+  r["reset"] = resetCode();
+  r["sd"] = storeIsSd ? (sdBad ? "failing" : "ok") : "none";
+  if (storeIsSd) r["sd_gb"] = sdGb;
+  // Measured before this request's own handshake, so it shows what the screen runs with.
+  r["heap"] = ESP.getFreeHeap();
+  r["heap_lowest"] = ESP.getMinFreeHeap();
+  r["heap_largest"] = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+  r["psram"] = ESP.getFreePsram();
+  String body;
+  serializeJson(r, body);
+  WiFiClientSecure c;
+  int code = 0;
+  serverRequest(c, "POST", "/device/state", body, code);
+  c.stop();
+  if (code != 204) Serial.printf("state: report failed (%d)\n", code);
+  return code > 0 && code < 500;
+}
+
+// ---------- commands ----------
+// The fleet page asks things of a screen (identify, restart, set its update channel, update now); they arrive in the
+// events stream's state line as "cmds": [{"cmd", "id", "arg"}] and each is acknowledged (POST /device/ack) with what
+// came of it. The server sends an unacknowledged command again a minute later and on every reconnect, so one already
+// handled is only acknowledged again. A restart is acknowledged first and happens only if that got through: otherwise
+// the resend would restart it twice.
+
+struct Command { String kind, id, arg; };
+static std::vector<Command> commandsDue;  // from handleEvent; both run on the events task
+struct Handled { String id, result; bool ok = false; };
+static Handled handled[4];
+static int handledNext = 0;
+static String updateCommandId;  // under `lock`: an "update now" whose outcome is still to be acknowledged
+static volatile uint32_t identifyUntil = 0;
+static volatile bool identifyWanted = false;
+
+// True once the server has it (or no longer wants it: 404, the command expired).
+static bool postAck(const String &id, bool ok, const String &result) {
+  JsonDocument r;
+  r["id"] = id;
+  r["ok"] = ok;
+  r["result"] = result;
+  String body;
+  serializeJson(r, body);
+  // A command often arrives as the stream connects, while the fetch task holds another connection: the handshake
+  // then runs out of internal RAM (code 0). Try again shortly rather than wait a minute for the server's resend.
+  int code = 0;
+  for (int attempt = 0; attempt < 3 && code == 0; attempt++) {
+    if (attempt) vTaskDelay(pdMS_TO_TICKS(2000));
+    WiFiClientSecure c;
+    serverRequest(c, "POST", "/device/ack", body, code);
+    c.stop();
+  }
+  Serial.printf("command: %s acknowledged (%d): %s\n", id.c_str(), code, result.c_str());
+  return code == 204 || code == 404;
+}
+
+static void remember(const String &id, bool ok, const String &result) {
+  handled[handledNext] = {id, result, ok};
+  handledNext = (handledNext + 1) % 4;
+}
+
+static void ackUpdate(bool ok, const String &result) {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  String id = updateCommandId;
+  updateCommandId = "";
+  xSemaphoreGive(lock);
+  if (!id.length()) return;
+  remember(id, ok, result);
+  postAck(id, ok, result);
+}
+
+static bool serverAnswers();
+
+// The fleet page's "move to another WiFi network", the developer menu's safe switch without the menu: the new network
+// is saved only once joined and the server answers through it; otherwise back to the old one. The events stream drops
+// meanwhile, and the outcome is acknowledged over whichever network the screen ends up on.
+static String moveWifi(const String &ssid, const String &pass, bool &ok) {
+  ok = false;
+  if (wifiHold) return "The developer menu is using the WiFi; try again when it's closed";
+  if (ssid == conf.ssid && pass == conf.pass && WiFi.status() == WL_CONNECTED) { ok = true; return "Already on " + ssid; }
+  String prevSsid = conf.ssid, prevPass = conf.pass;
+  wifiHold = true;  // the fetch task leaves WiFi alone
+  Serial.printf("wifi: trying %s (from the fleet page)\n", ssid.c_str());
+  WiFi.disconnect();
+  vTaskDelay(pdMS_TO_TICKS(100));
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  bool sawDown = false, joined = false;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 30000 && !joined) {
+    vTaskDelay(pdMS_TO_TICKS(250));
+    bool up = WiFi.status() == WL_CONNECTED;
+    if (!up) sawDown = true;
+    joined = up && sawDown && (WiFi.SSID() == ssid || !WiFi.SSID().length());
+  }
+  bool reached = false;
+  for (int i = 0; joined && !reached && i < 4; i++) {
+    reached = serverAnswers();
+    if (!reached) vTaskDelay(pdMS_TO_TICKS(3000));
+  }
+  if (reached) {
+    conf.ssid = ssid;
+    conf.pass = pass;
+    saveConfig();
+    wifiHold = false;
+    ok = true;
+    Serial.printf("wifi: switched to %s, server reachable, saved\n", ssid.c_str());
+    return "Joined " + ssid + ", the server answers through it, saved";
+  }
+  Serial.printf("wifi: %s %s, back to %s\n", ssid.c_str(), joined ? "has no route to the server" : "failed", prevSsid.c_str());
+  WiFi.disconnect();
+  vTaskDelay(pdMS_TO_TICKS(100));
+  WiFi.begin(prevSsid.c_str(), prevPass.c_str());
+  for (uint32_t t1 = millis(); millis() - t1 < 30000 && WiFi.status() != WL_CONNECTED;) vTaskDelay(pdMS_TO_TICKS(250));
+  wifiHold = false;
+  return joined ? "Joined " + ssid + " but the server didn't answer through it. Not saved, back on " + prevSsid
+                : "Couldn't join " + ssid + " (wrong password, or out of range). Not saved, back on " + prevSsid;
+}
+
+static void runCommand(const Command &cmd) {
+  for (auto &h : handled)
+    if (h.id == cmd.id) { postAck(h.id, h.ok, h.result); return; }
+  Serial.printf("command: %s %s\n", cmd.kind.c_str(), cmd.kind == "wifi" ? "(network)" : cmd.arg.c_str());
+  if (cmd.kind == "identify") {
+    identifyUntil = millis() + 30000;
+    identifyWanted = true;
+    remember(cmd.id, true, "Shown for 30 s");
+    postAck(cmd.id, true, "Shown for 30 s");
+  } else if (cmd.kind == "restart") {
+    if (!postAck(cmd.id, true, "Restarting")) return;
+    flushStorage(3000);
+    esp_restart();
+  } else if (cmd.kind == "channel") {
+    bool ok = cmd.arg == "stable" || cmd.arg == "beta" || cmd.arg == "off";
+    if (ok) saveChannel(cmd.arg);
+    String result = ok ? "Updates: " + cmd.arg : "Unknown channel " + cmd.arg;
+    remember(cmd.id, ok, result);
+    postAck(cmd.id, ok, result);
+  } else if (cmd.kind == "update") {
+    // The fetch task checks, and acknowledges with the outcome (ackUpdate).
+    xSemaphoreTake(lock, portMAX_DELAY);
+    updateCommandId = cmd.id;
+    xSemaphoreGive(lock);
+    updateNow = true;
+    if (fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
+  } else if (cmd.kind == "wifi") {
+    JsonDocument a;
+    bool ok = false;
+    String result = deserializeJson(a, cmd.arg) ? String("The network didn't come through") : moveWifi(a["ssid"] | "", a["pass"] | "", ok);
+    remember(cmd.id, ok, result);
+    postAck(cmd.id, ok, result);
+  } else {
+    remember(cmd.id, false, "This firmware doesn't know " + cmd.kind);
+    postAck(cmd.id, false, "This firmware doesn't know " + cmd.kind);
+  }
+}
+
+static void runCommands() {
+  while (!commandsDue.empty()) {
+    Command cmd = commandsDue.front();
+    commandsDue.erase(commandsDue.begin());
+    runCommand(cmd);
+  }
+}
+
 static void handleEvent(const String &line) {
   if (!line.startsWith("data:")) return;  // pings (": ping") and anything else
   JsonDocument d;
   if (deserializeJson(d, line.c_str() + 5)) return;
+  for (JsonObject c : d["cmds"].as<JsonArray>())
+    commandsDue.push_back({c["cmd"] | "", c["id"] | "", c["arg"] | ""});
+  // The version the server wants this screen on, now (it leaves it blank during a service): a different one starts a
+  // check, at most every 10 minutes for the same version, so a failing download doesn't loop.
+  String fw = d["fw"] | "";
+  static String nudged;
+  static uint32_t nudgedMs = 0;
+  if (fw.length() && fw != FW_VERSION && (fw != nudged || millis() - nudgedMs > 10 * 60000UL)) {
+    nudged = fw;
+    nudgedMs = millis();
+    Serial.printf("update: the server has %s for this screen\n", fw.c_str());
+    updateSoon = true;
+    if (fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
+  }
   String sheet = d["sheet"] | "";
   time_t fetched = d["fetched"] | 0L;
   xSemaphoreTake(lock, portMAX_DELAY);
   applyProgress(d);
   bool stale = sheet.length() && sheet != sheetLoaded;
   if (!stale && fetched) lastOk = fetched;  // our copy is what the server last had from Elvanto
+  // The checklist's version (only an approved screen hears it): another fetches it; "" means there is none now.
+  bool clStale = false;
+  if (d["cl"].is<const char *>()) {
+    String cl = d["cl"].as<const char *>();
+    if (cl != clVersion && !cl.length()) { clLen = 0; clVersion = ""; clChanged = true; queueChecklistSave(); }
+    clStale = cl != clVersion && cl.length();
+  }
   xSemaphoreGive(lock);
-  if (stale && fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
+  if (stale) planStale = true;
+  if (clStale) clWanted = true;
+  if ((stale || clStale) && fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
 }
 
 static void eventsTask(void *) {
@@ -835,33 +1657,54 @@ static void eventsTask(void *) {
       continue;
     }
     postSwipe();
+    postActions();
     linkState = LINK_TRYING;
-    WiFiClient c;
+    WiFiClientSecure c;
     int code;
-    if (!serverRequest(c, "GET", "/events", "", code) || code != 200) {
+    bool chunked = false;
+    if (!serverRequest(c, "GET", "/events", "", code, true, true, &chunked) || code != 200) {
       c.stop();
       linkState = LINK_DOWN;
       Serial.printf("events: connect failed (%d), retry in %u s\n", code, retryMs / 1000);
-      // A swipe wakes it early (it is posted at the top of the loop); otherwise back off.
       uint32_t t0 = millis();
-      while (millis() - t0 < retryMs && !postPending) ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(retryMs));
+      // A swipe or an approval (enrol) wakes it early; otherwise back off.
+      while (millis() - t0 < retryMs && !postPending && !clUnsent)
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(retryMs))) { retryMs = 500; break; }
       retryMs = min(retryMs * 2, RETRY_MAX_MS);
       continue;
     }
     linkState = LINK_UP;
     retryMs = 1000;
-    Serial.println("events: connected");
-    uint32_t heard = millis(), postFailedMs = 0;
-    String line;
+    Serial.printf("events: connected%s (heap %u, largest %u)\n", chunked ? ", chunked" : "", ESP.getFreeHeap(),
+                  heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    uint32_t heard = millis(), postFailedMs = 0, actFailedMs = 0, stateAt = millis(), stateWait = STATE_FIRST_MS;
+    String line, size;
+    long chunkLeft = chunked ? -1 : LONG_MAX;  // -1: reading a chunk's size line; -2: the CRLF after a chunk
     while (c.connected() || c.available()) {
       if (postPending && (!postFailedMs || millis() - postFailedMs > 1000))
         postFailedMs = postSwipe() ? 0 : (millis() | 1);
+      if (clUnsent && (!actFailedMs || millis() - actFailedMs > 5000))
+        actFailedMs = postActions() ? 0 : (millis() | 1);
       while (c.available()) {
         int ch = c.read();
         if (ch < 0) break;
         heard = millis();
+        if (chunkLeft == -1 || chunkLeft == -2) {  // chunk framing, not the stream's own bytes
+          if (ch != '\n') { if (chunkLeft == -1 && ch != '\r') size += (char)ch; continue; }
+          if (chunkLeft == -2) { chunkLeft = -1; continue; }
+          chunkLeft = strtol(size.c_str(), nullptr, 16);
+          size = "";
+          if (chunkLeft == 0) { c.stop(); break; }  // the server ended the stream
+          continue;
+        }
+        if (chunked && --chunkLeft == 0) chunkLeft = -2;
         if (ch == '\n') { handleEvent(line); line = ""; }
         else if (ch != '\r' && line.length() < 2048) line += (char)ch;
+      }
+      runCommands();
+      if (millis() - stateAt > stateWait) {
+        stateWait = postState() ? STATE_MS : STATE_RETRY_MS;
+        stateAt = millis();
       }
       if (millis() - heard > STALE_MS) { Serial.println("events: nothing heard, reconnecting"); break; }
       ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));  // a swipe wakes it at once
@@ -1028,24 +1871,47 @@ static void rebuildContent(time_t now) {
 }
 
 static void publishHeader(int next);
+struct Checklist;
+static String clHeaderTitle(), clHeaderWhen();
+static String clStatusLine(time_t now, uint8_t &color);
 
 static void drawHeader(time_t now, const String &st) {
   int next = headerCur ^ 1;
   LGFX_Sprite &header = headerSpr[next];
   header.fillScreen(C_HEADER);
   header.setTextDatum(textdatum_t::top_left);
-  if (plan.items.empty()) {
+  if (checklistMode) {
+    // The checklist tab's header: the station, then the service.
+    header.setFont(&fonts::FreeSansBold18pt7b);
+    header.setTextColor(C_TEXT);
+    header.drawString(clHeaderTitle(), 16, 18);
+    header.setFont(&fonts::FreeSans12pt7b);
+    header.setTextColor(C_ACCENT);
+    header.drawString(clHeaderWhen(), 16, 62);
+  } else if (plan.items.empty()) {
     header.setFont(&fonts::FreeSansBold18pt7b);
     header.setTextColor(C_TEXT);
     header.drawString("Run Sheet", 16, 18);
   } else {
-    header.setFont(&fonts::FreeSansBold18pt7b);
+    // The service's name, beside the clock: large if it fits, else smaller ("Wednesday Night Service" doesn't fit at
+    // 18 pt), and only then cut short, with "...".
     header.setTextColor(C_TEXT);
+    const int room = W - 130;
     String name = plan.name;
     meas.setFont(&fonts::FreeSansBold18pt7b);
-    while (name.length() > 3 && meas.textWidth(name) > W - 130) name = name.substring(0, name.length() - 1);
-    if (name != plan.name) name += ".";
-    header.drawString(name, 16, 18);
+    if (meas.textWidth(name) <= room) {
+      header.setFont(&fonts::FreeSansBold18pt7b);
+      header.drawString(name, 16, 18);
+    } else {
+      meas.setFont(&fonts::FreeSansBold12pt7b);
+      if (meas.textWidth(name) > room) {
+        while (name.length() > 3 && meas.textWidth(name + "...") > room) name = name.substring(0, name.length() - 1);
+        name.trim();
+        name += "...";
+      }
+      header.setFont(&fonts::FreeSansBold12pt7b);
+      header.drawString(name, 16, 24);
+    }
 
     struct tm l;
     localtime_r(&plan.start, &l);
@@ -1067,7 +1933,11 @@ static void drawHeader(time_t now, const String &st) {
   header.setFont(&fonts::FreeSans9pt7b);
   String line;
   if (st.length()) { header.setTextColor(C_ERR); line = st; }
-  else {
+  else if (checklistMode) {
+    uint8_t color;
+    line = clStatusLine(now, color);
+    header.setTextColor(color);
+  } else {
     header.setTextColor(C_DIM);
     int n = 0; for (auto &x : plan.items) if (!x.heading) n++;
     line = String(n) + " items";
@@ -1099,7 +1969,8 @@ static void drawHeader(time_t now, const String &st) {
     header.fillTriangle(sx, sy, sx + 4, sy, sx, sy + 4, C_HEADER);  // clipped corner
     for (int i = 0; i < 3; i++) header.drawFastVLine(sx + 5 + 2 * i, sy + 1, 4, C_HEADER);  // contacts
   }
-  // People icon (tap for the roster), left of the printer; lit while the roster is up.
+  // People icon (tap for the roster), left of the printer; lit while the roster is up. The schedule's only.
+  if (checklistMode) { header.drawFastHLine(0, HEADER_H - 1, W, C_RULE); publishHeader(next); return; }
   int ix = W - 112;
   uint8_t back = rosterMode ? C_ACCENT : C_DIM, front = rosterMode ? C_ACCENT : C_TEXT;
   header.fillCircle(ix + 24, 69, 6, back);
@@ -1129,6 +2000,70 @@ static void message(const String &a, const String &b = "") {
   publishContent(contentCur ^ 1, VIEW_H);
 }
 
+// The fleet page's "identify": this screen's name, as big as it goes, so it can be found at the desk. A tap or 30 s
+// puts the run sheet back.
+static void drawIdentify() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  String name = screenName.length() ? screenName : String("This screen");
+  xSemaphoreGive(lock);
+  String station;
+  int open = name.lastIndexOf(" (");
+  if (open > 0 && name.endsWith(")")) { station = name.substring(open + 2, name.length() - 1); name = name.substring(0, open); }
+  LGFX_Sprite &s = newContent(VIEW_H);
+  s.fillRect(0, 0, W, VIEW_H, C_ACCENT);
+  s.setTextDatum(textdatum_t::middle_center);
+  s.setTextColor(C_BG);
+  s.setFont(&fonts::FreeSansBold24pt7b);
+  s.setTextSize(name.length() <= 10 ? 1.5f : 1.0f);
+  s.drawString(name, W / 2, VIEW_H / 2 - 30);
+  s.setTextSize(1);
+  s.setFont(&fonts::FreeSans18pt7b);
+  if (station.length()) s.drawString(station, W / 2, VIEW_H / 2 + 40);
+  s.setFont(&fonts::FreeSans12pt7b);
+  s.drawString("Found from the fleet page. Tap to close.", W / 2, VIEW_H - 40);
+  publishContent(contentCur ^ 1, VIEW_H);
+}
+
+// The enrolment page: a QR code of the approve link (dark modules on a light square, as phone cameras expect), the
+// address to type instead, the code itself, and how it's going.
+static void drawEnrol(const Enrol &e) {
+  LGFX_Sprite &s = newContent(VIEW_H);
+  s.setTextDatum(textdatum_t::top_center);
+  s.setFont(&fonts::FreeSansBold18pt7b);
+  s.setTextColor(C_TEXT);
+  s.drawString("Approve this screen", W / 2, 28);
+  int y = 86;
+  if (e.url.length()) {
+    static uint8_t modules[512];
+    QRCode qr;
+    bool made = false;
+    for (uint8_t v = 5; v <= 8 && !made; v++)
+      made = lgfx_qrcode_getBufferSize(v) <= sizeof modules && lgfx_qrcode_initText(&qr, modules, v, ECC_MEDIUM, e.url.c_str()) == 0;
+    if (made) {
+      const int quiet = 4, side = 360;
+      int scale = side / (qr.size + 2 * quiet), px = scale * (qr.size + 2 * quiet), x0 = (W - px) / 2;
+      s.fillRect(x0, y, px, px, C_TEXT);
+      for (int my = 0; my < qr.size; my++)
+        for (int mx = 0; mx < qr.size; mx++)
+          if (lgfx_qrcode_getModule(&qr, mx, my)) s.fillRect(x0 + (quiet + mx) * scale, y + (quiet + my) * scale, scale, scale, C_BG);
+      y += px + 22;
+    }
+    s.setFont(&fonts::FreeSans12pt7b);
+    s.setTextColor(C_DIM);
+    s.drawString("Scan it with your phone, or open", W / 2, y);
+    s.setTextColor(C_TEXT);
+    s.drawString(String(PUBLIC_HOST) + "/approve", W / 2, y + 30);
+    s.setFont(&fonts::FreeSansBold24pt7b);
+    s.setTextColor(C_ACCENT);
+    s.drawString(e.code, W / 2, y + 72);
+    y += 140;
+  }
+  s.setFont(&fonts::FreeSans12pt7b);
+  s.setTextColor(e.noteColor);
+  s.drawString(e.note, W / 2, y);
+  publishContent(contentCur ^ 1, VIEW_H);
+}
+
 // ---------- panel ----------
 
 // What the bounce callback shows. The loop writes `pending`; the ISR copies it to `active`
@@ -1139,6 +2074,9 @@ struct Frame {
   int srcX = 0;                      // native column (pixel) shown at the top of the view
   const uint8_t *header = nullptr;   // 4-bit native rows, `hstride` bytes each
   int hstride = 0;
+  int viewH = H - HEADER_H;          // the content's height; the tabs fill what the header leaves
+  const uint8_t *tabs = nullptr;     // 4-bit native rows, `tstride` bytes each
+  int tstride = 0;
   int bar0 = -1, bar1 = -1;          // scrollbar span, native columns
   // An item being swiped: view columns sh0..sh1 (even) come from `shift` rows over, so it moves
   // sideways; what it uncovers is filled with palette colour `fill`.
@@ -1202,6 +2140,9 @@ static bool IRAM_ATTR onBounce(esp_lcd_panel_handle_t, void *buf, int pos_px, in
   return r;
 }
 
+// Set by the "pattern" test command over USB serial: the whole panel white, for a camera to find its corners.
+static volatile bool testWhite = false;
+
 static bool IRAM_ATTR onBounceImpl(void *buf, int pos_px, int len_bytes) {
   if (pos_px == 0) {
     portENTER_CRITICAL_ISR(&frameMux);
@@ -1209,11 +2150,21 @@ static bool IRAM_ATTR onBounceImpl(void *buf, int pos_px, int len_bytes) {
     portEXIT_CRITICAL_ISR(&frameMux);
     frameCount++;
   }
+  if (testWhite) {
+    // White, with a black square in the portrait top-left corner so the camera can tell which way up the screen is.
+    // Native row r, pixel i is portrait (r, H-1-i): that corner is the first rows' last pixels.
+    memset(buf, 0xff, len_bytes);
+    uint16_t *d = (uint16_t *)buf;
+    for (int r = pos_px / H, n = 0; n < len_bytes / (H * 2); r++, n++)
+      if (r < 80) memset(d + n * H + H - 80, 0, 80 * 2);
+    return false;
+  }
   uint16_t *dst = (uint16_t *)buf;
   int row = pos_px / H, rows = len_bytes / (H * 2);
   for (int r = 0; r < rows; r++, row++, dst += H) {
-    if (!active.content) memset(dst, 0, VIEW_H * 2);
-    else if (!active.shift) expand4(dst, active.content + row * active.stride, active.srcX, VIEW_H);
+    const int vh = active.viewH;
+    if (!active.content) memset(dst, 0, vh * 2);
+    else if (!active.shift) expand4(dst, active.content + row * active.stride, active.srcX, vh);
     else {
       // Same number of pixels as the plain case, just three runs, so it costs the same.
       const uint8_t *src = active.content + row * active.stride;
@@ -1224,12 +2175,16 @@ static bool IRAM_ATTR onBounceImpl(void *buf, int pos_px, int len_bytes) {
         uint32_t f = lut2[active.fill * 17], *d = (uint32_t *)(dst + a);
         for (int i = 0; i < (b - a) / 2; i++) d[i] = f;
       }
-      expand4(dst + b, src, active.srcX + b, VIEW_H - b);
+      expand4(dst + b, src, active.srcX + b, vh - b);
     }
     if (row >= W - 5 && row < W - 2)
       for (int x = active.bar0; x >= 0 && x < active.bar1; x++) dst[x] = barColor;
-    if (active.header) expand4(dst + VIEW_H, active.header + row * active.hstride, 0, HEADER_H);
-    else memset(dst + VIEW_H, 0, HEADER_H * 2);
+    if (active.header) expand4(dst + vh, active.header + row * active.hstride, 0, HEADER_H);
+    else memset(dst + vh, 0, HEADER_H * 2);
+    if (vh + HEADER_H < H) {
+      if (active.tabs) expand4(dst + vh + HEADER_H, active.tabs + row * active.tstride, 0, H - vh - HEADER_H);
+      else memset(dst + vh + HEADER_H, 0, (H - vh - HEADER_H) * 2);
+    }
   }
   return false;
 }
@@ -1338,14 +2293,48 @@ static bool readTouch(int *x, int *y) {
 static volatile bool touchDown = false;
 static volatile int touchX = 0, touchY = 0;
 
+// A gesture typed over USB serial, for testing from a computer with a camera on the panel (see pollSerial):
+// pressed for injMs while moving from (injX1, injY1) to (injX2, injY2), portrait pixels, then let go.
+static volatile uint32_t injStart = 0, injMs = 0;
+static volatile int injX1, injY1, injX2, injY2;
+
+// A tap, caught here every 5 ms rather than by the UI loop, which can be busy drawing for longer than a quick tap
+// lasts: pressed and let go within 800 ms, never more than 24 px from where it went down. pollTap() takes it.
+static volatile bool tapReady = false;
+static volatile int tapX = 0, tapY = 0;  // portrait
+
+static inline int touchPortraitX(int y);
+static void watchTap(bool down, int x, int y) {
+  static bool was = false, moved = false;
+  static int sx, sy;
+  static uint32_t t0;
+  if (down && !was) { sx = x; sy = y; t0 = millis(); moved = false; }
+  if (down && (abs(x - sx) >= 24 || abs(y - sy) >= 24)) moved = true;
+  if (!down && was && !moved && millis() - t0 < 800) { tapX = sx; tapY = sy; tapReady = true; }
+  was = down;
+}
+
 static void touchTask(void *) {
   initTouch();  // installs the I2C driver (and its interrupt) on this core
   for (;;) {
+    if (injMs) {
+      uint32_t t = millis() - injStart, ms = injMs;
+      float f = t >= ms ? 1.0f : (float)t / ms;
+      int px = injX1 + (int)((injX2 - injX1) * f), py = injY1 + (int)((injY2 - injY1) * f);
+      touchX = H - 1 - py;  // the inverse of the portrait mapping (touchPortraitX, H - 1 - touchX)
+      touchY = px;
+      touchDown = t < ms;
+      watchTap(t < ms, px, py);
+      if (t >= ms + 100) injMs = 0;  // let go for a moment before the panel's own touches count again
+      vTaskDelay(pdMS_TO_TICKS(5));
+      continue;
+    }
     int x, y;
     bool d = readTouch(&x, &y);
     touchX = x;
     touchY = y;
     touchDown = d;
+    watchTap(d, touchPortraitX(y), H - 1 - x);
     vTaskDelay(pdMS_TO_TICKS(5));
   }
 }
@@ -1393,10 +2382,19 @@ static void publishContent(int next, int h) {
   pending.content = (const uint8_t *)contentSpr[next].getBuffer();
   pending.stride = contentSpr[next].bufferLength() / W;
   pending.srcX = contentH - VIEW_H - ((int)scrollY & ~1);  // must match the new stride in the same frame
+  pending.viewH = VIEW_H;  // as do the view's height (setTabs) and the content drawn for it
   pending.bar0 = pending.bar1 = -1;
   setShift(pending, (int)scrollY & ~1);
   portEXIT_CRITICAL(&frameMux);
   waitFrame();  // the old sprite may be reused after this
+}
+
+static void publishTabs(int next) {
+  portENTER_CRITICAL(&frameMux);
+  pending.tabs = (const uint8_t *)tabsSpr[next].getBuffer();
+  pending.tstride = tabsSpr[next].bufferLength() / W;
+  portEXIT_CRITICAL(&frameMux);
+  tabsCur = next;
 }
 
 static void publishHeader(int next) {
@@ -1408,7 +2406,7 @@ static void publishHeader(int next) {
 }
 
 static void publishScroll() {
-  // Portrait row HEADER_H + v shows content row scrollY + v, which is native column
+  // Portrait row topH() + v shows content row scrollY + v, which is native column
   // (contentH - 1 - scrollY - v); the view's native columns run 0..VIEW_H-1 bottom-up.
   int s = (int)scrollY & ~1;  // even: whole bytes of the 4-bit rows (fast path in expand4)
   int bar0 = -1, bar1 = -1;
@@ -1453,8 +2451,8 @@ static int updateScroll(float dt) {
       if (dy > 12 && dy >= dx) g = SCROLL;              // picks up the movement so far
       else if (dx > 20 && dx > 2 * dy) {
         g = SWIPE;
-        int i = itemAt((int)scrollY + sy - HEADER_H);
-        dragItem = !rosterMode && sy >= HEADER_H && i >= 0 && !plan.items[i].heading ? i : -1;
+        int i = itemAt((int)scrollY + sy - topH());
+        dragItem = !rosterMode && !checklistMode && sy >= topH() && i >= 0 && !plan.items[i].heading ? i : -1;
       }
     }
     if (g == SCROLL) {
@@ -1469,7 +2467,7 @@ static int updateScroll(float dt) {
       dragFill = abs(lastX - sx) >= SWIPE_PX ? C_LIVE : C_BG;  // tinted: letting go will act
     }
   } else if (g != NONE) {
-    if (g == SWIPE && abs(lastX - sx) >= SWIPE_PX && sy >= HEADER_H) { swipe = (int)scrollY + sy - HEADER_H; swipeDx = lastX - sx; }
+    if (g == SWIPE && abs(lastX - sx) >= SWIPE_PX && sy >= topH()) { swipe = (int)scrollY + sy - topH(); swipeDx = lastX - sx; }
     g = NONE;
   } else if (fabsf(velocity) > 5) {
     scrollY += velocity * dt;
@@ -1550,17 +2548,10 @@ static void swipeItem(int cy, time_t now) {
 
 // A tap: short press that barely moved. Reports where it started, in portrait screen coordinates.
 static bool pollTap(int &tx, int &ty) {
-  static bool was = false;
-  static int sx, sy, lx, ly;
-  static uint32_t t0;
-  bool down = touchDown;
-  int x = touchPortraitX(touchY), y = H - 1 - touchX;
-  if (down && !was) { sx = lx = x; sy = ly = y; t0 = millis(); }
-  if (down) { lx = x; ly = y; }
-  bool tap = !down && was && millis() - t0 < 800 && abs(lx - sx) < 24 && abs(ly - sy) < 24;
-  if (tap) { tx = sx; ty = sy; }
-  was = down;
-  return tap;
+  if (!tapReady) return false;
+  tx = tapX; ty = tapY;
+  tapReady = false;
+  return true;
 }
 
 struct Btn {
@@ -1574,6 +2565,11 @@ static const char *KEYS = "123456789C0<";  // C = clear, < = delete
 static Btn keyBtn(int i) { return {60 + (i % 3) * 124, 262 + (i / 3) * 80, 112, 70}; }
 
 static bool printMode = false;
+static int printFails = 0;
+static uint32_t printLockedUntil = 0;
+static volatile bool printBusy = false, printDone = false;
+static String printJob, printResult;  // the request body; the outcome (under `lock`)
+static bool printResultOk = false;
 static String pinEntry, printMsg;
 static uint8_t printMsgColor = C_DIM;
 static int printCopies = 1;
@@ -1637,6 +2633,7 @@ static void drawPrintScreen() {
 
 static void openPrint() {
   printMode = true;
+  printDone = false;  // an outcome from before it was last closed
   pinEntry = "";
   printMsg = "";
   printMsgColor = C_DIM;
@@ -1656,7 +2653,66 @@ static void closePrint(time_t now) {
   rebuildContent(now);
 }
 
+// A print whose code was checked here goes to the server from a task of its own, so the screen stays usable
+// meanwhile; loop() shows the result when it comes (printDone).
+
+static void printTask(void *) {
+  WiFiClientSecure c;
+  int status = 0;
+  JsonDocument res;
+  bool sent = serverRequest(c, "POST", "/print", printJob, status);
+  if (sent) deserializeJson(res, c);
+  c.stop();
+  bool ok = sent && status == 200 && (res["ok"] | false);
+  xSemaphoreTake(lock, portMAX_DELAY);
+  printResult = sent ? String(res["message"] | (ok ? "Printing" : "Print failed")) : String("Server unreachable");
+  printResultOk = ok;
+  printJob = "";
+  xSemaphoreGive(lock);
+  Serial.printf("print: %s\n", printResult.c_str());
+  printDone = true;
+  printBusy = false;
+  vTaskDelete(nullptr);
+}
+
+// Checks the code against the server's hash, then sends the job in the background. False: no hashes, so ask the
+// server the old way.
+static bool printLocally() {
+  Codes k = currentCodes();
+  if (!k.known) return false;
+  if (!k.print.length()) printMsg = "Printing is not set up";
+  else if (millis() < printLockedUntil) printMsg = "Too many wrong codes, try again later";
+  else if (saltedHash(k.salt, pinEntry) != k.print) {
+    printMsg = "Wrong code";
+    if (++printFails >= 5) { printLockedUntil = millis() + 10 * 60 * 1000; printFails = 0; }
+  } else {
+    printFails = 0;
+    JsonDocument req;
+    req["pin"] = pinEntry;
+    req["copies"] = printCopies;
+    String body;
+    serializeJson(req, body);
+    xSemaphoreTake(lock, portMAX_DELAY);
+    printJob = body;
+    xSemaphoreGive(lock);
+    printBusy = true;
+    printDone = false;
+    xTaskCreatePinnedToCore(printTask, "print", 8192, nullptr, 1, nullptr, 0);
+    printMsg = "Sending to the printer...";
+    printMsgColor = C_DIM;
+    pinEntry = "";
+    drawPrintScreen();
+    return true;
+  }
+  printMsgColor = C_ERR;
+  pinEntry = "";
+  Serial.printf("print: %s\n", printMsg.c_str());
+  drawPrintScreen();
+  return true;
+}
+
 static void sendPrint() {
+  if (printLocally()) return;
   printMsg = "Sending...";
   printMsgColor = C_DIM;
   drawPrintScreen();
@@ -1665,7 +2721,7 @@ static void sendPrint() {
   req["copies"] = printCopies;
   String body;
   serializeJson(req, body);
-  WiFiClient c;
+  WiFiClientSecure c;
   int status;
   JsonDocument res;
   bool sent = serverRequest(c, "POST", "/print", body, status);
@@ -1683,7 +2739,7 @@ static void sendPrint() {
 // Handles a tap on the print screen (content coordinates). Returns true if it should close.
 static bool printTap(int px, int py) {
   printIdleMs = millis();
-  if (printCloseAt) return false;
+  if (printCloseAt || printBusy) return false;
   if (B_CANCEL.hit(px, py)) return true;
   if (B_MINUS.hit(px, py) && printCopies > 1) printCopies--;
   else if (B_PLUS.hit(px, py) && printCopies < 20) printCopies++;
@@ -1718,15 +2774,52 @@ static const uint32_t ROSTER_IDLE_MS = 120000;
 static const Btn B_PREV{12, 16, 64, 56}, B_NEXT{W - 76, 16, 64, 56};
 static Btn rosterClose{20, 0, W - 40, 62};  // placed under the list
 
-static bool fetchRoster(String &err) {
-  roster.clear();
-  WiFiClient c;
+// The roster as the server last sent it: raw JSON in PSRAM (under `lock`), refreshed by the fetch task every
+// ROSTER_REFRESH_MS so the people icon opens it at once. A request through the tunnel spends ~2 s on the TLS
+// handshake alone, and the screen can't be touched meanwhile.
+static const uint32_t ROSTER_REFRESH_MS = 10 * 60000UL, ROSTER_STALE_MS = 60 * 60000UL;
+static const size_t ROSTER_MAX = 32 * 1024;
+static char *rosterJson = nullptr;  // ROSTER_MAX bytes of PSRAM, once there is a copy
+static size_t rosterLen = 0;
+static uint32_t rosterAtMs = 0;
+
+// Fetches the roster into rosterJson. From the fetch task, and from openRoster when there's no recent copy.
+static bool downloadRoster(String &err) {
+  WiFiClientSecure c;
   int status;
   if (!serverRequest(c, "GET", "/roster", "", status)) { err = "Server unreachable"; return false; }
-  JsonDocument d;
-  DeserializationError e = deserializeJson(d, c);
+  char *buf = (char *)heap_caps_malloc(ROSTER_MAX, MALLOC_CAP_SPIRAM);
+  if (!buf) { c.stop(); err = "Out of memory"; return false; }
+  size_t n = 0;
+  uint32_t t0 = millis();
+  while ((c.connected() || c.available()) && n < ROSTER_MAX && millis() - t0 < 10000) {
+    int a = c.available();
+    if (a > 0) n += c.read((uint8_t *)buf + n, std::min((size_t)a, ROSTER_MAX - n));
+    else vTaskDelay(pdMS_TO_TICKS(5));
+  }
   c.stop();
-  if (status != 200) { err = String("Server: ") + (d["error"] | "error"); return false; }
+  if (status != 200) {
+    JsonDocument d;
+    deserializeJson(d, (const char *)buf, n);
+    err = String("Server: ") + (d["error"] | "error");
+    free(buf);
+    return false;
+  }
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (!rosterJson) rosterJson = (char *)heap_caps_malloc(ROSTER_MAX, MALLOC_CAP_SPIRAM);
+  if (rosterJson) { memcpy(rosterJson, buf, n); rosterLen = n; rosterAtMs = millis(); }
+  xSemaphoreGive(lock);
+  free(buf);
+  return true;
+}
+
+// Fills `roster` from the saved copy.
+static bool parseRoster(String &err) {
+  roster.clear();
+  JsonDocument d;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  DeserializationError e = rosterLen ? deserializeJson(d, (const char *)rosterJson, rosterLen) : DeserializationError::EmptyInput;
+  xSemaphoreGive(lock);
   if (e) { err = String("JSON ") + e.c_str(); return false; }
   for (JsonObject o : d["services"].as<JsonArray>()) {
     RosterSvc svc;
@@ -1738,6 +2831,13 @@ static bool fetchRoster(String &err) {
   }
   if (roster.empty()) { err = "No services in the next three weeks"; return false; }
   return true;
+}
+
+// The fetch task's half: keeps the saved copy fresh.
+static void refreshRoster() {
+  if (rosterLen && millis() - rosterAtMs < ROSTER_REFRESH_MS) return;
+  String err;
+  if (!downloadRoster(err)) Serial.printf("roster: refresh failed: %s\n", err.c_str());
 }
 
 static void arrow(LGFX_Sprite &s, const Btn &b, bool left, bool on) {
@@ -1845,11 +2945,21 @@ static void openRoster() {
   savedScroll = scrollY;
   scrollY = 0;
   velocity = 0;
-  message("Loading roster", "");
   rosterIdx = 0;
   rosterErr = "";
-  if (!fetchRoster(rosterErr)) Serial.printf("roster: %s\n", rosterErr.c_str());
-  else Serial.printf("roster: %d services\n", (int)roster.size());
+  // The saved copy if there is a recent one (the fetch task keeps it fresh); else fetch it now. A failed fetch
+  // still shows an older copy.
+  xSemaphoreTake(lock, portMAX_DELAY);
+  bool fresh = rosterLen && millis() - rosterAtMs < ROSTER_STALE_MS;
+  xSemaphoreGive(lock);
+  String err;
+  if (!fresh) {
+    message("Loading roster", "");
+    if (!downloadRoster(err) && !rosterLen) rosterErr = err;
+  }
+  if (!rosterErr.length()) parseRoster(rosterErr);
+  if (rosterErr.length()) Serial.printf("roster: %s\n", rosterErr.c_str());
+  else Serial.printf("roster: %d services%s\n", (int)roster.size(), fresh ? " (saved copy)" : "");
   drawRoster();
 }
 
@@ -1869,11 +2979,665 @@ static void pageRoster(int d) {
   drawRoster();
 }
 
+// ---------- checklists: screen ----------
+// A station's screen has two tabs above the header: Schedule (the run sheet with its roster and printing, as every
+// screen has) and Checklist, or Overview on the Director's. The checklist tab has its own header (the station, the
+// service, what's left) and cards: on a station's screen one for before the service and one for after; on the
+// Director's, the tasks to check, a card per station (its outstanding tasks; tap its name for all of them) and its
+// own tasks. Tap a box to tick (again to undo); tap a task for its detail sheet (an arrow: it has a hint or guide).
+//
+// Left alone for RETURN_IDLE_MS, the screen goes to the checklist tab from CL_BEFORE_S before the start while
+// before-tasks are open, and once the last item is swiped done while after-tasks are; else to the schedule.
+
+// The checklist's text stays in its parsed JSON, in PSRAM (clDoc), and tasks point into it: copied into Strings, a
+// full checklist's titles, hints and guides would take tens of KB of internal RAM, which TLS needs in 16 KB pieces.
+static JsonDocument clDoc(&psram);  // UI loop only; the text below lives until the next parseChecklist
+
+// Text in clDoc, used where a String would be.
+struct PStr {
+  const char *p = "";
+  PStr() {}
+  explicit PStr(const char *s) : p(s ? s : "") {}
+  size_t length() const { return strlen(p); }
+  const char *c_str() const { return p; }
+  operator String() const { return String(p); }
+  bool operator==(const String &o) const { return o == p; }
+  bool operator!=(const String &o) const { return !(o == p); }
+};
+
+struct ClTask { PStr id, title, hint, guide, by, reopened; bool before = true, needsCheck = false; time_t due = 0, at = 0; char st = 'o'; };
+struct ClStation { PStr name; uint8_t colour = C_ACCENT; std::vector<ClTask> tasks; };
+struct ClCheck { PStr id, title, station, by; };
+struct Checklist {
+  String service, name, station;
+  bool overview = false;
+  time_t start = 0;
+  uint8_t colour = C_ACCENT;
+  std::vector<ClTask> tasks;
+  std::vector<ClStation> stations;
+  std::vector<ClCheck> check;
+};
+static Checklist cl;               // UI loop only
+static bool haveChecklist = false;  // this screen has a station (so it has tabs)
+static std::vector<ClAction> clShown;  // clQueue as of the last draw: what this screen has ticked but the server not yet shown
+static std::vector<String> clExpanded;  // station cards showing all their tasks
+static const long CL_SOON_S = 10 * 60, CL_BEFORE_S = 90 * 60;
+
+// Stations' colours (from the web UI) go in the palette's last three entries.
+static uint8_t stationColour(int slot, const String &hex) {
+  if (slot > 2 || hex.length() != 7 || hex[0] != '#') return C_ACCENT;
+  long v = strtol(hex.c_str() + 1, nullptr, 16);
+  uint16_t c = lgfx::color565((v >> 16) & 255, (v >> 8) & 255, v & 255);
+  pal565[C_ST0 + slot] = (c >> 8) | (c << 8);
+  for (int b = 0; b < 256; b++) lut2[b] = pal565[b >> 4] | (uint32_t)pal565[b & 15] << 16;
+  return C_ST0 + slot;
+}
+
+static ClTask taskFromJson(JsonObject o) {
+  ClTask t;
+  auto text = [&](const char *k) { return PStr(o[k].as<const char *>()); };
+  t.id = text("id"); t.title = text("t"); t.hint = text("h"); t.guide = text("g"); t.by = text("by"); t.reopened = text("re");
+  t.before = strcmp(o["ph"] | "b", "b") == 0;
+  t.needsCheck = o["chk"] | false;
+  t.due = o["due"] | 0L;
+  t.at = o["at"] | 0L;  // when it was done (servers before 2026-12-09 don't send it)
+  t.st = (o["st"] | "o")[0];
+  return t;
+}
+
+static void parseChecklist() {
+  cl = Checklist();  // before clDoc changes under its text
+  JsonDocument &d = clDoc;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  DeserializationError e = clLen ? deserializeJson(d, (const char *)clJson, clLen) : DeserializationError::EmptyInput;
+  xSemaphoreGive(lock);
+  haveChecklist = !e;
+  if (e) return;
+  cl.service = d["service"] | "";
+  cl.name = d["name"] | "";
+  cl.station = d["station"] | "";
+  cl.overview = String(d["kind"] | "") == "overview";
+  cl.start = d["start"] | 0L;
+  int slot = 0;
+  cl.colour = cl.overview ? C_DIM : stationColour(slot++, d["colour"] | "");
+  for (JsonObject o : d["tasks"].as<JsonArray>()) cl.tasks.push_back(taskFromJson(o));
+  for (JsonObject o : d["stations"].as<JsonArray>()) {
+    ClStation st;
+    st.name = PStr(o["name"].as<const char *>());
+    st.colour = stationColour(slot++, o["colour"] | "");
+    for (JsonObject x : o["tasks"].as<JsonArray>()) st.tasks.push_back(taskFromJson(x));
+    cl.stations.push_back(st);
+  }
+  for (JsonObject o : d["check"].as<JsonArray>())
+    cl.check.push_back({PStr(o["id"].as<const char *>()), PStr(o["t"].as<const char *>()), PStr(o["station"].as<const char *>()),
+                        PStr(o["by"].as<const char *>())});
+}
+
+static void snapshotQueue() {
+  xSemaphoreTake(lock, portMAX_DELAY);
+  clShown = clQueue;
+  xSemaphoreGive(lock);
+}
+
+// A task as this screen shows it: the server's state, unless it has been ticked or reopened here since.
+static bool clDone(const ClTask &t) {
+  bool done = t.st != 'o';
+  for (auto &a : clShown)
+    if (a.task == t.id && a.service == cl.service) {
+      if (a.kind == 't') done = a.done;
+      else if (a.kind == 'r') done = false;
+    }
+  return done;
+}
+
+// Whether a task to check has been checked or reopened here already.
+static bool clHandled(const String &id) {
+  for (auto &a : clShown)
+    if (a.task == id && a.service == cl.service && (a.kind == 'c' || a.kind == 'r')) return true;
+  return false;
+}
+
+static int clTotal() {
+  int n = cl.tasks.size();
+  for (auto &st : cl.stations) n += st.tasks.size();
+  return n;
+}
+
+// What's left: this screen's open tasks, and on the Director's, the tasks to check. Late: one of them (or, on the
+// Director's, any station's) is overdue; soon: one is due within CL_SOON_S.
+static int clLeft(time_t now, bool &late, bool &soon) {
+  late = soon = false;
+  int left = 0;
+  auto due = [&](time_t t) { if (!t) return; if (now > t) late = true; else if (t - now < CL_SOON_S) soon = true; };
+  for (auto &t : cl.tasks)
+    if (!clDone(t)) { left++; due(t.due); }
+  if (cl.overview) {
+    for (auto &c : cl.check) if (!clHandled(c.id)) left++;
+    for (auto &st : cl.stations)
+      for (auto &t : st.tasks) if (!clDone(t)) due(t.due);
+  }
+  return left;
+}
+
+// The checklist header's status line and its colour (drawHeader).
+static String clStatusLine(time_t now, uint8_t &color) {
+  snapshotQueue();
+  bool late, soon;
+  int left = clLeft(now, late, soon);
+  if (!cl.service.length()) { color = C_DIM; return "No service on show"; }
+  if (!clTotal()) { color = C_DIM; return "Nothing to do for this service"; }
+  color = left ? (late ? C_ERR : soon ? C_WARN : C_TEXT) : C_OK;
+  return left ? String(left) + (cl.overview && !cl.tasks.empty() ? " left for you" : " left") : String("All done");
+}
+
+static String clHeaderTitle() { return cl.station; }
+static String clHeaderWhen() {
+  if (!cl.service.length()) return "No service on show";
+  struct tm l;
+  localtime_r(&cl.start, &l);
+  char b[40];
+  strftime(b, sizeof b, "%a %e %b", &l);
+  return String(b) + "   " + fmtTime(cl.start, true);
+}
+
+// The last item of the run sheet is swiped done (for this checklist's service).
+static bool serviceOver() {
+  return cl.service.length() && cl.service == plan.service && doneIdx >= 0 && liveIndex(doneIdx) < 0;
+}
+
+// Where this screen goes when left alone: the checklist from CL_BEFORE_S before the start until the start while
+// it has before-tasks open, and once the service is over while it has after-tasks open; else the schedule.
+static bool clWantsScreen(time_t now) {
+  if (!haveChecklist || !cl.service.length() || time(nullptr) < 1700000000) return false;
+  snapshotQueue();
+  bool before = now >= cl.start - CL_BEFORE_S && now < cl.start, after = serviceOver();
+  if (!before && !after) return false;
+  for (auto &t : cl.tasks)
+    if (t.before == before && !clDone(t)) return true;
+  if (!cl.overview) return false;
+  for (auto &c : cl.check) if (!clHandled(c.id)) return true;
+  for (auto &st : cl.stations)
+    for (auto &t : st.tasks) if (t.before == before && !clDone(t)) return true;
+  return false;
+}
+
+static void clQueueAction(char kind, const String &task, bool done) {
+  time_t now = time(nullptr);
+  xSemaphoreTake(lock, portMAX_DELAY);
+  // Ticked and unticked again before either was sent: neither need go.
+  bool cancelled = false;
+  if (kind == 't')
+    for (size_t i = 0; i < clQueue.size(); i++)
+      if (!clQueue[i].sent && clQueue[i].kind == 't' && clQueue[i].task == task && clQueue[i].service == cl.service) {
+        cancelled = clQueue[i].done != done;
+        clQueue.erase(clQueue.begin() + i);
+        break;
+      }
+  if (!cancelled) clQueue.push_back({++clSeq, cl.service, task, kind, done, now > 1700000000 ? (long)now : 0L});
+  queueTicksSave();
+  xSemaphoreGive(lock);
+  if (eventsTaskHandle) xTaskNotifyGive(eventsTaskHandle);
+  Serial.printf("checklist: %c %s%s\n", kind, task.c_str(), kind == 't' ? (done ? " done" : " open") : "");
+}
+
+enum ClHitKind : uint8_t { CH_TICK, CH_DETAIL, CH_CHECK, CH_REOPEN, CH_BACK, CH_EXPAND };
+struct ClHit { int x0, y0, x1, y1; ClHitKind kind; String task; bool done; };
+static std::vector<ClHit> clHits;
+static String clDetail;  // the task whose detail sheet is up ("" for the cards)
+static uint32_t clIdleMs = 0;
+static float savedClScroll = 0;  // the cards' scroll while a detail sheet is up
+
+// Cards: inset from the edges, a strip of the station's colour down the left, a header with the name, a count and
+// a progress bar.
+static const int CX = 12, CW = W - 24, CR = 14, CARD_GAP = 14;
+
+static void tickBox(LGFX_Sprite &s, int x, int y, bool done) {
+  if (done) {
+    s.fillRoundRect(x, y, 40, 40, 8, C_OK);
+    for (int k = -2; k <= 2; k++) {
+      s.drawLine(x + 9, y + 21 + k, x + 17, y + 29 + k, C_BG);
+      s.drawLine(x + 17, y + 29 + k, x + 31, y + 12 + k, C_BG);
+    }
+  } else {
+    s.fillRoundRect(x, y, 40, 40, 8, C_DIM);
+    s.fillRoundRect(x + 3, y + 3, 34, 34, 6, C_BG);
+  }
+}
+
+static String dueText(time_t due) { return due ? "by " + fmtTime(due, true) : String(); }
+static uint8_t dueColour(time_t due, bool done, time_t now) {
+  return done ? C_FAINT : now > due ? C_ERR : due - now < CL_SOON_S ? C_WARN : C_DIM;
+}
+
+// One task in a card: its box, title and a line of notes. Returns the row's height.
+static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uint8_t noteColor, bool rule, time_t now) {
+  const auto *fTitle = &fonts::FreeSans12pt7b, *fSmall = &fonts::FreeSans9pt7b;
+  bool done = clDone(t), more = t.hint.length() || t.guide.length();
+  const int bx = CX + 16, tx = CX + 72, right = CX + CW - (more ? 44 : 16);
+  auto lines = wrap(t.title, fTitle, right - tx);
+  String when = dueText(t.due);
+  bool notes = when.length() || note.length();
+  int h = max(66, 14 + (int)lines.size() * 30 + (notes ? 24 : 0) + 10);
+  if (s) {
+    tickBox(*s, bx, y + (h - 40) / 2, done);
+    int ty = y + 15;
+    s->setFont(fTitle);
+    s->setTextColor(done ? C_FAINT : C_TEXT);
+    for (auto &l : lines) { s->drawString(l, tx, ty); ty += 30; }
+    s->setFont(fSmall);
+    int nx = tx;
+    if (when.length()) {
+      s->setTextColor(dueColour(t.due, done, now));
+      s->drawString(when, nx, ty + 2);
+      meas.setFont(fSmall);
+      nx += meas.textWidth(when) + 14;
+    }
+    if (note.length()) { s->setTextColor(noteColor); s->drawString(note, nx, ty + 2); }
+    if (more) s->fillTriangle(CX + CW - 30, y + h / 2 - 9, CX + CW - 30, y + h / 2 + 9, CX + CW - 20, y + h / 2, C_DIM);
+    if (rule) s->drawFastHLine(tx, y + h - 1, CX + CW - 16 - tx, C_RULE);
+    clHits.push_back({0, y, tx - 4, y + h, CH_TICK, t.id, done});
+    clHits.push_back({tx - 4, y, W, y + h, CH_DETAIL, t.id, done});  // every task has a sheet; the arrow means more to read
+  }
+  return h;
+}
+
+static String taskNote(const ClTask &t, bool done, uint8_t &color) {
+  color = C_DIM;
+  if (!done && t.reopened.length()) { color = C_WARN; return "Reopened by " + String(t.reopened); }
+  if (done && t.by.length()) return String(t.st == 'c' ? "Checked, done by " : "Done by ") + t.by.p;
+  if (t.needsCheck && !done) return cl.overview ? "Needs your check" : "Director checks";
+  return "";
+}
+
+// A card: measured with body(nullptr, y), then drawn behind body(s, y). Returns where the next card goes.
+template <typename Body>
+static int card(LGFX_Sprite *s, int y, uint8_t colour, const String &title, const String &count, int done, int total,
+                int expand, Body body) {
+  const int headH = total ? 60 : 52;
+  int end = body(nullptr, y + headH) + 8;
+  if (s) {
+    s->fillRoundRect(CX, y, CW, end - y, CR, C_HEADER);
+    s->fillRect(CX, y + CR, 6, end - y - 2 * CR, colour);
+    s->setFont(&fonts::FreeSansBold12pt7b);
+    s->setTextColor(C_TEXT);
+    s->drawString(title, CX + 22, y + 14);
+    int rx = CX + CW - 16;
+    if (expand >= 0) {  // a chevron: down when showing everything
+      int cx = rx - 8, cy = y + 24;
+      if (expand) s->fillTriangle(cx - 8, cy - 4, cx + 8, cy - 4, cx, cy + 5, C_DIM);
+      else s->fillTriangle(cx - 4, cy - 8, cx - 4, cy + 8, cx + 5, cy, C_DIM);
+      rx -= 28;
+    }
+    s->setFont(&fonts::FreeSans9pt7b);
+    s->setTextColor(C_DIM);
+    s->setTextDatum(textdatum_t::top_right);
+    s->drawString(count, rx, y + 18);
+    s->setTextDatum(textdatum_t::top_left);
+    if (total) {
+      int bx = CX + 22, bw = CW - 38;
+      s->fillRoundRect(bx, y + 46, bw, 6, 3, C_RULE);
+      if (done) s->fillRoundRect(bx, y + 46, max(6, bw * done / total), 6, 3, done == total ? C_OK : colour);
+    }
+    if (expand >= 0) clHits.push_back({CX, y, CX + CW, y + headH, CH_EXPAND, title, false});
+    body(s, y + headH);
+  }
+  return end + CARD_GAP;
+}
+
+static bool expanded(const String &name) {
+  for (auto &n : clExpanded) if (n == name) return true;
+  return false;
+}
+
+// A station's (or this screen's) tasks of one phase, or both (phase 0: before, 1: after, 2: both, labelled).
+static int taskRows(LGFX_Sprite *s, int y, const std::vector<ClTask> &tasks, int phase, bool openOnly, time_t now) {
+  bool both = phase == 2;
+  for (int ph = 0; ph < 2; ph++) {
+    if (!both && ph != phase) continue;
+    std::vector<const ClTask *> rows;
+    for (auto &t : tasks)
+      if (t.before == (ph == 0) && (!openOnly || t.st == 'o')) rows.push_back(&t);
+    if (rows.empty()) continue;
+    bool label = both;
+    if (both) {
+      bool other = false;
+      for (auto &t : tasks) if (t.before != (ph == 0) && (!openOnly || t.st == 'o')) other = true;
+      label = other;
+    }
+    if (label) {
+      if (s) {
+        s->setFont(&fonts::FreeSans9pt7b);
+        s->setTextColor(C_ACCENT);
+        s->drawString(ph == 0 ? "BEFORE" : "AFTER", CX + 22, y + 6);
+      }
+      y += 28;
+    }
+    for (size_t i = 0; i < rows.size(); i++) {
+      uint8_t color;
+      String note = taskNote(*rows[i], clDone(*rows[i]), color);
+      y += clRow(s, y, *rows[i], note, color, i + 1 < rows.size(), now);
+    }
+  }
+  return y;
+}
+
+static int countDone(const std::vector<ClTask> &tasks, int phase) {
+  int n = 0;
+  for (auto &t : tasks) if ((phase == 2 || t.before == (phase == 0)) && clDone(t)) n++;
+  return n;
+}
+static int countAll(const std::vector<ClTask> &tasks, int phase) {
+  int n = 0;
+  for (auto &t : tasks) if (phase == 2 || t.before == (phase == 0)) n++;
+  return n;
+}
+
+static void centred(LGFX_Sprite *s, int y, const String &a, const String &b) {
+  if (!s) return;
+  s->setTextDatum(textdatum_t::top_center);
+  s->setFont(&fonts::FreeSansBold12pt7b);
+  s->setTextColor(C_TEXT);
+  s->drawString(a, W / 2, y);
+  s->setFont(&fonts::FreeSans9pt7b);
+  s->setTextColor(C_DIM);
+  s->drawString(b, W / 2, y + 36);
+  s->setTextDatum(textdatum_t::top_left);
+}
+
+// One pass to measure (s == nullptr), another to draw.
+static int checklistLayout(LGFX_Sprite *s, time_t now) {
+  clHits.clear();
+  int y = 14;
+  if (!cl.service.length()) { centred(s, 120, "No service on show", "The checklist comes with the next service."); return 260; }
+  if (!clTotal()) { centred(s, 120, "Nothing to do for this service", "Tasks are set on the Checklists page."); return 260; }
+  if (cl.overview) {
+    int pending = 0;
+    for (auto &c : cl.check) if (!clHandled(c.id)) pending++;
+    if (pending)
+      y = card(s, y, C_WARN, "To check", String(pending), 0, 0, -1, [&](LGFX_Sprite *c, int ry) {
+        int i = 0;
+        for (auto &k : cl.check) {
+          if (clHandled(k.id)) continue;
+          const int bw = 92, bx2 = CX + CW - 16 - bw, bx1 = bx2 - 8 - bw, tx = CX + 22;
+          auto lines = wrap(k.title, &fonts::FreeSans12pt7b, bx1 - 10 - tx);
+          int h = max(74, 14 + (int)lines.size() * 30 + 24 + 10);
+          if (c) {
+            int ty = ry + 14;
+            c->setFont(&fonts::FreeSans12pt7b);
+            c->setTextColor(C_TEXT);
+            for (auto &l : lines) { c->drawString(l, tx, ty); ty += 30; }
+            c->setFont(&fonts::FreeSans9pt7b);
+            c->setTextColor(C_DIM);
+            c->drawString(String(k.station) + (k.by.length() && strcmp(k.by.p, k.station.p) ? " - by " + String(k.by) : String()), tx, ty + 2);
+            Btn ok{bx1, ry + (h - 46) / 2, bw, 46}, re{bx2, ry + (h - 46) / 2, bw, 46};
+            button(*c, ok, "Check", C_OK, C_BG, &fonts::FreeSansBold9pt7b);
+            button(*c, re, "Reopen", C_RULE, C_TEXT, &fonts::FreeSansBold9pt7b);
+            c->setTextDatum(textdatum_t::top_left);
+            if (++i < pending) c->drawFastHLine(tx, ry + h - 1, CX + CW - 16 - tx, C_RULE);
+            clHits.push_back({ok.x, ry, ok.x + ok.w, ry + h, CH_CHECK, k.id, true});
+            clHits.push_back({re.x, ry, W, ry + h, CH_REOPEN, k.id, true});
+          }
+          ry += h;
+        }
+        return ry;
+      });
+    // A station's card counts, and collapsed shows what's left of, the part of the service it's in: before it until
+    // the last item is swiped done, then after it. So the Director doesn't scroll past pack-down before the service.
+    // Its name shows everything.
+    int phase = serviceOver() ? 1 : 0;
+    for (auto &st : cl.stations) {
+      bool all = expanded(st.name);
+      int ph = countAll(st.tasks, phase) ? phase : 2;  // nothing in this part: count the lot
+      bool both = countAll(st.tasks, 0) && countAll(st.tasks, 1);
+      int done = countDone(st.tasks, ph), total = countAll(st.tasks, ph);
+      String count = String(done) + " of " + total + (both && ph != 2 ? (ph ? " after" : " before") : "");
+      y = card(s, y, st.colour, st.name, count, done, total, all, [&](LGFX_Sprite *c, int ry) {
+        if (all) return taskRows(c, ry, st.tasks, 2, false, now);
+        bool open = false, later = false;
+        for (auto &t : st.tasks)
+          if (t.st == 'o') (ph == 2 || t.before == (ph == 0) ? open : later) = true;
+        if (!open) {
+          if (c) {
+            c->setFont(&fonts::FreeSans9pt7b);
+            c->setTextColor(C_OK);
+            c->drawString(later ? "All done before the service" : "All done", CX + 22, ry + 8);
+          }
+          return ry + 34;
+        }
+        return taskRows(c, ry, st.tasks, ph, true, now);
+      });
+    }
+    if (!cl.tasks.empty()) {
+      int done = countDone(cl.tasks, 2), total = cl.tasks.size();
+      y = card(s, y, C_DIM, "Your tasks", String(done) + " of " + total, done, total, -1,
+               [&](LGFX_Sprite *c, int ry) { return taskRows(c, ry, cl.tasks, 2, false, now); });
+    }
+  } else {
+    for (int ph = 0; ph < 2; ph++) {
+      int total = countAll(cl.tasks, ph);
+      if (!total) continue;
+      int done = countDone(cl.tasks, ph);
+      y = card(s, y, cl.colour, ph == 0 ? "Before the service" : "After the service", String(done) + " of " + total, done, total, -1,
+               [&](LGFX_Sprite *c, int ry) { return taskRows(c, ry, cl.tasks, ph, false, now); });
+    }
+  }
+  return y + 10;
+}
+
+// A task by id, and the station it's from on the Director's screen (null: this screen's own).
+static const ClTask *findTask(const String &id, const ClStation **from = nullptr) {
+  if (from) *from = nullptr;
+  for (auto &t : cl.tasks) if (t.id == id) return &t;
+  for (auto &st : cl.stations)
+    for (auto &t : st.tasks)
+      if (t.id == id) { if (from) *from = &st; return &t; }
+  return nullptr;
+}
+
+// A task's detail sheet: its title, hint, and a QR code of its guide.
+static int detailLayout(LGFX_Sprite *s, time_t now) {
+  clHits.clear();
+  const ClStation *from;
+  const ClTask *t = findTask(clDetail, &from);
+  if (!t) return 0;
+  bool done = clDone(*t);
+  int y = 20;
+  if (from) {  // on the Director's screen, whose it is
+    if (s) {
+      s->fillRoundRect(20, y + 2, 6, 18, 3, from->colour);
+      s->setFont(&fonts::FreeSansBold9pt7b);
+      s->setTextColor(C_DIM);
+      s->drawString(from->name, 36, y + 2);
+    }
+    y += 32;
+  }
+  for (auto &l : wrap(t->title, &fonts::FreeSansBold18pt7b, W - 40)) {
+    if (s) { s->setFont(&fonts::FreeSansBold18pt7b); s->setTextColor(C_TEXT); s->drawString(l, 20, y); }
+    y += 42;
+  }
+  if (t->due && s) {
+    s->setFont(&fonts::FreeSans12pt7b);
+    s->setTextColor(done ? C_DIM : now > t->due ? C_ERR : t->due - now < CL_SOON_S ? C_WARN : C_ACCENT);
+    s->drawString("By " + fmtTime(t->due, true) + (t->before ? ", before the service" : ""), 20, y);
+  }
+  if (t->due) y += 40;
+  // Who did it, or what's waiting on it.
+  String state;
+  uint8_t stateColor = C_DIM;
+  bool shown = false;  // ticked or reopened here, not yet back from the server
+  for (auto &a : clShown) if (a.task == t->id && a.service == cl.service) shown = true;
+  if (done && shown) { state = "Done"; stateColor = C_OK; }
+  else if (done) {
+    state = (t->st == 'c' ? "Checked, done by " : "Done by ") + (t->by.length() ? t->by : String("someone"));
+    if (t->at > 1700000000) state += " at " + fmtTime(t->at, true);
+    stateColor = C_OK;
+  } else if (t->reopened.length()) { state = "Reopened by " + String(t->reopened); stateColor = C_WARN; }
+  else if (t->needsCheck) state = cl.overview ? "Needs your check once it's done" : "The Director checks this one";
+  if (state.length()) {
+    for (auto &l : wrap(state, &fonts::FreeSans12pt7b, W - 40)) {
+      if (s) { s->setFont(&fonts::FreeSans12pt7b); s->setTextColor(stateColor); s->drawString(l, 20, y); }
+      y += 30;
+    }
+    y += 10;
+  }
+  y += 10;
+  if (t->hint.length())
+    for (auto &l : wrap(t->hint, &fonts::FreeSans12pt7b, W - 40)) {
+      if (s) { s->setFont(&fonts::FreeSans12pt7b); s->setTextColor(C_TEXT); s->drawString(l, 20, y); }
+      y += 30;
+    }
+  if (t->guide.length()) {
+    static uint8_t modules[512];
+    QRCode qr;
+    bool made = false;
+    for (uint8_t v = 3; v <= 10 && !made; v++)
+      made = lgfx_qrcode_getBufferSize(v) <= sizeof modules && lgfx_qrcode_initText(&qr, modules, v, ECC_MEDIUM, t->guide.c_str()) == 0;
+    if (made) {
+      y += 20;
+      const int quiet = 4, side = 240;
+      int scale = side / (qr.size + 2 * quiet), px = scale * (qr.size + 2 * quiet), x0 = (W - px) / 2;
+      if (s) {
+        s->fillRect(x0, y, px, px, C_TEXT);
+        for (int my = 0; my < qr.size; my++)
+          for (int mx = 0; mx < qr.size; mx++)
+            if (lgfx_qrcode_getModule(&qr, mx, my)) s->fillRect(x0 + (quiet + mx) * scale, y + (quiet + my) * scale, scale, scale, C_BG);
+        s->setFont(&fonts::FreeSans9pt7b);
+        s->setTextColor(C_DIM);
+        s->setTextDatum(textdatum_t::top_center);
+        s->drawString("Scan for the guide", W / 2, y + px + 10);
+        s->setTextDatum(textdatum_t::top_left);
+      }
+      y += px + 40;
+    }
+  }
+  Btn back{20, y + 24, 210, 62}, tick{250, y + 24, 210, 62};
+  if (s) {
+    button(*s, back, "Back", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
+    button(*s, tick, done ? "Not done" : "Done", done ? C_HEADING : C_OK, done ? C_TEXT : C_BG, &fonts::FreeSansBold12pt7b);
+    s->setTextDatum(textdatum_t::top_left);
+    clHits.push_back({back.x, back.y, back.x + back.w, back.y + back.h, CH_BACK, "", false});
+    clHits.push_back({tick.x, tick.y, tick.x + tick.w, tick.y + tick.h, CH_TICK, t->id, done});
+  }
+  return back.y + back.h + 24;
+}
+
+static uint32_t clDrawnMs = 0;
+static void drawChecklist() {
+  time_t now = time(nullptr);
+  clDrawnMs = millis();
+  snapshotQueue();
+  if (clDetail.length() && !detailLayout(nullptr, now)) clDetail = "";  // gone from the checklist
+  int h = max(clDetail.length() ? detailLayout(nullptr, now) : checklistLayout(nullptr, now), VIEW_H);
+  LGFX_Sprite &s = newContent(h);
+  if (clDetail.length()) detailLayout(&s, now);
+  else checklistLayout(&s, now);
+  s.setTextDatum(textdatum_t::top_left);
+  publishContent(contentCur ^ 1, s.height());
+}
+
+static void openChecklist() {
+  checklistMode = true;
+  clIdleMs = millis();
+  clDetail = "";
+  savedScroll = scrollY;
+  scrollY = 0;
+  velocity = 0;
+  drawChecklist();
+}
+
+static void closeChecklist(time_t now) {
+  checklistMode = false;
+  clDetail = "";
+  scrollY = savedScroll;
+  rebuildContent(now);
+}
+
+// The tabs: Schedule, and Checklist (Overview on the Director's) with what's left: red when a task is overdue, amber
+// when one is due soon, a tick when all is done. The one showing is lit.
+static void drawTabs(time_t now) {
+  int next = tabsCur ^ 1;
+  LGFX_Sprite &t = tabsSpr[next];
+  t.fillScreen(C_BG);
+  const int half = W / 2;
+  bool right = checklistMode;
+  t.fillRect(right ? half : 0, 0, half, TABS_H, C_HEADER);
+  t.fillRect(right ? half : 0, TABS_H - 4, half, 4, C_ACCENT);
+  t.drawFastVLine(half, 10, TABS_H - 20, C_RULE);
+  t.setFont(&fonts::FreeSansBold12pt7b);
+  t.setTextDatum(textdatum_t::middle_center);
+  t.setTextColor(right ? C_DIM : C_TEXT);
+  t.drawString("Schedule", half / 2, TABS_H / 2 - 2);
+  String label = cl.overview ? "Overview" : "Checklist";
+  snapshotQueue();
+  bool late, soon;
+  int left = clLeft(now, late, soon);
+  bool any = cl.service.length() && clTotal();
+  meas.setFont(&fonts::FreeSansBold12pt7b);
+  int lw = meas.textWidth(label), pw = any ? 40 : 0, x0 = half + (half - lw - (pw ? pw + 10 : 0)) / 2;
+  t.setTextDatum(textdatum_t::middle_left);
+  t.setTextColor(right ? C_TEXT : C_DIM);
+  t.drawString(label, x0, TABS_H / 2 - 2);
+  if (any) {
+    int px = x0 + lw + 10, py = TABS_H / 2 - 14;
+    uint8_t bg = !left ? C_OK : late ? C_ERR : soon ? C_WARN : C_RULE, fg = left && !late && !soon ? C_TEXT : C_BG;
+    t.fillRoundRect(px, py, pw, 26, 13, bg);
+    if (left) {
+      t.setFont(&fonts::FreeSansBold9pt7b);
+      t.setTextColor(fg);
+      t.setTextDatum(textdatum_t::middle_center);
+      t.drawString(String(left), px + pw / 2, py + 13);
+    } else {
+      for (int k = 0; k < 2; k++) {
+        t.drawLine(px + 12, py + 13 + k, px + 18, py + 19 + k, C_BG);
+        t.drawLine(px + 18, py + 19 + k, px + 29, py + 7 + k, C_BG);
+      }
+    }
+  }
+  t.setTextDatum(textdatum_t::top_left);
+  publishTabs(next);
+}
+
+// Shows or hides the tabs: the content gets shorter or taller, so whatever is up is drawn again for it.
+static void setTabs(bool on) {
+  tabsH = on ? TABS_H : 0;
+  VIEW_H = H - HEADER_H - tabsH;
+  if (on) drawTabs(time(nullptr));
+  Serial.printf("tabs: %s\n", on ? "shown" : "hidden");
+}
+
+// A tap at content y.
+static void checklistTap(int x, int cy) {
+  for (auto &hit : clHits) {
+    if (x < hit.x0 || x >= hit.x1 || cy < hit.y0 || cy >= hit.y1) continue;
+    switch (hit.kind) {
+      case CH_BACK: clDetail = ""; scrollY = savedClScroll; break;
+      case CH_DETAIL: clDetail = hit.task; savedClScroll = scrollY; scrollY = 0; break;
+      case CH_TICK:
+        clQueueAction('t', hit.task, !hit.done);
+        if (clDetail.length() && !hit.done) { clDetail = ""; scrollY = savedClScroll; }  // done with it
+        break;
+      case CH_CHECK: clQueueAction('c', hit.task, true); break;
+      case CH_REOPEN: clQueueAction('r', hit.task, false); break;
+      case CH_EXPAND: {
+        bool was = false;
+        for (size_t i = 0; i < clExpanded.size(); i++)
+          if (clExpanded[i] == hit.task) { clExpanded.erase(clExpanded.begin() + i); was = true; break; }
+        if (!was) clExpanded.push_back(hit.task);
+        break;
+      }
+    }
+    velocity = 0;
+    drawChecklist();
+    return;
+  }
+}
+
 // ---------- main ----------
 
 void setup() {
   Serial.begin(115200);
   lock = xSemaphoreCreateMutex();
+  tlsGate = xSemaphoreCreateMutex();
   Serial.printf("PSRAM %u free %u, heap free %u\n", ESP.getPsramSize(), ESP.getFreePsram(), ESP.getFreeHeap());
 
   buildLut();
@@ -1884,6 +3648,12 @@ void setup() {
     h.createSprite(HEADER_H, W);
     h.setRotation(1);
   }
+  for (auto &t : tabsSpr) {
+    t.setPsram(true);
+    t.setColorDepth(lgfx::palette_4bit);
+    t.createSprite(TABS_H, W);
+    t.setRotation(1);
+  }
 
   initPanel();
   Serial.printf("heap free after panel %u\n", ESP.getFreeHeap());
@@ -1892,6 +3662,7 @@ void setup() {
   // Show the saved schedule (if any) while WiFi and the first fetch happen.
   bool cached = false;
   initStorage();
+  loadToken();
   if (!loadConfig()) {
     message("No configuration", "Put config.json on the SD card");
     Serial.println("config: none found");
@@ -1906,6 +3677,7 @@ void setup() {
     rebuildContent(time(nullptr));
     Serial.printf("load: %d items\n", (int)plan.items.size());
   }
+  loadChecklistFiles();
   drawHeader(time(nullptr), cached ? status : "");
 
   // From here on the card is used only by the storage task (core 0). It tests the card first, and
@@ -2085,7 +3857,7 @@ static void startSwitch(const String &ssid, const String &pass) {
 // Called from devPoll while switching: saves the new network once the server answers through it,
 // else goes back to the previous one.
 static bool serverAnswers() {
-  WiFiClient c;
+  WiFiClientSecure c;
   int status = 0;
   bool ok = serverRequest(c, "GET", "/healthz", "", status) && status == 200;
   c.stop();
@@ -2211,6 +3983,7 @@ static void drawDevMain(LGFX_Sprite &s) {
   Link lk = linkState;
   xSemaphoreTake(lock, portMAX_DELAY);
   String storage = storageInfo;  // from the storage task
+  String approvedAs = screenName;
   xSemaphoreGive(lock);
   std::vector<String> lines = {
     (*FW_VERSION ? String("Firmware v") + FW_VERSION : String("Firmware: local build")) + "    up " + fmtUptime(millis() / 1000),
@@ -2220,7 +3993,9 @@ static void drawDevMain(LGFX_Sprite &s) {
     up ? "Access point " + WiFi.BSSIDstr() : String(""),
     up ? "IP " + WiFi.localIP().toString() + "    gateway " + WiFi.gatewayIP().toString() : String(""),
     "MAC " + WiFi.macAddress(),
-    "Server " + conf.server + "    link " + (lk == LINK_UP ? "up" : lk == LINK_TRYING ? "connecting" : "DOWN"),
+    String("Server ") + (viaTunnel ? "via the tunnel" : "on the LAN (" + conf.server + ")") + "    link " +
+      (lk == LINK_UP ? "up" : lk == LINK_TRYING ? "connecting" : "DOWN"),
+    "Screen: " + (approvedAs.length() ? approvedAs : currentToken().length() ? String("approved") : String("not approved")),
     "Run sheet from the server at " + (lastOk ? fmtTime(lastOk, true) : String("never")),
     storage,
     "Memory free: " + String(ESP.getFreeHeap() / 1024) + " KB (lowest " + String(ESP.getMinFreeHeap() / 1024) +
@@ -2402,6 +4177,21 @@ static void markUnlocked() {
 }
 
 static void sendDevUnlock() {
+  // With the server's hash, at once; the code is also remembered for unlocking offline.
+  Codes k = currentCodes();
+  if (k.known && k.dev.length()) {
+    if (millis() < devLockedUntil) devMsg = "Too many wrong codes, try again later";
+    else if (saltedHash(k.salt, devPin) == k.dev) { rememberDevCode(devPin); markUnlocked(); }
+    else {
+      devMsg = "Wrong code";
+      if (++devFails >= 5) { devLockedUntil = millis() + 10 * 60 * 1000; devFails = 0; }
+    }
+    if (!devUnlocked) devMsgColor = C_ERR;
+    Serial.printf("dev: unlock %s\n", devUnlocked ? "ok" : devMsg.c_str());
+    devPin = "";
+    drawDevScreen();
+    return;
+  }
   devMsg = "Checking...";
   devMsgColor = C_DIM;
   drawDevScreen();
@@ -2409,12 +4199,16 @@ static void sendDevUnlock() {
   req["pin"] = devPin;
   String body;
   serializeJson(req, body);
-  WiFiClient c;
+  WiFiClientSecure c;
   int status = 0;
   JsonDocument res;
   bool sent = WiFi.status() == WL_CONNECTED && serverRequest(c, "POST", "/dev/unlock", body, status);
   if (sent) deserializeJson(res, c);
   c.stop();
+  // Off site, a screen not yet approved isn't let in (401): check the code offline, as with no server, so the
+  // WiFi can still be changed.
+  bool unapproved = sent && status == 401;
+  if (unapproved) sent = false;
   if (sent) {
     bool ok = status == 200 && (res["ok"] | false);
     if (ok) { rememberDevCode(devPin); markUnlocked(); }
@@ -2424,8 +4218,8 @@ static void sendDevUnlock() {
     // No server: check the code this screen last had accepted, with a lockout of its own.
     String saved = readDevHash();
     if (millis() < devLockedUntil) devMsg = "Too many wrong codes, try again later";
-    else if (!saved.length()) devMsg = "Server unreachable (and never unlocked online)";
-    else if (devHash(devPin) == saved) { markUnlocked(); devMsg = "Server unreachable: unlocked offline"; }
+    else if (!saved.length()) devMsg = unapproved ? "Approve this screen first (it was never unlocked on site)" : "Server unreachable (and never unlocked online)";
+    else if (devHash(devPin) == saved) { markUnlocked(); devMsg = unapproved ? "Screen not approved yet: unlocked offline" : "Server unreachable: unlocked offline"; }
     else {
       devMsg = "Wrong code (offline check)";
       if (++devFails >= 5) { devLockedUntil = millis() + 10 * 60 * 1000; devFails = 0; }
@@ -2592,8 +4386,34 @@ static void devPoll() {
   if (devPage == DEV_MAIN && millis() - devDrawnMs > 2000) drawDevScreen();
 }
 
+// Test gestures over USB serial: "tap X Y" or "drag X1 Y1 X2 Y2 MS" (portrait pixels; MS how long the finger moves),
+// and "pattern MS": the whole panel white for MS, for tools/screen to find the screen in its camera's picture.
+// Only from the USB port: the screen reads nothing else from serial, and the network never reaches this.
+static void pollSerial() {
+  static String line;
+  static uint32_t whiteStart = 0, whiteMs = 0;
+  if (testWhite && millis() - whiteStart >= whiteMs) testWhite = false;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c != '\n' && c != '\r') { if (line.length() < 80) line += c; continue; }
+    int a, b, x, y, ms;
+    if (sscanf(line.c_str(), "tap %d %d", &a, &b) == 2) {
+      injX1 = injX2 = a; injY1 = injY2 = b; injStart = millis(); injMs = 80;
+      Serial.printf("test: tap %d %d\n", a, b);
+    } else if (sscanf(line.c_str(), "drag %d %d %d %d %d", &a, &b, &x, &y, &ms) == 5) {
+      injX1 = a; injY1 = b; injX2 = x; injY2 = y; injStart = millis(); injMs = constrain(ms, 50, 5000);
+      Serial.printf("test: drag %d %d to %d %d over %d ms\n", a, b, x, y, ms);
+    } else if (sscanf(line.c_str(), "pattern %d", &ms) == 1) {
+      whiteStart = millis(); whiteMs = constrain(ms, 100, 10000); testWhite = true;
+      Serial.printf("test: pattern for %d ms\n", (int)whiteMs);
+    } else if (line.length()) Serial.printf("test: unknown \"%s\" (tap X Y, drag X1 Y1 X2 Y2 MS, pattern MS)\n", line.c_str());
+    line = "";
+  }
+}
+
 void loop() {
   static uint32_t lastMs = millis(), lastHeaderMs = 0;
+  pollSerial();
   static bool haveContent = false;
   uint32_t ms = millis();
   float dt = (ms - lastMs) / 1000.0f;
@@ -2613,10 +4433,42 @@ void loop() {
     doneId = serverDone;
   }
   st = status;
+  bool clReparse = clChanged;
+  clChanged = false;
+  // Enrolment's page stands in for the run sheet until the screen is approved (the developer menu still opens
+  // over it, for changing the WiFi).
+  static Enrol enrolNow;
+  static bool enrolDrawn = false;
+  if (enrolChanged) {
+    enrolChanged = false;
+    bool was = enrolNow.active;
+    enrolNow = enrolState;
+    enrolDrawn = false;
+    if (was && !enrolNow.active) rebuild = true;
+  }
   xSemaphoreGive(lock);
   if (haveContent && doneIndex() != doneIdx) rebuild = true;
+  static bool clRedraw = false;
+  if (clReparse) {
+    parseChecklist();
+    lastHeaderMs = 0;
+    clRedraw = checklistMode;
+  }
+  bool wantTabs = haveChecklist && !printMode && !devMode && !enrolNow.active;
+  if (wantTabs != (tabsH > 0)) {
+    setTabs(wantTabs);
+    if (checklistMode) drawChecklist();
+    else if (printMode) drawPrintScreen();
+    else if (devMode) drawDevScreen();
+    else if (rosterMode) drawRoster();
+    else if (enrolNow.active) enrolDrawn = false;
+    else if (haveContent) rebuildContent(now);
+    clRedraw = false;
+  }
 
-  if (!haveContent && plan.items.empty()) {
+  if (enrolNow.active && !devMode && !enrolDrawn) { drawEnrol(enrolNow); enrolDrawn = true; }
+
+  if (!haveContent && plan.items.empty() && !enrolNow.active) {
     if (ms - lastHeaderMs > 1000) { lastHeaderMs = ms; if (st.length()) message("Waiting for server", st); }
     delay(30);
     return;
@@ -2624,7 +4476,18 @@ void loop() {
 
   // While the print or roster screen is up, list changes wait until it closes (each redraws on closing).
   static bool rebuildLater = false;
-  bool overlay = printMode || rosterMode || devMode;
+  static bool identifying = false;
+  if (identifyWanted) {
+    identifyWanted = false;
+    if (!printMode && !rosterMode && !checklistMode && !devMode && !enrolNow.active) {
+      identifying = true;
+      savedScroll = scrollY;
+      scrollY = 0;
+      velocity = 0;
+      drawIdentify();
+    }
+  }
+  bool overlay = printMode || rosterMode || checklistMode || devMode || enrolNow.active || identifying;
   if (overlay && rebuild) { rebuildLater = true; rebuild = false; }
   if (!overlay && (rebuild || rebuildLater || !haveContent)) {
     rebuildContent(now);
@@ -2633,10 +4496,12 @@ void loop() {
     lastHeaderMs = 0;
   }
 
-  static bool headerRoster = false;  // the people icon is lit while the roster is up
-  if (ms - lastHeaderMs > 1000 || headerRoster != rosterMode) {
+  static bool headerRoster = false, headerChecklist = false;  // the people icon and badge are lit while theirs is up
+  if (ms - lastHeaderMs > 1000 || headerRoster != rosterMode || headerChecklist != checklistMode) {
     lastHeaderMs = ms;
     headerRoster = rosterMode;
+    headerChecklist = checklistMode;
+    if (tabsH) drawTabs(now);
     drawHeader(now, st);
   }
 
@@ -2652,55 +4517,105 @@ void loop() {
   }
 
   int tx, ty;
-  bool tap = pollTap(tx, ty);
+  bool tap = pollTap(tx, ty), tapped = tap;  // tapped: even one the tabs take, for the idle timers
   // Holding the clock for 3 s opens the developer menu.
   static uint32_t holdStart = 0;
   static bool holdFired = false;
-  bool onClock = touchDown && touchPortraitX(touchY) >= W - 130 && H - 1 - touchX < 60;
+  int clockY = H - 1 - touchX - tabsH;
+  bool onClock = touchDown && touchPortraitX(touchY) >= W - 130 && clockY >= 0 && clockY < 60;
   if (!onClock) { holdStart = 0; holdFired = false; }
   else if (!holdStart) holdStart = ms | 1;
-  else if (!holdFired && ms - holdStart > 3000 && !devMode && !printMode && !rosterMode) { holdFired = true; openDev(); }
+  else if (!holdFired && ms - holdStart > 3000 && !devMode && !printMode && !rosterMode && !checklistMode) { holdFired = true; openDev(); }
+
+  // The tabs: Schedule closes the checklist (or the roster over it); Checklist opens it, or goes back to its cards.
+  if (tap && tabsH && ty < tabsH) {
+    tap = false;
+    if (tx < W / 2) {
+      if (checklistMode) { closeChecklist(now); rebuildLater = false; }
+    } else if (!identifying) {
+      if (rosterMode) { rosterMode = false; roster.clear(); scrollY = savedScroll; }
+      if (!checklistMode) openChecklist();
+      else if (clDetail.length()) { clDetail = ""; scrollY = savedClScroll; drawChecklist(); }
+      clIdleMs = ms;
+    }
+  }
 
   if (devMode) {
-    bool close = tap && ty >= HEADER_H && devTap(tx, ty - HEADER_H);
+    bool close = tap && ty >= topH() && devTap(tx, ty - topH());
     if (!close) devPoll();
     if (close || millis() - devIdleMs > 120000) {
       closeDev(now);
       rebuildLater = false;
+      enrolDrawn = false;  // closing redraws the run sheet; the enrolment page goes back over it
     }
   } else if (printMode) {
-    bool close = tap && ty >= HEADER_H && printTap(tx, ty - HEADER_H);
+    if (printDone) {
+      printDone = false;
+      xSemaphoreTake(lock, portMAX_DELAY);
+      printMsg = printResult;
+      printMsgColor = printResultOk ? C_ACCENT : C_ERR;
+      if (printResultOk) printCloseAt = millis() + 3000;
+      xSemaphoreGive(lock);
+      drawPrintScreen();
+    }
+    bool close = tap && ty >= topH() && printTap(tx, ty - topH());
     if (close || millis() - printIdleMs > 60000 || (printCloseAt && millis() > printCloseAt)) {
       closePrint(now);
       rebuildLater = false;
     }
   } else if (rosterMode) {
     // Taps in content coordinates (the roster scrolls); a sideways swipe pages.
-    int cy = ty - HEADER_H + (int)scrollY;
+    int cy = ty - topH() + (int)scrollY, hy = ty - tabsH;
     int swiped = updateScroll(dt);  // every pass, so it sees each touch end
-    if (touchDown) rosterIdleMs = ms;
-    bool close = tap && ((ty < HEADER_H && tx >= W - 134 && tx < W - 74) || (ty >= HEADER_H && rosterClose.hit(tx, cy)));
+    if (touchDown || tapped) rosterIdleMs = ms;
+    bool close = tap && ((hy >= 0 && hy < HEADER_H && tx >= W - 134 && tx < W - 74) || (ty >= topH() && rosterClose.hit(tx, cy)));
     if (close || ms - rosterIdleMs > ROSTER_IDLE_MS) {
       closeRoster(now);
       rebuildLater = false;
-    } else if (tap && ty >= HEADER_H && B_PREV.hit(tx, cy)) pageRoster(-1);
-    else if (tap && ty >= HEADER_H && B_NEXT.hit(tx, cy)) pageRoster(1);
+    } else if (tap && ty >= topH() && B_PREV.hit(tx, cy)) pageRoster(-1);
+    else if (tap && ty >= topH() && B_NEXT.hit(tx, cy)) pageRoster(1);
     else if (swiped >= 0) pageRoster(swipeDx < 0 ? 1 : -1);
+  } else if (checklistMode) {
+    // Taps in content coordinates (it scrolls). Left alone, it goes back to the run sheet unless this is the
+    // checklist's time (clWantsScreen); a change from the server, and each minute (due times), redraw it.
+    int cy = ty - topH() + (int)scrollY;
+    updateScroll(dt);
+    if (touchDown || tapped) clIdleMs = ms;
+    bool close = !haveChecklist || enrolNow.active;
+    if (!close && tap && ty >= topH()) checklistTap(tx, cy);
+    else if (!close && !touchDown && velocity == 0 && (clRedraw || ms - clDrawnMs > 60000)) drawChecklist();
+    clRedraw = false;
+    if (close || (ms - clIdleMs > RETURN_IDLE_MS && !clWantsScreen(now))) {
+      closeChecklist(now);
+      rebuildLater = false;
+    }
+  } else if (enrolNow.active) {
+    // Nothing to tap: approving happens on a phone.
+  } else if (identifying) {
+    if (tap || (int32_t)(ms - identifyUntil) >= 0) {
+      identifying = false;
+      scrollY = savedScroll;
+      rebuildContent(now);
+      rebuildLater = false;
+    }
   } else {
-    if (tap && ty < HEADER_H && tx >= W - 74) openPrint();
-    else if (tap && ty < HEADER_H && tx >= W - 134) openRoster();
+    int hy = ty - tabsH;
+    if (ms - lastTouchMs >= RETURN_IDLE_MS && !touchDown && velocity == 0 && clWantsScreen(now)) openChecklist();
+    else if (tap && hy >= 0 && hy < HEADER_H && tx >= W - 74) openPrint();
+    else if (tap && hy >= 0 && hy < HEADER_H && tx >= W - 134) openRoster();
     else swipeItem(updateScroll(dt), now);
   }
-  if (printMode || rosterMode || devMode) lastTouchMs = ms;  // counts as in use; don't move the list under it
+  if (printMode || rosterMode || checklistMode || devMode || enrolNow.active || identifying) lastTouchMs = ms;  // counts as in use; don't move the list under it
   else updateFollow(ms, dt);
   publishScroll();
 
   static uint32_t statMs = 0, statFrames = 0;
   if (ms - statMs > 5000) {
     uint32_t calls = dbgCalls;
-    Serial.printf("panel %.1f fps  bounce calls %u  avg %u us  max %u us\n",
+    Serial.printf("panel %.1f fps  bounce calls %u  avg %u us  max %u us  heap %u largest %u\n",
                   (frameCount - statFrames) * 1000.0f / (ms - statMs), calls,
-                  calls ? dbgSumCycles / calls / 240 : 0, dbgMaxCycles / 240);
+                  calls ? dbgSumCycles / calls / 240 : 0, dbgMaxCycles / 240,
+                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
     dbgMaxCycles = dbgSumCycles = dbgCalls = 0;
     statFrames = frameCount;
     statMs = ms;

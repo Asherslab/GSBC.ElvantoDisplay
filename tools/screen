@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""Watch and drive the dev panel in the camera jig (mount/jig.scad): a Logitech C922 looking down at the
+ESP32-8048S070C, so the screen's UI can be iterated on from a computer.
+
+  tools/screen snap [-o FILE] [--grid N] [--raw]   picture of the screen, straightened to 480x800 portrait
+  tools/screen tap X Y [--snap]                    touch the screen (portrait pixels, as in the picture)
+  tools/screen drag X1 Y1 X2 Y2 [MS] [--snap]      move a finger from one point to another over MS ms
+  tools/screen log [-n LINES] [-f SECONDS]         what the firmware has said on USB serial
+  tools/screen flash                               build and upload the firmware, and wait for it to start
+  tools/screen stop                                let go of the serial port (for a serial monitor)
+  tools/screen setup                               set the camera up (every command does this first)
+  tools/screen calibrate                           find the screen in the picture again (the camera was moved)
+  tools/screen focus                               find the sharpest focus again (the camera was moved)
+
+A snapshot's pixels are the screen's own portrait pixels (x 0..479 across, y 0..799 down), so a point in the
+picture is the point to tap. --scale 2 gives a 960x1600 picture for small text; divide by 2 for taps.
+
+When the camera is moved: `calibrate` has the firmware show a white pattern with a black square in its top-left
+corner, and finds the screen's corners and which way up it is from that, wherever the camera now looks from.
+Then `focus` if it moved nearer or further. Both save to tools/screen.json, with the camera's settings. The
+camera forgets manual settings when it's unplugged, so every command sets them again first.
+
+Serial: opening the port resets the board, so the first command that needs it starts a server that keeps it
+open (and logs the firmware's output to .screen/serial.log). `flash` and `stop` let go of it.
+
+Needs ffmpeg, pyserial (the repo's .venv or PlatformIO's Python have it, and this re-runs itself there if need
+be) and uvc-util, which it builds into tools/.bin from source the first time if it isn't on the PATH.
+"""
+
+import argparse
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+CONFIG = os.path.join(HERE, "screen.json")
+OUT_DIR = os.path.join(os.path.dirname(HERE), ".screen")
+BIN_DIR = os.path.join(HERE, ".bin")
+UVC_UTIL_REPO = "https://github.com/jtfrey/uvc-util.git"
+UVC_UTIL_COMMIT = "8110da7025c95eea3096a7181af9a46c0cc7ac37"
+PIO_PYTHON = os.path.expanduser("~/.platformio/penv/bin/python")
+
+W, H = 480, 800       # the screen in portrait
+CAM_W, CAM_H = 1920, 1080
+
+
+def die(msg):
+    sys.exit(f"screen: {msg}")
+
+
+def load_config():
+    with open(CONFIG) as f:
+        return json.load(f)
+
+
+def save_config(cfg):
+    with open(CONFIG, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+
+
+# --- camera ---------------------------------------------------------------------------------------------
+
+def uvc_util():
+    found = shutil.which("uvc-util") or (os.path.join(BIN_DIR, "uvc-util") if os.path.exists(os.path.join(BIN_DIR, "uvc-util")) else None)
+    if found:
+        return found
+    print(f"screen: building uvc-util ({UVC_UTIL_COMMIT[:7]}) into {os.path.relpath(BIN_DIR)}", file=sys.stderr)
+    with tempfile.TemporaryDirectory() as tmp:
+        src = os.path.join(tmp, "uvc-util")
+        for cmd in (["git", "init", "-q", src],
+                    ["git", "-C", src, "fetch", "-q", "--depth", "1", UVC_UTIL_REPO, UVC_UTIL_COMMIT],
+                    ["git", "-C", src, "checkout", "-q", "FETCH_HEAD"]):
+            subprocess.run(cmd, check=True)
+        os.makedirs(BIN_DIR, exist_ok=True)
+        s = os.path.join(src, "src")
+        # Its sources do their own retain/release, so no ARC.
+        subprocess.run(["clang", "-O2", "-o", os.path.join(BIN_DIR, "uvc-util"),
+                        *[os.path.join(s, f) for f in ("uvc-util.m", "UVCController.m", "UVCType.m", "UVCValue.m")],
+                        "-framework", "IOKit", "-framework", "Foundation"], check=True)
+    return os.path.join(BIN_DIR, "uvc-util")
+
+
+def camera_set(cfg, **override):
+    cam = cfg["camera"]
+    settings = dict(cam["controls"], **override)
+    args = [uvc_util(), "-V", cam["usb_id"]]
+    # Turn the automatic modes off before setting the values they'd otherwise overwrite.
+    for k in sorted(settings, key=lambda k: not k.startswith("auto-")):
+        v = settings[k]
+        args += ["-s", f"{k}={str(v).lower() if isinstance(v, bool) else v}"]
+    r = subprocess.run(args, capture_output=True, text=True)
+    if r.returncode:
+        die(f"couldn't set the camera up (is it plugged in?): {r.stderr.strip() or r.stdout.strip()}")
+
+
+def capture(cfg, path, pix_fmt=None, vf=None, crop=None):
+    """One frame from the camera, after it has had a moment to settle."""
+    cam = cfg["camera"]
+    args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "avfoundation", "-framerate", "30", "-video_size", f"{CAM_W}x{CAM_H}", "-pixel_format", "nv12",
+            "-i", cam["device"], "-ss", str(cam.get("settle_s", 1.5)), "-frames:v", "1"]
+    filters = [f for f in (crop, vf) if f]
+    if filters:
+        args += ["-vf", ",".join(filters)]
+    if pix_fmt:
+        args += ["-f", "rawvideo", "-pix_fmt", pix_fmt]
+    args.append(path)
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=20)
+    except subprocess.TimeoutExpired:
+        die("the camera gave no picture in 20 s (an exposure longer than 1/30 s stalls it; is something else using it?)")
+    if r.returncode:
+        die("ffmpeg: " + "\n".join(l for l in r.stderr.splitlines() if "WARNING" not in l))
+
+
+def straighten(cfg, scale):
+    """ffmpeg filters that take the lens's barrel distortion out of the camera's picture, then map the screen's four
+    corners onto an upright portrait frame."""
+    cal = cfg.get("calibration") or die("not calibrated yet: run tools/screen calibrate")
+    c = cal["corners"]
+    pts = [c["top_left"], c["top_right"], c["bottom_left"], c["bottom_right"]]
+    coords = ":".join(f"x{i}={p[0]}:y{i}={p[1]}" for i, p in enumerate(pts))
+    return (f"lenscorrection=k1={cal['k1']}:i=bilinear,perspective={coords}:interpolation=cubic,"
+            f"scale={W * scale}:{H * scale}:flags=lanczos")
+
+
+# --- serial ---------------------------------------------------------------------------------------------
+
+def serial_port(arg):
+    if arg:
+        return arg
+    ports = sorted(glob.glob("/dev/cu.usbserial-*") + glob.glob("/dev/cu.usbmodem*") + glob.glob("/dev/cu.wchusbserial*"))
+    if len(ports) != 1:
+        die(f"found {len(ports)} USB serial ports ({', '.join(ports) or 'none'}): pass --port")
+    return ports[0]
+
+
+# Opening the board's serial port resets it (macOS raises DTR and RTS on open, and they drive the ESP32's EN), so
+# one background server opens it once and keeps it: it writes everything the firmware says to SERIAL_LOG and
+# passes commands to the firmware from a socket. Only its first start resets the board; `stop` and `flash` let go.
+SOCK = os.path.join(OUT_DIR, "serial.sock")
+SERIAL_LOG = os.path.join(OUT_DIR, "serial.log")
+SERVER_LOG = os.path.join(OUT_DIR, "server.log")
+BOOT_S = 8   # after the reset, until the firmware reads serial
+
+
+def server_up():
+    import socket
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(SOCK)
+        return s
+    except OSError:
+        s.close()
+        return None
+
+
+def ensure_server(port_arg):
+    s = server_up()
+    if s:
+        return s
+    port = serial_port(port_arg)
+    os.makedirs(OUT_DIR, exist_ok=True)
+    print(f"screen: opening {port} (this resets the board; waiting {BOOT_S} s for it to start)", file=sys.stderr)
+    with open(SERVER_LOG, "a") as log:
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--port", port, "serve"],
+                         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    end = time.time() + 5
+    while not (s := server_up()):
+        if time.time() > end:
+            die(f"the serial server didn't start: see {os.path.relpath(SERVER_LOG)}")
+        time.sleep(0.1)
+    time.sleep(BOOT_S)
+    return s
+
+
+def send(port_arg, line):
+    """Send a test command and wait for the firmware to say it took it."""
+    s = ensure_server(port_arg)
+    with s:
+        s.sendall((line + "\n").encode())
+        got = s.makefile().readline().strip()
+    if not got.startswith("test:"):
+        die(got or "the serial server hung up")
+    if "unknown" in got:
+        die(f"the firmware didn't understand it: {got}")
+    return got
+
+
+def cmd_serve(cfg, args):
+    import serial  # pyserial
+    import socket
+    import threading
+    port = serial_port(args.port)
+    ser = serial.Serial()
+    ser.port, ser.baudrate, ser.timeout = port, 115200, 0.2
+    ser.dtr = ser.rts = False
+    ser.open()
+    if os.path.exists(SOCK):
+        os.remove(SOCK)
+    srv = socket.socket(socket.AF_UNIX)
+    srv.bind(SOCK)
+    srv.listen(4)
+    replies, cv, alive = [], threading.Condition(), [True]
+
+    def reader():
+        with open(SERIAL_LOG, "a", buffering=1) as log:
+            log.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} opened {port} (the board resets)\n")
+            while alive[0]:
+                try:
+                    raw = ser.readline()
+                except (serial.SerialException, OSError):
+                    break   # unplugged
+                if raw:
+                    line = raw.decode(errors="replace").rstrip("\r\n")
+                    log.write(line + "\n")
+                    if line.startswith("test:"):
+                        with cv:
+                            replies.append(line); cv.notify_all()
+        alive[0] = False
+        srv.close()
+
+    threading.Thread(target=reader, daemon=True).start()
+    lock = threading.Lock()
+    while alive[0]:
+        try:
+            conn, _ = srv.accept()
+        except OSError:
+            break
+        with conn:
+            line = conn.makefile().readline().strip()
+            if not line:
+                continue   # only checking it's up
+            if line == "quit":
+                conn.sendall(b"test: quit\n")
+                break
+            with lock:
+                with cv:
+                    replies.clear()
+                ser.write((line + "\n").encode())
+                with cv:
+                    cv.wait_for(lambda: replies, timeout=2)
+                    got = replies[0] if replies else "no reply from the firmware (is it running firmware with test commands?)"
+            try:
+                conn.sendall((got + "\n").encode())
+            except OSError:
+                pass   # the client gave up
+    alive[0] = False
+    ser.close()
+    if os.path.exists(SOCK):
+        os.remove(SOCK)
+
+
+def stop_server():
+    s = server_up()
+    if not s:
+        return False
+    with s:
+        s.sendall(b"quit\n")
+        s.makefile().readline()
+    end = time.time() + 3
+    while os.path.exists(SOCK) and time.time() < end:
+        time.sleep(0.1)
+    return True
+
+
+# --- calibration ----------------------------------------------------------------------------------------
+
+def read_raw(path, w, h, channels):
+    with open(path, "rb") as f:
+        d = f.read()
+    if len(d) != w * h * channels:
+        die(f"expected a {w}x{h} frame from the camera, got {len(d)} bytes")
+    return d
+
+
+def fit_line(pts):
+    """Least-squares v = a*u + b through (u, v) points, refitted without the ones that stray more than 2 px (where
+    the walk out from the middle stopped at the pattern's black square, not the bezel). Also the RMS residual."""
+    def fit(ps):
+        n = len(ps)
+        su = sum(u for u, _ in ps); sv = sum(v for _, v in ps)
+        suu = sum(u * u for u, _ in ps); suv = sum(u * v for u, v in ps)
+        a = (n * suv - su * sv) / (n * suu - su * su)
+        return a, (sv - a * su) / n
+
+    # Tighten the cut a step at a time: the square pulls the first fit well off, so a tight cut straight away
+    # would throw out good points with the bad.
+    kept = pts
+    a, b = fit(kept)
+    for cut in (50, 20, 8, 4, 2):
+        k = [(u, v) for u, v in pts if abs(a * u + b - v) <= cut]
+        if len(k) < max(8, len(pts) // 3):
+            break
+        kept = k
+        a, b = fit(kept)
+    rms = (sum((a * u + b - v) ** 2 for u, v in kept) / len(kept)) ** 0.5
+    return a, b, len(kept), rms
+
+
+# Lens distortion, as ffmpeg's lenscorrection filter models it: a point at radius r from the picture's middle in the
+# straightened picture is at r * (1 + k1 * (r / R0)^2) in the camera's, R0 being half the picture's diagonal.
+R0_2 = (CAM_W ** 2 + CAM_H ** 2) / 4
+
+
+def distort(k1, x, y):
+    ox, oy = x - CAM_W / 2, y - CAM_H / 2
+    m = 1 + k1 * (ox * ox + oy * oy) / R0_2
+    return CAM_W / 2 + ox * m, CAM_H / 2 + oy * m
+
+
+def undistort(k1, x, y):
+    ox, oy = x - CAM_W / 2, y - CAM_H / 2
+    ux, uy = ox, oy
+    for _ in range(20):
+        m = 1 + k1 * (ux * ux + uy * uy) / R0_2
+        ux, uy = ox / m, oy / m
+    return CAM_W / 2 + ux, CAM_H / 2 + uy
+
+
+def auto_threshold(raw):
+    """Halfway between the bezel (the picture's darker pixels) and the white at its middle: the pattern's moire
+    leaves the white well above it, where a fixed level can cut into it."""
+    lv = sorted(max(raw[i:i + 3]) for i in range(0, len(raw), 3 * 97))
+    mid = sorted(max(raw[((CAM_H // 2 + dy) * CAM_W + CAM_W // 2 + dx) * 3:][:3])
+                 for dy in range(-40, 41, 8) for dx in range(-40, 41, 8))
+    return (lv[len(lv) // 10] + mid[len(mid) // 2]) // 2
+
+
+def edge_points(raw, threshold):
+    """Points along the white screen's four edges in the camera's picture: walk out from the middle along many rows
+    and columns until the white stops at the bezel, to a fraction of a pixel."""
+    def level(x, y):
+        i = (y * CAM_W + x) * 3
+        return max(raw[i], raw[i + 1], raw[i + 2])
+
+    def edge(x, y, dx, dy):
+        if level(x, y) <= threshold:
+            return None   # this row or column misses the screen
+        dark = 0
+        while 0 <= x < CAM_W and 0 <= y < CAM_H:
+            if level(x, y) > threshold:
+                dark = 0
+            else:
+                dark += 1
+                if dark == 8:   # eight dark pixels in a row: the bezel (or the pattern's square)
+                    lx, ly = x - 8 * dx, y - 8 * dy          # the last white pixel
+                    v1, v2 = level(lx, ly), level(lx + dx, ly + dy)
+                    f = (v1 - threshold) / (v1 - v2) if v1 != v2 else 0.5
+                    return lx + dx * f, ly + dy * f
+            x += dx; y += dy
+        return None
+
+    cx, cy = CAM_W // 2, CAM_H // 2
+    if level(cx, cy) <= threshold:
+        die("the middle of the picture isn't white: is the camera over the screen?")
+    rows = range(int(CAM_H * 0.04), int(CAM_H * 0.96), 4)
+    cols = range(int(CAM_W * 0.04), int(CAM_W * 0.96), 4)
+    sides = {"left": [edge(cx, y, -1, 0) for y in rows], "right": [edge(cx, y, 1, 0) for y in rows],
+             "top": [edge(x, cy, 0, -1) for x in cols], "bottom": [edge(x, cy, 0, 1) for x in cols]}
+    sides = {k: [p for p in v if p] for k, v in sides.items()}
+    for name, pts in sides.items():
+        if len(pts) < 20:
+            die(f"couldn't find the screen's {name} edge in the picture")
+    return sides
+
+
+def fit_sides(sides, k1):
+    """Straighten the edge points for this much distortion and fit a line to each side: left and right as x = a*y + b,
+    top and bottom as y = a*x + b."""
+    fits = {}
+    for name, pts in sides.items():
+        u = [undistort(k1, x, y) for x, y in pts]
+        fits[name] = fit_line([(y, x) for x, y in u] if name in ("left", "right") else u)
+    return fits
+
+
+def find_screen(raw, threshold):
+    """The screen's corners, in the picture with the lens's distortion taken out, and that distortion: the amount
+    that makes all four edges straightest."""
+    sides = edge_points(raw, threshold)
+
+    def badness(k1):
+        return sum(f[3] for f in fit_sides(sides, k1).values())
+
+    best = min((k / 200 for k in range(-60, 61)), key=badness)                   # -0.3 .. 0.3 in steps of 0.005
+    best = min((best + k / 4000 for k in range(-10, 11)), key=badness)           # then to 0.00025
+    fits = fit_sides(sides, best)
+    for name, (a, b, n, rms) in fits.items():
+        print(f"  {name:6} edge: {n}/{len(sides[name])} points, {rms:.2f} px from a straight line")
+    print(f"  lens distortion k1 = {best:+.4f} (straight lines were {badness(0):.2f} px off in all, now {badness(best):.2f})")
+
+    def meet(vert, horiz):
+        a1, b1 = fits[vert][:2]; a2, b2 = fits[horiz][:2]
+        y = (a2 * b1 + b2) / (1 - a1 * a2)
+        return (a1 * y + b1, y)
+
+    corners = {"img_top_left": meet("left", "top"), "img_top_right": meet("right", "top"),
+               "img_bottom_left": meet("left", "bottom"), "img_bottom_right": meet("right", "bottom")}
+    return best, corners
+
+
+def sharpness(path, w, h):
+    g = read_raw(path, w, h, 1)
+    total = 0
+    for y in range(0, h - 1):
+        row = y * w
+        for x in range(0, w - 1):
+            p = g[row + x]
+            total += (p - g[row + x + 1]) ** 2 + (p - g[row + x + w]) ** 2
+    return total / (w * h)
+
+
+# --- commands -------------------------------------------------------------------------------------------
+
+def out_path(given, suffix=".png"):
+    if given:
+        return given
+    os.makedirs(OUT_DIR, exist_ok=True)
+    return os.path.join(OUT_DIR, "latest" + suffix)
+
+
+def cmd_setup(cfg, args):
+    camera_set(cfg)
+    r = subprocess.run([uvc_util(), "-V", cfg["camera"]["usb_id"], *sum((["-g", k] for k in cfg["camera"]["controls"]), [])],
+                       capture_output=True, text=True)
+    print(r.stdout.strip())
+
+
+def cmd_snap(cfg, args):
+    camera_set(cfg)
+    path = out_path(args.output)
+    vf = None if args.raw else straighten(cfg, args.scale)
+    if args.grid and not args.raw:
+        g = args.grid * args.scale
+        vf += f",drawgrid=w={g}:h={g}:t=1:c=red@0.6"
+    capture(cfg, path, vf=vf)
+    print(path)
+
+
+def gesture(cfg, args, line):
+    print(send(serial_port(args.port), line))
+    if args.snap:
+        time.sleep(args.wait / 1000)
+        args.output, args.raw, args.grid = None, False, 0
+        cmd_snap(cfg, args)
+
+
+def cmd_tap(cfg, args):
+    gesture(cfg, args, f"tap {args.x} {args.y}")
+
+
+def cmd_drag(cfg, args):
+    gesture(cfg, args, f"drag {args.x1} {args.y1} {args.x2} {args.y2} {args.ms}")
+
+
+def cmd_log(cfg, args):
+    ensure_server(args.port).close()
+    with open(SERIAL_LOG, errors="replace") as f:
+        lines = f.readlines()
+        sys.stdout.writelines(lines[-args.lines:])
+        end = time.time() + args.follow
+        try:
+            while time.time() < end:
+                line = f.readline()
+                if line:
+                    sys.stdout.write(line); sys.stdout.flush()
+                else:
+                    time.sleep(0.1)
+        except KeyboardInterrupt:
+            pass
+
+
+def cmd_stop(cfg, args):
+    print("let go of the serial port" if stop_server() else "the serial server wasn't running")
+
+
+def cmd_flash(cfg, args):
+    root = os.path.dirname(HERE)
+    pio = os.path.join(root, ".venv", "bin", "pio")
+    if not os.path.exists(pio):
+        pio = shutil.which("pio") or die("no PlatformIO: expected .venv/bin/pio")
+    port = serial_port(args.port)
+    stop_server()
+    r = subprocess.run([pio, "run", "-t", "upload", "--upload-port", port], cwd=root)
+    if r.returncode:
+        sys.exit(r.returncode)
+    ensure_server(port).close()   # the upload reset the board; this one resets it again, then waits for it
+    print("flashed; the board is up")
+
+
+def which_corner_is_marked(raw, img, k1, threshold):
+    """The firmware's pattern is white with a black square in the screen's top-left corner: find which of the
+    picture's corners that is, by looking a little way in from each towards the middle."""
+    dark = {}
+    cx, cy = sum(p[0] for p in img.values()) / 4, sum(p[1] for p in img.values()) / 4
+    for name, (x, y) in img.items():
+        n = lit = 0
+        for t in (0.04, 0.06, 0.08, 0.10):   # the square is 80 of the screen's 480 px across: about 17%
+            for s in (-0.01, 0, 0.01):
+                px, py = distort(k1, x + (cx - x) * (t + s), y + (cy - y) * (t - s))
+                i = (int(py) * CAM_W + int(px)) * 3
+                n += 1; lit += max(raw[i:i + 3]) > threshold
+        dark[name] = 1 - lit / n
+    marked = [k for k, v in dark.items() if v > 0.8]
+    if len(marked) != 1:
+        die("couldn't see the pattern's black corner square (" +
+            ", ".join(f"{k[4:]}: {v:.0%} dark" for k, v in dark.items()) + ")")
+    return marked[0]
+
+
+def check_pattern(cfg, port, threshold):
+    """Straighten a picture of the pattern as a snapshot would, and measure it: the black square should be 80x80 in
+    the top-left corner, and white should reach every other edge and corner."""
+    print(send(port, "pattern 5000"))
+    raw_path = os.path.join(OUT_DIR, "check.rgb")
+    capture(cfg, raw_path, pix_fmt="rgb24", vf=straighten(cfg, 1))
+    raw = read_raw(raw_path, W, H, 3)
+    os.remove(raw_path)
+
+    def white(x, y):
+        i = (y * W + x) * 3
+        return max(raw[i:i + 3]) > threshold
+
+    def run(x, y, dx, dy):   # how far from the edge before it turns white
+        n = 0
+        while 0 <= x < W and 0 <= y < H and not white(x, y):
+            x += dx; y += dy; n += 1
+        return n
+
+    across = sorted(run(0, y, 1, 0) for y in range(10, 70, 5))[6]
+    down = sorted(run(x, 0, 0, 1) for x in range(10, 70, 5))[6]
+    margins = {"left": max(run(0, y, 1, 0) for y in range(100, H - 3, 20)),
+               "right": max(run(W - 1, y, -1, 0) for y in range(3, H - 3, 20)),
+               "top": max(run(x, 0, 0, 1) for x in range(100, W - 3, 20)),
+               "bottom": max(run(x, H - 1, 0, -1) for x in range(3, W - 3, 20))}
+    print(f"  check: the black square measures {across} x {down} (should be 80 x 80)")
+    for k, v in margins.items():
+        if v > 3:
+            # The square is right, so this is something between the camera and the screen, not the calibration.
+            print(f"  note: something covers up to {v} px of the screen's {k} edge in the picture (a cable, the shroud?)")
+    return abs(across - 80) <= 3 and abs(down - 80) <= 3
+
+
+def cmd_calibrate(cfg, args):
+    camera_set(cfg)
+    os.makedirs(OUT_DIR, exist_ok=True)
+    port = serial_port(args.port)
+    raw_path = os.path.join(OUT_DIR, "calibrate.rgb")
+    try:
+        # The firmware shows its pattern for this long: enough for ffmpeg to open the camera and let it settle.
+        print(send(port, "pattern 6000"))
+        capture(cfg, raw_path, pix_fmt="rgb24")
+        raw = read_raw(raw_path, CAM_W, CAM_H, 3)
+        os.remove(raw_path)
+        threshold = args.threshold or auto_threshold(raw)
+        print(f"  brightness threshold {threshold}")
+        k1, img = find_screen(raw, threshold)
+        # The picture's corners clockwise, starting from the one the screen's top-left is in. Looking down through
+        # a lens, nothing is mirrored, so the screen's corners go round the same way.
+        ring = ["img_top_left", "img_top_right", "img_bottom_right", "img_bottom_left"]
+        k = ring.index(which_corner_is_marked(raw, img, k1, threshold))
+        tl, tr, br, bl = (img[ring[(k + j) % 4]] for j in range(4))
+        corners = {"top_left": tl, "top_right": tr, "bottom_left": bl, "bottom_right": br}
+        cfg["calibration"] = {
+            "k1": round(k1, 5),
+            "corners": {n: [round(p[0], 2), round(p[1], 2)] for n, p in corners.items()},
+            # Where they are in the camera's own picture (for focus, and to see at a glance where it looks).
+            "camera_corners": {n: [round(v, 1) for v in distort(k1, *p)] for n, p in corners.items()},
+            "at": time.strftime("%Y-%m-%d %H:%M"),
+        }
+        cfg.pop("corners", None)
+        for n, v in cfg["calibration"]["camera_corners"].items():
+            print(f"  screen {n.replace('_', '-'):12} at camera pixel {v[0]:7.1f}, {v[1]:6.1f}")
+        good = check_pattern(cfg, port, threshold)
+    finally:
+        send(port, "pattern 100")   # back to the UI
+    save_config(cfg)
+    print(f"saved to {os.path.relpath(CONFIG)}" + ("" if good else
+          "; but the check is off by more than 3 px: is the whole screen in view, and the camera steady?"))
+
+
+def cmd_focus(cfg, args):
+    cam = cfg["camera"]["controls"]
+    c = (cfg.get("calibration") or die("calibrate first: focus measures the middle of the screen"))["camera_corners"]
+    xs = [p[0] for p in c.values()]; ys = [p[1] for p in c.values()]
+    # The middle half of the screen, at the camera's own resolution.
+    x0, x1 = min(xs), max(xs); y0, y1 = min(ys), max(ys)
+    cw, ch = int((x1 - x0) / 2) // 2 * 2, int((y1 - y0) / 2) // 2 * 2
+    crop = f"crop={cw}:{ch}:{int(x0 + (x1 - x0) / 4)}:{int(y0 + (y1 - y0) / 4)},scale={cw // 2}:{ch // 2}"
+    w, h = cw // 2, ch // 2
+    os.makedirs(OUT_DIR, exist_ok=True)
+    raw_path = os.path.join(OUT_DIR, "focus.gray")
+    results = []
+    for f in range(args.start, args.stop + 1, args.step):
+        camera_set(cfg, **{"focus-abs": f})
+        capture(cfg, raw_path, pix_fmt="gray", crop=crop)
+        s = sharpness(raw_path, w, h)
+        results.append((s, f))
+        print(f"  focus {f:3}: sharpness {s:8.1f}")
+    os.remove(raw_path)
+    best = max(results)[1]
+    cam["focus-abs"] = best
+    save_config(cfg)
+    camera_set(cfg)
+    print(f"focus {best} saved to {os.path.relpath(CONFIG)}")
+
+
+def main():
+    try:
+        import serial  # noqa: F401
+    except ImportError:
+        tried = os.environ.get("SCREEN_TRIED", "").split(os.pathsep) + [sys.executable]
+        for py in (os.path.join(os.path.dirname(HERE), ".venv", "bin", "python"), PIO_PYTHON):
+            if os.path.exists(py) and py not in tried:
+                os.environ["SCREEN_TRIED"] = os.pathsep.join(tried)
+                os.execv(py, [py, os.path.abspath(__file__), *sys.argv[1:]])
+        die("needs pyserial (pip install pyserial), or the repo's .venv")
+
+    p = argparse.ArgumentParser(prog="tools/screen", description=__doc__.split("\n\n")[0],
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--port", help="the board's USB serial port (default: the only one)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def snap_opts(sp, gesture=False):
+        sp.add_argument("--scale", type=int, default=1, help="picture size: 1 = 480x800, 2 = 960x1600")
+        if gesture:
+            sp.add_argument("--snap", action="store_true", help="take a picture afterwards")
+            sp.add_argument("--wait", type=int, default=600, help="ms to wait before the picture (default 600)")
+
+    sp = sub.add_parser("setup", help="set the camera up"); sp.set_defaults(fn=cmd_setup)
+    sp = sub.add_parser("snap", help="picture of the screen"); sp.set_defaults(fn=cmd_snap)
+    sp.add_argument("-o", "--output", help="where to save it (default .screen/latest.png)")
+    sp.add_argument("--grid", type=int, default=0, metavar="N", help="draw a grid every N screen pixels")
+    sp.add_argument("--raw", action="store_true", help="the camera's whole picture, not straightened")
+    snap_opts(sp)
+    sp = sub.add_parser("tap", help="touch the screen"); sp.set_defaults(fn=cmd_tap)
+    sp.add_argument("x", type=int); sp.add_argument("y", type=int)
+    snap_opts(sp, gesture=True)
+    sp = sub.add_parser("drag", help="drag a finger across the screen"); sp.set_defaults(fn=cmd_drag)
+    for a in ("x1", "y1", "x2", "y2"):
+        sp.add_argument(a, type=int)
+    sp.add_argument("ms", type=int, nargs="?", default=300)
+    snap_opts(sp, gesture=True)
+    sp = sub.add_parser("log", help="the firmware's serial output"); sp.set_defaults(fn=cmd_log)
+    sp.add_argument("-n", "--lines", type=int, default=40, help="how many of the latest lines (default 40)")
+    sp.add_argument("-f", "--follow", type=float, default=0, metavar="S", help="then keep printing for S seconds")
+    sp = sub.add_parser("flash", help="build and upload the firmware"); sp.set_defaults(fn=cmd_flash)
+    sp = sub.add_parser("stop", help="let go of the serial port"); sp.set_defaults(fn=cmd_stop)
+    sp = sub.add_parser("serve"); sp.set_defaults(fn=cmd_serve)   # started by the other commands
+    sp = sub.add_parser("calibrate", help="find the screen's corners"); sp.set_defaults(fn=cmd_calibrate)
+    sp.add_argument("--threshold", type=int, help="brightness between the bezel and the white screen (default: "
+                    "halfway between the picture's darkest tenth and its middle)")
+    sp = sub.add_parser("focus", help="find the sharpest focus"); sp.set_defaults(fn=cmd_focus)
+    sp.add_argument("--start", type=int, default=0); sp.add_argument("--stop", type=int, default=100)
+    sp.add_argument("--step", type=int, default=5)
+
+    args = p.parse_args()
+    args.fn(load_config(), args)
+
+
+if __name__ == "__main__":
+    main()

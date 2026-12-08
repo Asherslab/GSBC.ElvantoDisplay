@@ -1,0 +1,56 @@
+{
+  "camera": {
+    "device": "C922 Pro Stream Webcam",
+    "usb_id": "0x046d:0x085c",
+    "settle_s": 1.5,
+    "controls": {
+      "auto-focus": false,
+      "focus-abs": 40,
+      "auto-exposure-mode": 1,
+      "exposure-time-abs": 50,
+      "auto-white-balance-temp": false,
+      "white-balance-temp": 6500,
+      "gain": 0
+    }
+  },
+  "calibration": {
+    "k1": -0.0055,
+    "corners": {
+      "top_left": [
+        274.36,
+        894.01
+      ],
+      "top_right": [
+        325.2,
+        109.32
+      ],
+      "bottom_left": [
+        1755.1,
+        892.52
+      ],
+      "bottom_right": [
+        1697.6,
+        105.59
+      ]
+    },
+    "camera_corners": {
+      "top_left": [
+        276.2,
+        893.1
+      ],
+      "top_right": [
+        326.9,
+        110.5
+      ],
+      "bottom_left": [
+        1752.4,
+        891.3
+      ],
+      "bottom_right": [
+        1695.2,
+        107.0
+      ]
+    },
+    "at": "2026-12-09 00:00"
+  }
+}

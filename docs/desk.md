@@ -32,7 +32,8 @@ time, red when overdue.
 ### A task on screen
 
 - **Title** in the row, about 40 characters, ASCII only (the screen's fonts). Tap the box to tick, with undo.
-- **Hint:** tap the text for a detail sheet: a few plain lines or numbered steps.
+- **Hint:** tap the text for a detail sheet (any task has one; an arrow means a hint or guide): a few plain
+  lines or numbered steps, with who did it and when.
 - **Guide:** the detail sheet shows a QR code to a wiki page, opened on a phone or the station PC.
 
 Tasks are independent, so they are ticked with a tap, not the run sheet's swipe (which means "done through
@@ -41,7 +42,7 @@ here").
 ### Director overview
 
 Stacked, top to bottom: **To check**, then one card per station (name, progress bar, outstanding tasks only,
-overdue in red; tap for the full list), then the Director's **own tasks**. The Director can tick any
+overdue in red; tap its name for the full list), then the Director's **own tasks**. The Director can tick any
 station's task; it is recorded as ticked by the Director.
 
 ## Checklists
@@ -115,6 +116,9 @@ The RFC 8628 shape, without an OAuth server:
 2. A signed-in person scans it, sees the screen's MAC and the code, picks a station and a name, and approves.
 3. The screen polls until it gets its token.
 
+A screen enrols whenever the server answers it 401 (no token, or a revoked one): it forgets any token it had
+and shows the QR code until approved. Wrong print or developer codes are 403, never 401.
+
 The token is random, stored hashed on the server, never expires (it must never run out during a service) and
 is revoked per screen from the fleet page. It is kept in **internal flash only**, in its own LittleFS file,
 not in `config.json`, which is mirrored to the removable card. A copied token would work from the internet
@@ -122,6 +126,22 @@ now the API is public. It is written once, at enrolment, while the screen shows 
 boot. A screen that loses it shows the QR code again; approving it keeps its fleet record.
 
 `PRINT_PIN` stays: an approved screen still sits on an open desk.
+
+### Apps: MCP with OAuth
+
+An app such as Claude Code can act as a person through `/mcp` (streamable HTTP, stateless; built 2026-12-07,
+`server/Server/Mcp/`). The server is its own OAuth 2.1 authorization server, as the MCP authorization spec lays
+out, so the app needs only the address: a 401 points it at `/.well-known/oauth-protected-resource`, it
+registers itself (dynamic client registration: public clients, PKCE S256, redirects https or http on
+localhost), and the browser lands on the web UI's **/connect** page, where the person signs in with their
+passkey and says yes. The app gets an access token (an hour, prefixed `mcp_`) and a refresh token (renewed
+at each use, 30 days unused); only hashes are stored. It acts as that person: each tool checks their
+permissions at the call, and the tokens open `/mcp` only, never the web UI's API. **/connect** also lists the
+apps connected as you and disconnects them; removing the person ends them too.
+
+Tools, all needing `fleet.manage`: list screens, identify, restart, update now, set the channel, show
+firmware, check GitHub now, hold the fleet. Left out on purpose: approving, revoking or removing screens,
+and WiFi (the password would pass through the app).
 
 ### Wiki and signed links
 
@@ -139,7 +159,13 @@ There is no control over on-site DNS, so the screen does split DNS itself:
 3. Remember which worked; while on the tunnel, retry the LAN every few minutes. The fleet config holds both
    addresses.
 
-- Certificates: ESP-IDF's built-in root bundle (`setCACertBundle`), which covers Let's Encrypt on the LAN and
+- Requests are HTTP/1.0 with `Connection: close` (no chunking to undo), except `/events`: Cloudflare holds
+  back a streamed body from an HTTP/1.0 client, so the stream is HTTP/1.1 and the screen undoes the chunking.
+- One TLS handshake at a time: each takes ~40 KB of internal RAM at its peak, and ~40 KB is free with the
+  event stream open. A handshake costs 1.3 to 1.8 s on the ESP32-S3 (no ECC hardware), so the roster is
+  prefetched. If checklists need instant two-way traffic, move the screens' protocol onto one WebSocket in
+  place of the event stream: one handshake per boot, no extra RAM.
+- Certificates: ESP-IDF's built-in root bundle (`useBuiltinCACertBundle`), which covers Let's Encrypt on the LAN and
   Cloudflare's edge. No more `setInsecure()`.
 - Wait for NTP before the first TLS connection (certificate dates); run from the saved run sheet meanwhile.
 - gsbc.argo: the LAN ingress gets a `tls:` block and the cert-manager annotation (DNS-01, as `accounting`
@@ -190,9 +216,32 @@ stateless; gsbc.argo's comments and README say otherwise today and change with i
    invites, permissions; `production.baptist.com.au` on the tunnel and LAN TLS; device enrolment and tokens;
    firmware TLS with LAN-first. Firmware ships *before* the server requires tokens, behind
    `REQUIRE_DEVICE_AUTH`, so no screen is stranded.
-2. **Fleet:** inventory, server-driven updates with hash check and live-window hold, remote actions.
+2. **Fleet:** inventory, server-driven updates with hash check and live-window hold, remote actions. *Built
+   2026-12-07 (README, "Fleet page" and "Updates"). As built: commands ride in /events' state line as
+   `cmds` (older firmware ignores the field); the WiFi action moves a screen to one network (the screen
+   keeps one), it doesn't add a second; until a screen's channel is set on the Fleet page, the server
+   uses the one the screen reports.*
 3. **Checklists:** templates by service type, per-service changes, station screens, Director overview and
-   checks.
-4. **Wiki:** pages, permissions, signed links.
+   checks. *Built 2026-12-07 (server, web, firmware on the branch). As built: the web edits templates and one
+   service's extras and skips (Checklists page) and ticks and checks from the Live page; a screen fetches
+   GET /device/checklist when /events' `cl` (its version) changes, ticks with POST /device/tick (queued on the
+   card while offline, sent with the time it was ticked) and the Director's screen checks with POST
+   /device/check. Undo is tapping the box again. Claude (MCP) can read and edit checklists too. Finished
+   2026-12-09: a station's card on the overview counts, and collapsed lists what's left of, the part of the
+   service it's in (before it until the run sheet's last item is swiped done, then after); tapping its name
+   shows the full list with who did each task. Every task opens a detail sheet (station, due time, who did it
+   and when, hint, QR code); Done there goes back to the list. The checklist's text stays in PSRAM, so a full
+   checklist with long hints costs internal RAM almost nothing (measured: 31 tasks, ~11 KB of hints).*
+4. **Wiki:** pages, permissions, signed links. *Built 2026-12-08 (server and web only). As built: Markdown
+   pages by address (/wiki/{slug}), rendered on the server with raw HTML off and script links dropped; every
+   save kept as a revision (the editor brings one back), and a save from a stale copy refused rather than
+   overwriting. Permissions wiki.read and wiki.edit, no spaces yet. A task's guide is a wiki page or an https
+   address; a page's guide reaches the screen as /g/{token}, a 43-character HMAC token (page, expiry) made
+   per 6-hour window and lasting 12 to 18 hours, opened only while the page is marked "may be opened from the
+   desk". No firmware change: the screen already shows "g" as a QR code. Claude (MCP) can read and write pages.
+   Then: pages filed by section (the list groups them; a page shows its section's other pages); a link to another
+   page is its address ([Scenes](mixer-scenes)), and from the desk it opens as that page's own signed link if it
+   may be opened from the desk; pictures (PNG, JPEG, GIF, WebP, by their bytes; never SVG) are stored in the
+   database at /wiki-files/{id}, and a desk page shows only the pictures it uses, through its own link.*
 5. **Later:** ChurchApp sign-in; cues tied to run sheet items (for example "start recording" under the
    Sermon item on the Livestream screen).

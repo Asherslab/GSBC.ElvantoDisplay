@@ -146,6 +146,7 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
         Assert.Equal(("checklist", "Desk scene loaded", "o", "b"), (list.GetProperty("kind").GetString(), task.GetProperty("t").GetString(),
             task.GetProperty("st").GetString(), task.GetProperty("ph").GetString()));
         Assert.Equal(list.GetProperty("start").GetInt64() - 20 * 60, task.GetProperty("due").GetInt64());
+        Assert.Equal(0, task.GetProperty("at").GetInt64());  // open: not done yet
         Assert.Equal(list.GetProperty("version").GetString(), await EventsVersionAsync(mixer));
 
         // Ticked (queued offline five minutes ago): done, as the Mixer, at that time; the version moves on.
@@ -155,7 +156,8 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
         Assert.Equal(HttpStatusCode.Forbidden, (await Screen(mixer, HttpMethod.Post, "/device/check", new { service = today, task = scene.Id, reopen = false })).StatusCode);
         JsonElement after = await (await Screen(mixer, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>();
         Assert.NotEqual(list.GetProperty("version").GetString(), after.GetProperty("version").GetString());
-        Assert.Equal(("d", "Mixer"), (after.GetProperty("tasks")[0].GetProperty("st").GetString(), after.GetProperty("tasks")[0].GetProperty("by").GetString()));
+        Assert.Equal(("d", "Mixer", at), (after.GetProperty("tasks")[0].GetProperty("st").GetString(), after.GetProperty("tasks")[0].GetProperty("by").GetString(),
+            after.GetProperty("tasks")[0].GetProperty("at").GetInt64()));
         ChecklistView web = await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>();
         Assert.Equal(at, State(web, scene.Id).DoneAt!.Value.ToUnixTimeSeconds());
 
