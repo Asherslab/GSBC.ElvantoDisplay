@@ -139,7 +139,8 @@ after 10 minutes. The page updates itself as reports and acknowledgements come i
 
 The server has an MCP endpoint, `https://production.baptist.com.au/mcp`, so Claude Code (or another MCP app) can
 see the fleet and act on it as you: list screens, identify, restart, update now, set the update channel, show
-firmware and hold the fleet on a version. Add it once:
+firmware and hold the fleet on a version. It also reads and edits checklists and the wiki, and says who is
+rostered on a service and on each station (`roster`). Add it once:
 
 ```sh
 claude mcp add --transport http --scope user desk https://production.baptist.com.au/mcp

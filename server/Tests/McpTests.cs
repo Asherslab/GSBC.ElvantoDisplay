@@ -4,7 +4,9 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
 using GSBC.ElvantoDisplay.Contracts;
+using GSBC.ElvantoDisplay.Server;
 using GSBC.ElvantoDisplay.Server.Accounts;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace GSBC.ElvantoDisplay.Tests;
 
@@ -61,6 +63,24 @@ public sealed class McpTests(DeskFactory desk) : IClassFixture<DeskFactory>
         ConnectionView connection = Assert.Single(await (await admin.GetAsync("/api/connect/connections")).JsonAsync<List<ConnectionView>>());
         (await Post(admin, "/api/connect/connections/remove", new ConnectionIdRequest(connection.Id))).EnsureSuccessStatusCode();
         Assert.Equal(HttpStatusCode.Unauthorized, (await McpAsync(token2, "tools/list", new { })).StatusCode);
+    }
+
+    [Fact]
+    public async Task Anyone_signed_in_reads_who_is_rostered_and_on_which_station()
+    {
+        var cache = desk.Services.GetRequiredService<RunSheetCache>();
+        string id = "svc-" + Guid.NewGuid().ToString("N")[..8];
+        cache.Roster = [new RosterService(id, "Morning Service", DateTimeOffset.UtcNow.AddDays(2),
+            [new RosterPosition("Sunday AM", "Live Stream", ["Graham Inman"]), new RosterPosition("Orchestra", "Grand Piano", ["Abi Zaarour"])])];
+        (string token, _) = await ConnectAsync(await desk.SignedInAsync());
+
+        JsonElement r = await CallAsync(token, "roster", new { serviceId = id });
+        Assert.False(r.TryGetProperty("isError", out JsonElement e) && e.GetBoolean(), r.GetRawText());
+        JsonElement roster = JsonDocument.Parse(r.GetProperty("content")[0].GetProperty("text").GetString()!).RootElement;
+        Assert.Contains(roster.GetProperty("positions").EnumerateArray(), p => p.GetProperty("people")[0].GetString() == "Abi Zaarour");
+        JsonElement live = roster.GetProperty("stations").EnumerateArray().Single(s => s.GetProperty("station").GetString() == "Livestream");
+        Assert.Equal("Graham Inman", live.GetProperty("who").GetString());
+        Assert.True((await CallAsync(token, "roster", new { serviceId = "no-such" })).GetProperty("isError").GetBoolean());
     }
 
     [Fact]
