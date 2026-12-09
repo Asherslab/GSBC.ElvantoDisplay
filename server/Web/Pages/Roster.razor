@@ -96,7 +96,7 @@
                 <p class="lede roster-note">Elvanto has services up to @until.ToString("d MMMM", Au). After that, each week is expected from its usual day and time: plan it here, and enter it once Elvanto has the service.</p>
             }
             <div class="roster-scroll" tabindex="0" aria-label="The roster, by service">
-                <table class="roster">
+                <table class="roster @(_hover is not null ? "spotlit" : "")">
                     <thead>
                         <tr>
                             <th scope="col" class="when">Service</th>
@@ -217,9 +217,11 @@
             @if (_view is { People.Count: > 0 })
             {
                 <div class="rows">
-                    @foreach (RosterPersonView p in _view.People)
+                    @foreach (RosterPersonView p in _view.People.OrderByDescending(p => _view.SameDayCrews ? p.Days : p.ThisMonth).ThenBy(p => p.Name, StringComparer.OrdinalIgnoreCase))
                     {
-                        <div class="row team-row @(p.OnHold ? "dim" : "")">
+                        <div class="row team-row @(p.OnHold ? "dim" : "") @(p.PersonId == _hover ? "lit" : "")"
+                             @onmouseenter="() => _hover = p.PersonId" @onmouseleave="() => { if (_hover == p.PersonId) _hover = null; }"
+                             @onfocusin="() => _hover = p.PersonId" @onfocusout="() => { if (_hover == p.PersonId) _hover = null; }">
                             <div>
                                 <div class="title">@p.Name</div>
                                 <div class="detail">@TeamDetail(p)</div>
@@ -311,6 +313,7 @@
     bool _busy;
 
     (string Key, string Column)? _open;
+    string? _hover;   // the team row under the pointer: their name is picked out in the month
     List<RosterCandidate>? _candidates;
 
     string? _person;
@@ -500,7 +503,7 @@
         }
         foreach (RosterName p in cell.People)
         {
-            <span class="who @p.State" title="@StateText(p)"><i class="mark @p.State" aria-hidden="true"></i>@p.Name</span>
+            <span class="who @p.State @(p.PersonId == _hover ? "lit" : "")" title="@StateText(p)"><i class="mark @p.State" aria-hidden="true"></i>@p.Name</span>
             @if (p.Warn is { } warn)
             {
                 <span class="warn-note">@warn</span>
