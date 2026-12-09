@@ -109,11 +109,14 @@ internal sealed class RosterTools(DeskDbContext db, IHttpContextAccessor http, I
         kind avoid-position / prefer-position (arg: a position, "Mixer"), avoid-team / prefer-team (arg: a team, "Sunday
         PM"), not-with / with (arg: the other person's name; with is for a family or a lift: the same days where it can be),
         avoid-week (arg: 1 to 5, the week of the month: "not the first Sunday" is 1), per-month (arg: about how many days a
-        month), gap (arg: at least how many weeks between turns). hard: never broken (only the avoid kinds, not-with and gap
-        can be); otherwise weighed against everything else, which suits "would rather", "prefers", "usually". Saying the
+        month), gap (arg: at least how many weeks between turns), regular-position (arg: a position; on it at every service
+        they're free for: "I'm always on Director unless I say otherwise"), every-time (arg: empty; on the desk every time
+        they're free, with no spreading their turns out). hard: never broken (only the avoid kinds, not-with and gap can
+        be), or for regular-position and every-time, auto-fill gives them every turn it can; otherwise weighed against
+        everything else, which suits "would rather", "prefers", "usually". Saying the
         same rule again replaces it. Ask the planner when it isn't clear which is meant, or whether it is hard.
         """)]
-    public async Task<RosterRuleView> SaveRule(string name, string kind, string arg, bool hard = false, string? note = null)
+    public async Task<RosterRuleView> SaveRule(string name, string kind, string arg = "", bool hard = false, string? note = null)
     {
         Need(Permissions.Roster);
         (RosterPlan plan, RosterData data) = await RosterEndpoints.LoadAsync(source, db, false, CancellationToken.None);

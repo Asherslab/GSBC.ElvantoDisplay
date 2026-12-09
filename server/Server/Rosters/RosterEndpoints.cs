@@ -260,11 +260,11 @@ public static class RosterEndpoints
             return (null, $"A rule is one of: {string.Join(", ", RosterRuleKinds.All)}.");
         if (data.People.FirstOrDefault(p => p.Id == r.PersonId && p.Positions.Any(x => x.Department == plan.Department)) is not { } person)
             return (null, $"They aren't in {plan.Department} in Elvanto.");
-        string arg = r.Arg.Trim();
+        string arg = (r.Arg ?? "").Trim();
         string? argName = null;
         switch (r.Kind)
         {
-            case RosterRuleKinds.AvoidPosition or RosterRuleKinds.PreferPosition:
+            case RosterRuleKinds.AvoidPosition or RosterRuleKinds.PreferPosition or RosterRuleKinds.RegularPosition:
                 if (plan.PositionNames.FirstOrDefault(n => RosterPlan.Key(n) == RosterPlan.Key(RosterPlan.Base(arg))) is not { } position)
                     return (null, $"The positions are {string.Join(", ", plan.PositionNames)}.");
                 arg = position;
@@ -287,6 +287,9 @@ public static class RosterEndpoints
                 break;
             case RosterRuleKinds.Gap:
                 if (!int.TryParse(arg, out int g) || g is < 1 or > 12) return (null, "Weeks apart: 1 to 12.");
+                break;
+            case RosterRuleKinds.EveryTime:
+                arg = "";
                 break;
         }
         bool hard = r.Hard && !RosterRuleKinds.SoftOnly.Contains(r.Kind);

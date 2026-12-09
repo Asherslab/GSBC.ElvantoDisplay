@@ -669,11 +669,13 @@
                         }
                     </select>
                 </div>
+                @if (_ruleKind != RosterRuleKinds.EveryTime)
+                {
                 <div class="field">
                     <label for="arg-@p.PersonId">@ArgLabel(_ruleKind)</label>
                     @switch (_ruleKind)
                     {
-                        case RosterRuleKinds.AvoidPosition or RosterRuleKinds.PreferPosition:
+                        case RosterRuleKinds.AvoidPosition or RosterRuleKinds.PreferPosition or RosterRuleKinds.RegularPosition:
                             <select id="arg-@p.PersonId" @bind="_ruleArg"><option value="">Choose…</option>
                                 @foreach (string n in _view?.PositionNames ?? []) { <option value="@n">@n</option> }</select>
                             break;
@@ -694,12 +696,13 @@
                             break;
                     }
                 </div>
+                }
                 @if (!RosterRuleKinds.SoftOnly.Contains(_ruleKind))
                 {
                     <button type="button" class="toggle" aria-pressed="@(_ruleHard ? "true" : "false")" @onclick="() => _ruleHard = !_ruleHard"
-                            title="Always: auto-fill never breaks it. Otherwise it's weighed against everything else.">Always</button>
+                            title="@(_ruleKind is RosterRuleKinds.RegularPosition or RosterRuleKinds.EveryTime ? "Always: auto-fill gives them every turn it can. Otherwise it leans that way." : "Always: auto-fill never breaks it. Otherwise it's weighed against everything else.")">Always</button>
                 }
-                <button class="btn" @onclick="() => AddRuleAsync(p)" disabled="@(_busy || string.IsNullOrWhiteSpace(_ruleArg))">Add</button>
+                <button class="btn" @onclick="() => AddRuleAsync(p)" disabled="@(_busy || (_ruleKind != RosterRuleKinds.EveryTime && string.IsNullOrWhiteSpace(_ruleArg)))">Add</button>
             </div>
             <h3 class="h3">Away</h3>
             @foreach (RosterAwayView a in p.Away)
@@ -737,6 +740,8 @@
         (RosterRuleKinds.PreferTeam, "Prefers a team"),
         (RosterRuleKinds.AvoidTeam, "Not a team"),
         (RosterRuleKinds.PreferPosition, "Prefers a position"),
+        (RosterRuleKinds.RegularPosition, "A position whenever they can"),
+        (RosterRuleKinds.EveryTime, "On every time they can"),
         (RosterRuleKinds.AvoidPosition, "Not a position"),
         (RosterRuleKinds.With, "Serves with"),
         (RosterRuleKinds.NotWith, "Not the same day as"),
@@ -747,7 +752,7 @@
 
     static string ArgLabel(string kind) => kind switch
     {
-        RosterRuleKinds.AvoidPosition or RosterRuleKinds.PreferPosition => "Position",
+        RosterRuleKinds.AvoidPosition or RosterRuleKinds.PreferPosition or RosterRuleKinds.RegularPosition => "Position",
         RosterRuleKinds.AvoidTeam or RosterRuleKinds.PreferTeam => "Team",
         RosterRuleKinds.With or RosterRuleKinds.NotWith => "Who",
         RosterRuleKinds.AvoidWeek => "Week",
@@ -758,7 +763,7 @@
     async Task AddRuleAsync(RosterPersonView p)
     {
         _busy = true;
-        Result<RosterRuleView> r = await Api.PostAsync<RosterRuleView>("api/roster/rule", new RosterRuleRequest(p.PersonId, _ruleKind, _ruleArg!, _ruleHard));
+        Result<RosterRuleView> r = await Api.PostAsync<RosterRuleView>("api/roster/rule", new RosterRuleRequest(p.PersonId, _ruleKind, _ruleArg ?? "", _ruleHard));
         _busy = false;
         _problem = r.Problem;
         if (r.Value is { } rule)

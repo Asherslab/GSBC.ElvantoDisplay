@@ -123,6 +123,11 @@ months Elvanto doesn't have yet. Decided 2026-12-09:
   breaks it is flagged and held back from the hand-off) or weighed: not or prefers a position or a team, not the same
   day as someone or serves with someone (a family, a lift), not a week of the month, about this many a month, at least
   this many weeks apart. Set on the person's row, by telling Claude (MCP `save_roster_rule`), or by answering why.
+- **Regulars** (2026-12-09): "a position whenever they can" (Director, for the planner) and "on every time they can"
+  (someone often away who'd rather be on whenever they're here). Auto-fill seats a regular on their position first and
+  counts each service (or Sunday) they're free for and not given as a cost: heavy when Always, light when weighed. Free
+  means not away, on hold, at their monthly most or against a hard rule. Someone on every time they can isn't spread
+  out: turns nearby and that month don't count against them. A planner's own pick always stands over a regular.
 - **Why, on every swap** (decided 2026-12-09): replacing an auto-fill pick asks why. "Away that day" records it; "doesn't
   do the position", "would rather not do the team", "likes the position", "shouldn't be on with" and "serves with"
   become rules; "spread the turns out" and "a better fit" are lessons; "just this once" is kept but teaches nothing.

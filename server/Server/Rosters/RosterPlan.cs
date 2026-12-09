@@ -529,6 +529,20 @@ public sealed class RosterPlan
             notes.Add($"About {n} a month");
         }
 
+        if (mine.FirstOrDefault(r => r.Kind == RosterRuleKinds.RegularPosition && Key(Base(r.Arg)) == Key(Base(pos.Name))) is { } regular)
+        {
+            notes.Add(Text(regular.Kind, regular.Arg, regular.ArgName, regular.Hard));
+            f["regular"] = -1;
+        }
+        if (mine.FirstOrDefault(r => r.Kind == RosterRuleKinds.EveryTime) is { } every)
+        {
+            // They'd rather be on than rested: none of the spreading counts for them.
+            notes.Add(Text(every.Kind, every.Arg, every.ArgName, every.Hard));
+            f.Remove("load");
+            f.Remove("close");
+            f.Remove("month");
+        }
+
         if (on.Count == 0) notes.Add("Nothing else near");
         // Stable, per service and person: ties don't always go the same way, nor by name.
         double score = Weights.Score(f) + Hash(personId + slot.Key) / 4.0;
@@ -560,6 +574,8 @@ public sealed class RosterPlan
     }
 
     const double Empty = 1000, Broken = 1_000_000;
+    /// <summary>A turn a regular (on a position, or on every time they can) could have had: Always, or weighed.</summary>
+    const double MissHard = 400, MissSoft = 40;
 
     /// <summary>
     /// A month, as a whole: a first fill, hardest position first, then a search that moves one person to another cell's
@@ -586,10 +602,21 @@ public sealed class RosterPlan
         List<ElvantoPerson>[] can = [.. targets.Select(t => _team.Values.Where(p => p.Positions.Any(x => x.Id == t.Pos.Id))
             .OrderBy(p => p.Id, StringComparer.Ordinal).ToList())];
         string Name(string id) => _team.GetValueOrDefault(id)?.Name ?? id;
+        HashSet<string>[] canIds = [.. can.Select(c => c.Select(p => p.Id).ToHashSet())];
+
+        // Regulars first: someone who's on a position whenever they can is put there wherever they're free.
+        foreach (var (personId, rule) in _personRules.SelectMany(kv => kv.Value.Where(r => r.Kind == RosterRuleKinds.RegularPosition).Select(r => (kv.Key, r))))
+            for (int i = 0; i < targets.Count; i++)
+                if (who[i] is null && canIds[i].Contains(personId) && Key(Base(targets[i].Pos.Name)) == Key(Base(rule.Arg))
+                    && Evaluate(personId, targets[i].Slot, targets[i].Pos).Blocked is null)
+                {
+                    who[i] = personId;
+                    Assign(targets[i].Slot, targets[i].Pos, personId, Name(personId));
+                }
 
         // A first fill: service by service, the position with the fewest people who could do it first.
         foreach (var group in Enumerable.Range(0, targets.Count).GroupBy(i => targets[i].Slot.Key))
-            foreach (int i in group.OrderBy(i => can[i].Count(p => Evaluate(p.Id, targets[i].Slot, targets[i].Pos).Blocked is null)))
+            foreach (int i in group.Where(i => who[i] is null).OrderBy(i => can[i].Count(p => Evaluate(p.Id, targets[i].Slot, targets[i].Pos).Blocked is null)))
             {
                 var best = can[i].Select(p => (p.Id, E: Evaluate(p.Id, targets[i].Slot, targets[i].Pos)))
                     .Where(c => c.E.Blocked is null).OrderBy(c => c.E.Score).ThenBy(c => c.Id, StringComparer.Ordinal).FirstOrDefault();
@@ -611,7 +638,42 @@ public sealed class RosterPlan
             }
             return set;
         }
-        double Sum(HashSet<string> people) => Enumerable.Range(0, targets.Count).Where(i => who[i] is { } id && people.Contains(id)).Sum(CostOf);
+        // Free for a cell, whatever else they're on at that service: not away, on hold, at their most, or against a hard rule.
+        bool Free(string id, Slot slot, DeskPosition pos)
+        {
+            RosterPerson? rule = _rules.GetValueOrDefault(id);
+            if (rule?.OnHold == true || _away.Any(a => a.PersonId == id && a.From <= slot.Date && slot.Date <= a.To)) return false;
+            List<On> on = [.. _byPerson.GetValueOrDefault(id, []).Where(o => o.Slot.Key != slot.Key)];
+            if (rule?.MaxPerMonth is { } most && on.All(o => o.Slot.Date != slot.Date)
+                && on.Where(o => o.Slot.Date.Year == slot.Date.Year && o.Slot.Date.Month == slot.Date.Month).Select(o => o.Slot.Date).Distinct().Count() >= most)
+                return false;
+            return !Breaks(id, slot, pos, on, hard: true).Any();
+        }
+        // What a regular costs for the turns they could have had and haven't: their position at a service they're free
+        // for, or, for someone on every time they can, a day (or service) of the desk they're free for and not on.
+        double Missed(string id)
+        {
+            double miss = 0;
+            foreach (Rule r in _personRules.GetValueOrDefault(id, []))
+            {
+                double each = r.Hard ? MissHard : MissSoft;
+                if (r.Kind == RosterRuleKinds.RegularPosition)
+                    miss += each * Enumerable.Range(0, targets.Count).Count(i => who[i] != id && canIds[i].Contains(id)
+                        && Key(Base(targets[i].Pos.Name)) == Key(Base(r.Arg)) && Free(id, targets[i].Slot, targets[i].Pos));
+                else if (r.Kind == RosterRuleKinds.EveryTime)
+                    foreach (var turn in Enumerable.Range(0, targets.Count).Where(i => canIds[i].Contains(id))
+                                 .GroupBy(i => SameDayCrews ? targets[i].Slot.Date.ToString("O") : targets[i].Slot.Key))
+                    {
+                        Slot one = targets[turn.First()].Slot;
+                        bool onIt = _byPerson.GetValueOrDefault(id, []).Any(o => SameDayCrews ? o.Slot.Date == one.Date : o.Slot.Key == one.Key);
+                        if (!onIt && turn.Any(i => Free(id, targets[i].Slot, targets[i].Pos))) miss += each;
+                    }
+            }
+            return miss;
+        }
+        HashSet<string> regulars = [.. _personRules.Where(kv => kv.Value.Any(r => r.Kind is RosterRuleKinds.RegularPosition or RosterRuleKinds.EveryTime)).Select(kv => kv.Key)];
+        double Sum(HashSet<string> people) => Enumerable.Range(0, targets.Count).Where(i => who[i] is { } id && people.Contains(id)).Sum(CostOf)
+            + people.Where(regulars.Contains).Sum(Missed);
         void Set(int i, string? id)
         {
             if (who[i] is { } old) Unassign(targets[i].Slot, targets[i].Pos, old);
@@ -708,6 +770,8 @@ public sealed class RosterPlan
             RosterRuleKinds.AvoidWeek => $"{(hard ? "Never" : "Rather not")} in the {(n is >= 1 and <= 5 ? Ordinals[n] : arg)} week of a month",
             RosterRuleKinds.PerMonth => $"About {arg} a month",
             RosterRuleKinds.Gap => hard ? $"At least {arg} weeks apart" : $"Rather {arg} weeks apart",
+            RosterRuleKinds.RegularPosition => hard ? $"{arg} every time they're free" : $"{arg} whenever they can",
+            RosterRuleKinds.EveryTime => hard ? "On every time they're free" : "On whenever they can",
             _ => kind,
         };
     }

@@ -299,8 +299,12 @@ public static class RosterRuleKinds
     public const string PerMonth = "per-month";
     /// <summary>At least this many weeks between turns.</summary>
     public const string Gap = "gap";
+    /// <summary>On this position at every service they're free for ("Director whenever I can").</summary>
+    public const string RegularPosition = "regular-position";
+    /// <summary>On the desk every time they're free: no spreading their turns out.</summary>
+    public const string EveryTime = "every-time";
 
-    public static readonly string[] All = [AvoidPosition, PreferPosition, AvoidTeam, PreferTeam, NotWith, With, AvoidWeek, PerMonth, Gap];
+    public static readonly string[] All = [AvoidPosition, PreferPosition, AvoidTeam, PreferTeam, NotWith, With, AvoidWeek, PerMonth, Gap, RegularPosition, EveryTime];
 
     /// <summary>Kinds that are only ever weighed, never hard.</summary>
     public static readonly string[] SoftOnly = [PreferPosition, PreferTeam, With, PerMonth];

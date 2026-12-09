@@ -205,6 +205,29 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
     }
 
     [Fact]
+    public void A_regular_is_on_their_position_and_an_every_time_person_on_every_service_they_are_free_for()
+    {
+        RosterData data = Data(crews: false);
+        (int year, int month) = NextMonth();
+        DateOnly away = RosterPlan.Day(data.Services.First().Start).AddDays(7 * 30);   // a Sunday a month or so out
+        RosterPlan plan = Plan(data,
+            away: [new RosterAway { Id = Guid.NewGuid(), PersonId = "gus", PersonName = "Gus Gray", From = away, To = away }],
+            personRules: [R("gus", RosterRuleKinds.RegularPosition, "Director", hard: true), R("ann", RosterRuleKinds.EveryTime, "", hard: true)]);
+        (List<RosterPick> save, _, int left) = plan.Fill(year, month, redo: false, "Tester");
+        Assert.Equal(0, left);
+        foreach (var service in save.GroupBy(p => p.Slot))
+        {
+            string director = service.Single(p => p.PositionId.EndsWith("/Director")).PersonId;
+            if (service.First().Date == away) Assert.NotEqual("gus", director);
+            else Assert.Equal("gus", director);
+            Assert.Contains(service, p => p.PersonId == "ann");
+        }
+        RosterPlan.Slot slot = plan.Find(save.First(p => p.Date != away).Slot)!;
+        Assert.Contains("Director every time they're free",
+            plan.Candidates(slot, slot.Positions.First(p => p.Name == "Director")).First(c => c.PersonId == "gus").Notes);
+    }
+
+    [Fact]
     public void A_new_hard_rule_flags_a_planned_name_and_auto_fill_replaces_its_own()
     {
         RosterData data = Data(crews: false);
