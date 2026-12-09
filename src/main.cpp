@@ -118,12 +118,14 @@ static bool checklistMode = false;  // the checklist screen is up (see openCheck
 struct ClAction {
   uint32_t seq;
   String service, task;
-  char kind;      // 't' tick (done says which way), 'c' check, 'r' reopen (the Director's), 'k' a trainee's check-in
+  char kind;      // 't' tick (done says which way), 'c' check, 'r' reopen (the Director's), 'k' a trainee's check-in,
+                  // 's' a step's tick (task: its task; step: the step)
   bool done;
   long at;        // when, Unix seconds (0: clock not set)
   bool sent = false;
   uint32_t sentMs = 0;
   String station, verdict;  // a check-in: task is the trainee's person id
+  String step;
 };
 static const char *CHECKLIST_FILE = "/checklist.json", *TICKS_FILE = "/ticks.json";
 // Parsed JSON that can be large goes in PSRAM: internal RAM is scarce, and TLS needs it in 16 KB pieces.
@@ -630,6 +632,7 @@ static void queueTicksSave() {
     JsonObject o = a.add<JsonObject>();
     o["s"] = x.service; o["t"] = x.task; o["k"] = String(x.kind); o["d"] = x.done; o["a"] = x.at;
     if (x.kind == 'k') { o["st"] = x.station; o["v"] = x.verdict; }
+    if (x.kind == 's') o["sp"] = x.step;
   }
   clUnsent = unsent;
   ticksToSave = "";
@@ -659,7 +662,7 @@ static void loadChecklistFiles() {
     if (!deserializeJson(d, f))
       for (JsonObject o : d.as<JsonArray>())
         clQueue.push_back({++clSeq, o["s"] | "", o["t"] | "", (o["k"] | "t")[0], o["d"] | false, o["a"] | 0L, false, 0,
-                           o["st"] | "", o["v"] | ""});
+                           o["st"] | "", o["v"] | "", o["sp"] | ""});
     f.close();
   }
   clUnsent = !clQueue.empty();
@@ -1283,13 +1286,15 @@ static bool postActions() {
     r["service"] = a.service;
     if (a.kind == 'k') { r["person"] = a.task; r["station"] = a.station; r["verdict"] = a.verdict; r["at"] = a.at; }
     else r["task"] = a.task;
-    if (a.kind == 't') { r["done"] = a.done; r["at"] = a.at; }
+    if (a.kind == 's') r["step"] = a.step;
+    if (a.kind == 't' || a.kind == 's') { r["done"] = a.done; r["at"] = a.at; }
     else if (a.kind != 'k') r["reopen"] = a.kind == 'r';
     String body;
     serializeJson(r, body);
     WiFiClientSecure c;
     int code;
-    bool reached = serverRequest(c, "POST", a.kind == 't' ? "/device/tick" : a.kind == 'k' ? "/device/checkin" : "/device/check", body, code);
+    const char *path = a.kind == 't' ? "/device/tick" : a.kind == 'k' ? "/device/checkin" : a.kind == 's' ? "/device/step" : "/device/check";
+    bool reached = serverRequest(c, "POST", path, body, code);
     c.stop();
     bool ok = reached && code >= 200 && code < 300;
     bool refused = reached && code >= 400 && code < 500 && code != 401 && code != 408 && code != 429;
@@ -3050,11 +3055,15 @@ struct PStr {
   bool operator!=(const String &o) const { return !(o == p); }
 };
 
-struct ClTask { PStr id, title, hint, guide, by, reopened; bool before = true, needsCheck = false; time_t due = 0, at = 0; char st = 'o'; };
+struct ClStep { PStr id, title; bool done = false; };
+struct ClTask { PStr id, title, hint, guide, by, reopened; bool before = true, needsCheck = false; time_t due = 0, at = 0; char st = 'o';
+                std::vector<ClStep> steps; };
 struct ClStation { PStr name, who; uint8_t colour = C_ACCENT; std::vector<ClTask> tasks; };
 struct ClCheck { PStr id, title, station, by; };
 // "train N" on USB serial: N pretend trainees, asked about at once, whose answers stay on the screen (test-* ids).
 static int testTrainees = 0;
+// "task 1" on USB serial: a pretend task with steps, ticked on the screen only (id test-task).
+static bool testTask = false;
 
 // A trainee on the service, for "How did they go?": their person id, name, station, stage, and this screen's check-in.
 struct ClTrainee { PStr person, name, station, stage, verdict; };
@@ -3093,6 +3102,8 @@ static ClTask taskFromJson(JsonObject o) {
   t.due = o["due"] | 0L;
   t.at = o["at"] | 0L;  // when it was done (servers before 2026-12-09 don't send it)
   t.st = (o["st"] | "o")[0];
+  for (JsonObject x : o["s"].as<JsonArray>())  // its steps (servers before 2026-12-09 send none)
+    t.steps.push_back({PStr(x["id"].as<const char *>()), PStr(x["t"].as<const char *>()), x["d"] | false});
   return t;
 }
 
@@ -3113,6 +3124,18 @@ static void parseChecklist() {
   int slot = 0;
   cl.colour = cl.overview ? C_DIM : stationColour(slot++, d["colour"] | "");
   for (JsonObject o : d["tasks"].as<JsonArray>()) cl.tasks.push_back(taskFromJson(o));
+  if (testTask) {
+    static const char *const steps[5] = {"Check the sermon graphic", "Check email for sermon notes and print them",
+                                         "Check for a sermon notes background", "Enter the sermon notes from the printed ones",
+                                         "Enter the scripture verses from the sermon notes"};
+    static const char *const ids[5] = {"test-s0", "test-s1", "test-s2", "test-s3", "test-s4"};
+    ClTask t;
+    t.id = PStr("test-task");
+    t.title = PStr("Set up sermon slides");
+    t.hint = PStr("If applicable: some weeks have no notes.");
+    for (int i = 0; i < 5; i++) t.steps.push_back({PStr(ids[i]), PStr(steps[i]), false});
+    cl.tasks.insert(cl.tasks.begin(), t);
+  }
   for (JsonObject o : d["stations"].as<JsonArray>()) {
     ClStation st;
     st.name = PStr(o["name"].as<const char *>());
@@ -3153,14 +3176,39 @@ static void snapshotQueue() {
 }
 
 // A task as this screen shows it: the server's state, unless it has been ticked or reopened here since.
+// A step as this screen shows it: its last tick here, else the server's.
+static bool clStepDone(const ClTask &t, const ClStep &st) {
+  bool done = st.done;
+  for (auto &a : clShown)
+    if (a.kind == 's' && a.task == t.id && a.step == st.id && a.service == cl.service) done = a.done;
+  return done;
+}
+
+// Steps ticked here go first: the last one done makes the task done, one undone reopens it (as the server will).
 static bool clDone(const ClTask &t) {
   bool done = t.st != 'o';
+  bool stepped = false;
   for (auto &a : clShown)
     if (a.task == t.id && a.service == cl.service) {
       if (a.kind == 't') done = a.done;
       else if (a.kind == 'r') done = false;
+      else if (a.kind == 's') stepped = true;
     }
+  if (stepped && !t.steps.empty()) {
+    bool all = true;
+    for (auto &st : t.steps) all = all && clStepDone(t, st);
+    if (all) done = true;
+    else
+      for (auto &st : t.steps)
+        if (!clStepDone(t, st) && st.done) done = false;  // unticked here
+  }
   return done;
+}
+
+static int clStepsDone(const ClTask &t) {
+  int n = 0;
+  for (auto &st : t.steps) n += clStepDone(t, st);
+  return n;
 }
 
 // Whether a task to check has been checked or reopened here already.
@@ -3262,6 +3310,28 @@ static void clQueueAction(char kind, const String &task, bool done) {
   Serial.printf("checklist: %c %s%s\n", kind, task.c_str(), kind == 't' ? (done ? " done" : " open") : "");
 }
 
+// A step ticked or unticked here: queued like a tick. Ticked and unticked again before it was sent: neither goes.
+static void clQueueStep(const String &task, const String &step, bool done) {
+  time_t now = time(nullptr);
+  xSemaphoreTake(lock, portMAX_DELAY);
+  bool cancelled = false;
+  for (size_t i = 0; i < clQueue.size(); i++)
+    if (!clQueue[i].sent && clQueue[i].kind == 's' && clQueue[i].task == task && clQueue[i].step == step && clQueue[i].service == cl.service) {
+      cancelled = clQueue[i].done != done;
+      clQueue.erase(clQueue.begin() + i);
+      break;
+    }
+  if (!cancelled) {
+    ClAction a{++clSeq, cl.service, task, 's', done, now > 1700000000 ? (long)now : 0L};
+    a.step = step;
+    clQueue.push_back(a);
+  }
+  queueTicksSave();
+  xSemaphoreGive(lock);
+  if (eventsTaskHandle) xTaskNotifyGive(eventsTaskHandle);
+  Serial.printf("checklist: step %s of %s %s\n", step.c_str(), task.c_str(), done ? "done" : "open");
+}
+
 // How a trainee went, from this screen: queued, shown at once, sent by the events task as ticks are. A second one
 // before the first is sent replaces it.
 static void clQueueCheckIn(const String &person, const String &station, const String &verdict) {
@@ -3282,8 +3352,9 @@ static void clQueueCheckIn(const String &person, const String &station, const St
   Serial.printf("checklist: check-in %s on %s: %s\n", person.c_str(), station.c_str(), verdict.c_str());
 }
 
-enum ClHitKind : uint8_t { CH_TICK, CH_DETAIL, CH_CHECK, CH_REOPEN, CH_BACK, CH_EXPAND, CH_VERDICT };
+enum ClHitKind : uint8_t { CH_TICK, CH_DETAIL, CH_CHECK, CH_REOPEN, CH_BACK, CH_EXPAND, CH_VERDICT, CH_STEP };
 struct ClHit { int x0, y0, x1, y1; ClHitKind kind; String task; bool done; String station = String(), verdict = String(); };
+// CH_STEP: task is the task's id, station the step's.
 static std::vector<ClHit> clHits;
 static String clDetail;  // the task whose detail sheet is up ("" for the cards)
 static uint32_t clIdleMs = 0;
@@ -3314,13 +3385,19 @@ static uint8_t dueColour(time_t due, bool done, time_t now) {
 // One task in a card: its box, title and a line of notes. Returns the row's height.
 static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uint8_t noteColor, bool rule, time_t now) {
   const auto *fTitle = &fonts::FreeSans12pt7b, *fSmall = &fonts::FreeSans9pt7b;
-  bool done = clDone(t), more = t.hint.length() || t.guide.length();
+  bool done = clDone(t), more = t.hint.length() || t.guide.length() || !t.steps.empty();
   const int bx = CX + 16, tx = CX + 72, right = CX + CW - (more ? 44 : 16);
   auto lines = wrap(t.title, fTitle, right - tx);
   // A task without its own time shows the start once it's close (or past) and it isn't done.
   time_t due = dueBy(t);
   String when = t.due || (due && !done && now > due - CL_SOON_S) ? dueText(due) : String();
-  bool notes = when.length() || note.length();
+  // Steps: how many are done, before any other note.
+  String noteText = note;
+  if (!t.steps.empty() && !done) {
+    String steps = String(clStepsDone(t)) + " of " + String((int)t.steps.size()) + " steps";
+    noteText = noteText.length() ? steps + "  " + noteText : steps;
+  }
+  bool notes = when.length() || noteText.length();
   int h = max(66, 14 + (int)lines.size() * 30 + (notes ? 24 : 0) + 10);
   if (s) {
     tickBox(*s, bx, y + (h - 40) / 2, done);
@@ -3336,7 +3413,7 @@ static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uin
       meas.setFont(fSmall);
       nx += meas.textWidth(when) + 14;
     }
-    if (note.length()) { s->setTextColor(noteColor); s->drawString(note, nx, ty + 2); }
+    if (noteText.length()) { s->setTextColor(noteText == note ? noteColor : C_DIM); s->drawString(noteText, nx, ty + 2); }
     if (more) s->fillTriangle(CX + CW - 30, y + h / 2 - 9, CX + CW - 30, y + h / 2 + 9, CX + CW - 20, y + h / 2, C_DIM);
     if (rule) s->drawFastHLine(tx, y + h - 1, CX + CW - 16 - tx, C_RULE);
     clHits.push_back({0, y, tx - 4, y + h, CH_TICK, t.id, done});
@@ -3639,6 +3716,25 @@ static int detailLayout(LGFX_Sprite *s, time_t now) {
     y += 10;
   }
   y += 10;
+  // Its steps, each ticked here on its own.
+  for (auto &st : t->steps) {
+    bool on = clStepDone(*t, st);
+    auto lines = wrap(st.title, &fonts::FreeSans12pt7b, W - 20 - 76);
+    int h = max(60, 14 + (int)lines.size() * 30 + 8);
+    if (s) {
+      tickBox(*s, 20, y + (h - 40) / 2, on);
+      int ty = y + (h - (int)lines.size() * 30) / 2 + 2;
+      s->setFont(&fonts::FreeSans12pt7b);
+      s->setTextColor(on ? C_FAINT : C_TEXT);
+      for (auto &l : lines) { s->drawString(l, 76, ty); ty += 30; }
+      s->drawFastHLine(76, y + h - 1, W - 20 - 76, C_RULE);
+      ClHit hit{0, y, W, y + h, CH_STEP, String(t->id), on};
+      hit.station = st.id;
+      clHits.push_back(hit);
+    }
+    y += h;
+  }
+  if (!t->steps.empty()) y += 20;
   if (t->hint.length())
     for (auto &l : wrap(t->hint, &fonts::FreeSans12pt7b, W - 40)) {
       if (s) { s->setFont(&fonts::FreeSans12pt7b); s->setTextColor(C_TEXT); s->drawString(l, 20, y); }
@@ -3771,10 +3867,25 @@ static void checklistTap(int x, int cy) {
       case CH_BACK: clDetail = ""; scrollY = savedClScroll; break;
       case CH_DETAIL: clDetail = hit.task; savedClScroll = scrollY; scrollY = 0; break;
       case CH_TICK:
+        if (hit.task == "test-task") {
+          for (auto &t : cl.tasks) if (hit.task == t.id.p) t.st = hit.done ? 'o' : 'd';
+          if (clDetail.length() && !hit.done) { clDetail = ""; scrollY = savedClScroll; }
+          break;
+        }
         clQueueAction('t', hit.task, !hit.done);
         if (clDetail.length() && !hit.done) { clDetail = ""; scrollY = savedClScroll; }  // done with it
         break;
       case CH_CHECK: clQueueAction('c', hit.task, true); break;
+      case CH_STEP:
+        if (hit.task == "test-task") {  // pretend: ticked here only, and the task with its last step
+          bool all = true;
+          for (auto &t : cl.tasks)
+            if (hit.task == t.id.p) {
+              for (auto &st : t.steps) { if (hit.station == st.id.p) st.done = !hit.done; all = all && st.done; }
+              t.st = all ? 'd' : 'o';
+            }
+        } else clQueueStep(hit.task, hit.station, !hit.done);
+        break;
       case CH_VERDICT:
         if (hit.task.startsWith("test-")) {
           for (auto &t : cl.train)
@@ -4553,7 +4664,8 @@ static void devPoll() {
 
 // Test gestures over USB serial: "tap X Y" or "drag X1 Y1 X2 Y2 MS" (portrait pixels; MS how long the finger moves),
 // "pattern MS": the whole panel white for MS, for tools/screen to find the screen in its camera's picture; and
-// "train N": N pretend trainees on the checklist, to see "How did they go?" (their answers never leave the screen).
+// "train N": N pretend trainees on the checklist, to see "How did they go?" (their answers never leave the screen);
+// "task 1": a pretend task with steps, first on its checklist ("task 0" takes it off; its ticks never leave the screen).
 // Only from the USB port: the screen reads nothing else from serial, and the network never reaches this.
 static void pollSerial() {
   static String line;
@@ -4572,13 +4684,19 @@ static void pollSerial() {
     } else if (sscanf(line.c_str(), "pattern %d", &ms) == 1) {
       whiteStart = millis(); whiteMs = constrain(ms, 100, 10000); testWhite = true;
       Serial.printf("test: pattern for %d ms\n", (int)whiteMs);
+    } else if (sscanf(line.c_str(), "task %d", &a) == 1) {
+      testTask = a != 0;
+      xSemaphoreTake(lock, portMAX_DELAY);
+      clChanged = true;
+      xSemaphoreGive(lock);
+      Serial.printf("test: pretend task %s\n", testTask ? "on" : "off");
     } else if (sscanf(line.c_str(), "train %d", &a) == 1) {
       testTrainees = constrain(a, 0, 6);
       xSemaphoreTake(lock, portMAX_DELAY);
       clChanged = true;
       xSemaphoreGive(lock);
       Serial.printf("test: %d pretend trainees\n", testTrainees);
-    } else if (line.length()) Serial.printf("test: unknown \"%s\" (tap X Y, drag X1 Y1 X2 Y2 MS, pattern MS, train N)\n", line.c_str());
+    } else if (line.length()) Serial.printf("test: unknown \"%s\" (tap X Y, drag X1 Y1 X2 Y2 MS, pattern MS, train N, task 0|1)\n", line.c_str());
     line = "";
   }
 }

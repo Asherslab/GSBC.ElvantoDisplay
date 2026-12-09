@@ -6,6 +6,7 @@ ESP32-8048S070C, so the screen's UI can be iterated on from a computer.
   tools/screen tap X Y [--snap]                    touch the screen (portrait pixels, as in the picture)
   tools/screen drag X1 Y1 X2 Y2 [MS] [--snap]      move a finger from one point to another over MS ms
   tools/screen train N                             N pretend trainees, to see "How did they go?" (0: none)
+  tools/screen task 1                              a pretend task with steps, to see them (0: off)
   tools/screen log [-n LINES] [-f SECONDS]         what the firmware has said on USB serial
   tools/screen flash                               build and upload the firmware, and wait for it to start
   tools/screen stop                                let go of the serial port (for a serial monitor)
@@ -465,6 +466,10 @@ def cmd_train(cfg, args):
     print(send(args.port, f"train {args.n}"))
 
 
+def cmd_task(cfg, args):
+    print(send(args.port, f"task {args.on}"))
+
+
 def cmd_log(cfg, args):
     ensure_server(args.port).close()
     with open(SERIAL_LOG, errors="replace") as f:
@@ -655,6 +660,8 @@ def main():
     snap_opts(sp, gesture=True)
     sp = sub.add_parser("train", help="pretend trainees on the checklist (0 takes them off)"); sp.set_defaults(fn=cmd_train)
     sp.add_argument("n", type=int)
+    sp = sub.add_parser("task", help="a pretend task with steps on the checklist (1 on, 0 off)"); sp.set_defaults(fn=cmd_task)
+    sp.add_argument("on", type=int)
     sp = sub.add_parser("log", help="the firmware's serial output"); sp.set_defaults(fn=cmd_log)
     sp.add_argument("-n", "--lines", type=int, default=40, help="how many of the latest lines (default 40)")
     sp.add_argument("-f", "--follow", type=float, default=0, metavar="S", help="then keep printing for S seconds")
