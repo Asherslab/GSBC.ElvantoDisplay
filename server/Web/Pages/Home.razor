@@ -181,35 +181,36 @@
                                         {
                                             <div class="detail">@(t.State == TaskStates.Checked ? $"Checked by {t.CheckedBy}" : $"Done by {t.DoneBy}")</div>
                                         }
-                                        @if (t.Steps is { Count: > 0 } steps)
-                                        {
-                                            <div class="detail">@steps.Count(x => x.DoneAt is not null) of @steps.Count steps</div>
-                                            <ul class="step-ticks" aria-label="Steps of @t.Title">
-                                                @foreach (StepView step in steps)
-                                                {
-                                                    bool on = step.DoneAt is not null;
-                                                    <li class="@(on ? "on" : "")">
-                                                        @if (Session.Can(Permissions.Direct))
-                                                        {
-                                                            <button class="tick small" role="checkbox" aria-checked="@(on ? "true" : "false")" aria-label="@step.Title"
-                                                                    @onclick="() => TickStepAsync(t, step)" disabled="@_busy"></button>
-                                                        }
-                                                        else
-                                                        {
-                                                            <span class="tick small" aria-hidden="true" data-on="@on"></span>
-                                                        }
-                                                        <span>@step.Title</span>
-                                                        @if (step.DoneBy is { } sb)
-                                                        {
-                                                            <span class="muted">@sb</span>
-                                                        }
-                                                    </li>
-                                                }
-                                            </ul>
-                                        }
                                     </div>
                                     <span class="state">@(t.State == TaskStates.Open && t.Due is { } d ? $"by {When.Time(d)}" : t.Phase == TaskPhases.After ? "After" : "")</span>
                                 </div>
+                                @foreach (TaskView sub in t.Subtasks ?? [])
+                                {
+                                    string subTone = sub.State != TaskStates.Open ? "dim" : sub.Due is { } sd && sd < _now ? "late" : "";
+                                    <div class="row tick-row sub @subTone">
+                                        @if (Session.Can(Permissions.Direct))
+                                        {
+                                            <button class="tick" role="checkbox" aria-checked="@(sub.State != TaskStates.Open ? "true" : "false")"
+                                                    aria-label="@sub.Title, under @t.Title" @onclick="() => TickAsync(sub)" disabled="@_busy"></button>
+                                        }
+                                        else
+                                        {
+                                            <span class="tick" aria-hidden="true" data-on="@(sub.State != TaskStates.Open)"></span>
+                                        }
+                                        <div>
+                                            <div class="title">@sub.Title</div>
+                                            @if (sub.ReopenedBy is { } rb && sub.State == TaskStates.Open)
+                                            {
+                                                <div class="detail warn">Reopened by @rb</div>
+                                            }
+                                            else if (sub.State != TaskStates.Open)
+                                            {
+                                                <div class="detail">@(sub.State == TaskStates.Checked ? $"Checked by {sub.CheckedBy}" : $"Done by {sub.DoneBy}")</div>
+                                            }
+                                        </div>
+                                        <span class="state">@(sub.State == TaskStates.Open && sub.Due is { } d2 ? $"by {When.Time(d2)}" : "")</span>
+                                    </div>
+                                }
                             }
                         </div>
                     }
@@ -304,15 +305,6 @@
     {
         _busy = true;
         Result<bool> r = await Api.PostAsync("api/checklists/tick", new TickRequest(_lists!.ServiceId, t.Id, t.State == TaskStates.Open));
-        _busy = false;
-        _problem = r.Problem;
-        await LoadAsync();
-    }
-
-    async Task TickStepAsync(TaskView t, StepView step)
-    {
-        _busy = true;
-        Result<bool> r = await Api.PostAsync("api/checklists/step", new StepTickRequest(_lists!.ServiceId, t.Id, step.Id, step.DoneAt is null));
         _busy = false;
         _problem = r.Problem;
         await LoadAsync();

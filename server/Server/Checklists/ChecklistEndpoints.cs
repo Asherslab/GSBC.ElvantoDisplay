@@ -23,10 +23,8 @@ public static class ChecklistEndpoints
             List<KnownServiceType> types = await db.ServiceTypes.OrderBy(t => t.Name).ToListAsync();
             List<ChecklistTask> tasks = await db.ChecklistTasks.Where(t => t.ServiceTypeId != null)
                 .OrderBy(t => t.Phase == TaskPhases.Before ? 0 : 1).ThenBy(t => t.Order).ThenBy(t => t.CreatedAt).ToListAsync();
-            ILookup<Guid, ChecklistStep> steps = (await db.ChecklistSteps.Where(s => db.ChecklistTasks.Any(t => t.Id == s.TaskId && t.ServiceTypeId != null))
-                .OrderBy(s => s.Order).ToListAsync()).ToLookup(s => s.TaskId);
             return Results.Ok(new TemplatesView(
-                [.. types.Select(t => new ServiceTypeView(t.Id, t.Name, [.. tasks.Where(k => k.ServiceTypeId == t.Id).Select(k => Checklists.View(k, steps: steps[k.Id]))]))],
+                [.. types.Select(t => new ServiceTypeView(t.Id, t.Name, Checklists.Tree(tasks.Where(k => k.ServiceTypeId == t.Id))))],
                 [.. (await db.Stations.OrderBy(s => s.Order).ToListAsync()).Select(s => new StationView(s.Id, s.Name, s.Kind, s.Order, s.Colour))]));
         });
 
@@ -50,8 +48,8 @@ public static class ChecklistEndpoints
         edit.MapPost("/tasks/reorder", async (ReorderRequest request, DeskDbContext db, Changes changes) =>
         {
             List<ChecklistTask> tasks = await db.ChecklistTasks.Where(t => request.Ids.Contains(t.Id)).ToListAsync();
-            if (tasks.Count != request.Ids.Count || tasks.Select(t => (t.StationId, t.Phase, t.ServiceTypeId, t.ServiceId)).Distinct().Count() != 1)
-                return Results.Json(new Problem("Reorder one station's tasks, for one phase, at a time."), statusCode: StatusCodes.Status400BadRequest);
+            if (tasks.Count != request.Ids.Count || tasks.Select(t => (t.StationId, t.Phase, t.ServiceTypeId, t.ServiceId, t.ParentId)).Distinct().Count() != 1)
+                return Results.Json(new Problem("Reorder one station's tasks, for one phase, at a time (or one task's sub-tasks)."), statusCode: StatusCodes.Status400BadRequest);
             for (int i = 0; i < request.Ids.Count; i++)
                 tasks.Single(t => t.Id == request.Ids[i]).Order = i + 1;
             await db.SaveChangesAsync();
@@ -66,7 +64,7 @@ public static class ChecklistEndpoints
             List<Checklists.ServiceRef> services = current is null ? [] : [current];
             services.AddRange(cache.Roster.Where(r => r.Id != current?.Id).Select(r => new Checklists.ServiceRef(r.Id, r.Name, r.Start, r.Type)));
             List<string> ids = [.. services.Select(s => s.Id)];
-            Dictionary<string, int> extras = await db.ChecklistTasks.Where(t => t.ServiceId != null && ids.Contains(t.ServiceId))
+            Dictionary<string, int> extras = await db.ChecklistTasks.Where(t => t.ServiceId != null && t.ParentId == null && ids.Contains(t.ServiceId))
                 .GroupBy(t => t.ServiceId!).ToDictionaryAsync(g => g.Key, g => g.Count());
             Dictionary<string, int> skipped = await db.ChecklistSkips.Where(k => ids.Contains(k.ServiceId))
                 .GroupBy(k => k.ServiceId).ToDictionaryAsync(g => g.Key, g => g.Count());
@@ -104,16 +102,6 @@ public static class ChecklistEndpoints
             if (Checklists.Find(cache, request.ServiceId) is not { } service || await Checklists.TaskOnAsync(db, service, request.TaskId) is not { } task)
                 return Results.Json(new Problem("That task isn't on this service's checklist any more."), statusCode: StatusCodes.Status404NotFound);
             await Checklists.TickAsync(db, service.Id, task, request.Done, Checklists.Who(http.User), director: true);
-            changes.Signal();
-            return Results.Ok();
-        });
-
-        direct.MapPost("/step", async (StepTickRequest request, HttpContext http, RunSheetCache cache, DeskDbContext db, Changes changes) =>
-        {
-            if (Checklists.Find(cache, request.ServiceId) is not { } service || await Checklists.TaskOnAsync(db, service, request.TaskId) is not { } task)
-                return Results.Json(new Problem("That task isn't on this service's checklist any more."), statusCode: StatusCodes.Status404NotFound);
-            if (await Checklists.TickStepAsync(db, service.Id, task, request.StepId, request.Done, Checklists.Who(http.User), director: true) is { } problem)
-                return Results.Json(new Problem(problem), statusCode: StatusCodes.Status404NotFound);
             changes.Signal();
             return Results.Ok();
         });

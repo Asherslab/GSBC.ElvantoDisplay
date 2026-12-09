@@ -66,88 +66,18 @@
                             @for (int i = 0; i < list.Count; i++)
                             {
                                 TaskView task = list[i];
-                                int at = i;
-                                @if (_editing == task.Id)
+                                @TaskRow(task, list, i, st.Id)
+                                List<TaskView> subs = [.. task.Subtasks ?? []];
+                                @for (int k = 0; k < subs.Count; k++)
+                                {
+                                    @TaskRow(subs[k], subs, k, st.Id)
+                                }
+                                @if (_parent == task.Id && _editing is null)
                                 {
                                     @Editor(st.Id)
-                                    continue;
                                 }
-                                <div class="row task-row @(task.Skipped ? "dim" : "")">
-                                    <div>
-                                        <div class="title">@task.Title</div>
-                                        @if (task.Hint is { } hint)
-                                        {
-                                            <div class="detail">@hint</div>
-                                        }
-                                        @if (task.Steps is { Count: > 0 } steps)
-                                        {
-                                            <ol class="task-steps">
-                                                @foreach (StepView step in steps)
-                                                {
-                                                    <li>@step.Title</li>
-                                                }
-                                            </ol>
-                                        }
-                                        @if (task.GuidePageId is { } pageId)
-                                        {
-                                            @if (_wiki?.FirstOrDefault(p => p.Id == pageId) is { } wp)
-                                            {
-                                                <div class="detail">Guide: <a href="wiki/@wp.Slug">@wp.Title</a>@(wp.DeskLink ? "" : " (not open to the desk: the screens show no code)")</div>
-                                            }
-                                            else
-                                            {
-                                                <div class="detail">Guide: a wiki page</div>
-                                            }
-                                        }
-                                        else if (task.Guide is { } guide)
-                                        {
-                                            <div class="detail">Guide: <a href="@guide" target="_blank" rel="noopener">@guide</a></div>
-                                        }
-                                    </div>
-                                    <span class="tags">
-                                        @if (task.DueMinutes is { } due)
-                                        {
-                                            <span class="tag">@DueText(due)</span>
-                                        }
-                                        @if (task.NeedsCheck)
-                                        {
-                                            <span class="tag bone">Director checks</span>
-                                        }
-                                        @if (task.Extra && _service is not null)
-                                        {
-                                            <span class="tag amber">This service</span>
-                                        }
-                                        @if (task.Skipped)
-                                        {
-                                            <span class="tag">Off this time</span>
-                                        }
-                                    </span>
-                                    @if (CanEdit)
-                                    {
-                                        <span class="actions">
-                                            @if (_service is not null && !task.Extra)
-                                            {
-                                                <button class="btn quiet" @onclick="() => SkipAsync(task, !task.Skipped)" disabled="@_busy">@(task.Skipped ? "Turn on" : "Turn off")</button>
-                                            }
-                                            else
-                                            {
-                                                <button class="btn quiet" aria-label="Move @task.Title up" @onclick="() => MoveAsync(list, at, -1)" disabled="@(_busy || at == 0)">↑</button>
-                                                <button class="btn quiet" aria-label="Move @task.Title down" @onclick="() => MoveAsync(list, at, 1)" disabled="@(_busy || at == list.Count - 1)">↓</button>
-                                                <button class="btn quiet" @onclick="() => Edit(task)">Edit</button>
-                                                @if (_removing == task.Id)
-                                                {
-                                                    <button class="btn danger" @onclick="() => RemoveAsync(task)" disabled="@_busy">Remove</button>
-                                                }
-                                                else
-                                                {
-                                                    <button class="btn quiet" @onclick="() => _removing = task.Id">Remove</button>
-                                                }
-                                            }
-                                        </span>
-                                    }
-                                </div>
                             }
-                            @if (_adding == (st.Id, phase) && _editing is null)
+                            @if (_adding == (st.Id, phase) && _editing is null && _parent is null)
                             {
                                 @Editor(st.Id)
                             }
@@ -213,7 +143,8 @@
 
     (Guid Station, string Phase)? _adding;
     Guid? _editing, _removing;
-    string? _title, _hint, _guide, _steps;
+    Guid? _parent;          // the task a sub-task is being added to, or the one being edited is under
+    string? _title, _hint, _guide;
     string _guideChoice = "";  // "": none; "url": the web address in _guide; else a wiki page's id
     List<WikiPageSummary>? _wiki;
     int? _dueBefore;
@@ -290,13 +221,21 @@
         _phase = phase;
     }
 
+    void AddSub(TaskView parent)
+    {
+        Close();
+        _parent = parent.Id;
+        _station = parent.StationId;
+        _phase = parent.Phase;
+    }
+
     void Edit(TaskView task)
     {
         Close();
         _editing = task.Id;
+        _parent = task.ParentId;
         _adding = (task.StationId, task.Phase);
         (_station, _phase, _title, _hint, _guide, _needsCheck) = (task.StationId, task.Phase, task.Title, task.Hint, task.Guide, task.NeedsCheck);
-        _steps = task.Steps is { Count: > 0 } steps ? string.Join('\n', steps.Select(x => x.Title)) : null;
         _dueBefore = task.DueMinutes is { } m ? -m : null;
         _guideChoice = task.GuidePageId?.ToString() ?? (task.Guide is null ? "" : "url");
     }
@@ -304,8 +243,8 @@
     void Close()
     {
         _adding = null;
-        _editing = _removing = null;
-        _title = _hint = _guide = _steps = null;
+        _editing = _removing = _parent = null;
+        _title = _hint = _guide = null;
         _guideChoice = "";
         _dueBefore = null;
         _needsCheck = false;
@@ -315,12 +254,12 @@
     {
         _busy = true;
         _problem = null;
+        bool newSub = _editing is null && _parent is not null;
         TaskRequest request = new(_editing,
-            _editing is null && _service is null ? _type?.Id : null,
-            _editing is null && _service is not null ? _service.ServiceId : null,
+            _editing is null && !newSub && _service is null ? _type?.Id : null,
+            _editing is null && !newSub && _service is not null ? _service.ServiceId : null,
             _station, _phase, _title ?? "", _hint, _guideChoice == "url" ? _guide : null, _phase == TaskPhases.Before && _dueBefore is { } d ? -d : null, _needsCheck,
-            Guid.TryParse(_guideChoice, out Guid page) ? page : null,
-            [.. (_steps ?? "").Split('\n').Select(x => x.Trim()).Where(x => x.Length > 0)]);
+            Guid.TryParse(_guideChoice, out Guid page) ? page : null, newSub ? _parent : null);
         Result<TaskView> r = await Api.PostAsync<TaskView>("api/checklists/tasks", request);
         _busy = false;
         if (!r.Ok)
@@ -365,21 +304,112 @@
 
     async Task RefreshUpcomingAsync() => _upcoming = (await Api.GetAsync<List<UpcomingServiceView>>("api/checklists/services")).Value ?? _upcoming;
 
+    // A task's row, or a sub-task's (indented, under its task): its details, tags and what can be done with it.
+    RenderFragment TaskRow(TaskView task, List<TaskView> list, int at, Guid station) => __builder =>
+    {
+        bool sub = task.ParentId is not null;
+        if (_editing == task.Id)
+        {
+            @Editor(station)
+            return;
+        }
+        <div class="row task-row @(sub ? "sub" : "") @(task.Skipped ? "dim" : "")">
+            <div>
+                <div class="title">@task.Title</div>
+                @if (task.Hint is { } hint)
+                {
+                    <div class="detail">@hint</div>
+                }
+                @if (task.GuidePageId is { } pageId)
+                {
+                    @if (_wiki?.FirstOrDefault(p => p.Id == pageId) is { } wp)
+                    {
+                        <div class="detail">Guide: <a href="wiki/@wp.Slug">@wp.Title</a>@(wp.DeskLink ? "" : " (not open to the desk: the screens show no code)")</div>
+                    }
+                    else
+                    {
+                        <div class="detail">Guide: a wiki page</div>
+                    }
+                }
+                else if (task.Guide is { } guide)
+                {
+                    <div class="detail">Guide: <a href="@guide" target="_blank" rel="noopener">@guide</a></div>
+                }
+                @if (!sub && task.Subtasks is { Count: > 0 } subs)
+                {
+                    <div class="detail">@subs.Count sub-tasks: done when they all are</div>
+                }
+            </div>
+            <span class="tags">
+                @if (task.DueMinutes is { } due)
+                {
+                    <span class="tag">@DueText(due)</span>
+                }
+                @if (task.NeedsCheck)
+                {
+                    <span class="tag bone">Director checks</span>
+                }
+                @if (task.Extra && _service is not null && !sub)
+                {
+                    <span class="tag amber">This service</span>
+                }
+                @if (task.Skipped)
+                {
+                    <span class="tag">Off this time</span>
+                }
+            </span>
+            @if (CanEdit)
+            {
+                <span class="actions">
+                    @if (_service is not null && !task.Extra)
+                    {
+                        <button class="btn quiet" @onclick="() => SkipAsync(task, !task.Skipped)" disabled="@_busy">@(task.Skipped ? "Turn on" : "Turn off")</button>
+                    }
+                    else
+                    {
+                        <button class="btn quiet" aria-label="Move @task.Title up" @onclick="() => MoveAsync(list, at, -1)" disabled="@(_busy || at == 0)">↑</button>
+                        <button class="btn quiet" aria-label="Move @task.Title down" @onclick="() => MoveAsync(list, at, 1)" disabled="@(_busy || at == list.Count - 1)">↓</button>
+                        @if (!sub)
+                        {
+                            <button class="btn quiet" @onclick="() => AddSub(task)" title="A task of its own, ticked on its own; this one is done when they all are">Add a sub-task</button>
+                        }
+                        <button class="btn quiet" @onclick="() => Edit(task)">Edit</button>
+                        @if (_removing == task.Id)
+                        {
+                            <button class="btn danger" @onclick="() => RemoveAsync(task)" disabled="@_busy">@(task.Subtasks is { Count: > 0 } ? "Remove, with its sub-tasks" : "Remove")</button>
+                        }
+                        else
+                        {
+                            <button class="btn quiet" @onclick="() => _removing = task.Id">Remove</button>
+                        }
+                    }
+                </span>
+            }
+        </div>
+    };
+
     RenderFragment Editor(Guid station) => __builder =>
     {
-        <div class="row task-edit">
+        <div class="row task-edit @(_parent is not null ? "sub" : "")">
+            @if (_parent is not null)
+            {
+                <p class="span-all edit-note">A sub-task: ticked on its own, at its task's station and time of the service. The task is done once every sub-task is.</p>
+            }
             <div class="field span-2">
                 <label for="task-title">Title</label>
                 <input id="task-title" @bind="_title" @bind:event="oninput" maxlength="40" placeholder="Mics on charge" />
                 <span class="hint">@((_title ?? "").Length) of 40: one row on the screen. Plain letters only.</span>
             </div>
-            <div class="field">
-                <label for="task-phase">When</label>
-                <select id="task-phase" @bind="_phase">
-                    <option value="@TaskPhases.Before">Before the service</option>
-                    <option value="@TaskPhases.After">After the service</option>
-                </select>
-            </div>
+            @if (_parent is null)
+            {
+                <div class="field">
+                    <label for="task-phase">When</label>
+                    <select id="task-phase" @bind="_phase">
+                        <option value="@TaskPhases.Before">Before the service</option>
+                        <option value="@TaskPhases.After">After the service</option>
+                    </select>
+                </div>
+            }
             @if (_phase == TaskPhases.Before)
             {
                 <div class="field">
@@ -390,12 +420,6 @@
             <div class="field span-all">
                 <label for="task-hint">Hint</label>
                 <textarea id="task-hint" rows="3" @bind="_hint" @bind:event="oninput" maxlength="600" placeholder="What to do, step by step. Shown when the task is tapped."></textarea>
-            </div>
-            <div class="field span-all">
-                <label for="task-steps">Steps <span class="muted">(optional, one per line)</span></label>
-                <textarea id="task-steps" rows="@Math.Clamp((_steps ?? "").Count(c => c == '\n') + 2, 3, 12)" @bind="_steps" @bind:event="oninput"
-                          placeholder="Check the sermon graphic&#10;Print the sermon notes from the email&#10;Enter the scripture verses"></textarea>
-                <span class="hint">Each is ticked on its own, on the screen and on Live; ticking the last one ticks the task. Up to 20, 60 characters each.</span>
             </div>
             <div class="field span-2">
                 <label for="task-guide">Guide</label>
@@ -413,7 +437,7 @@
                 }
                 <span class="hint">Opened on a phone from the screen's QR code. A wiki page is listed once it's marked "may be opened from the desk".</span>
             </div>
-            @if (_editing is not null)
+            @if (_editing is not null && _parent is null)
             {
                 <div class="field">
                     <label for="task-station">Station</label>

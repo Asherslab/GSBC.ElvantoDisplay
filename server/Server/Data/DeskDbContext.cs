@@ -300,6 +300,12 @@ public sealed class ChecklistTask
     public bool NeedsCheck { get; set; }
 
     public DateTimeOffset CreatedAt { get; set; }
+
+    /// <summary>
+    /// A sub-task's task ("Check the sermon graphic" under "Set up sermon slides"): one level only. A sub-task is in its
+    /// parent's template or service, at its station and phase; the parent is done when every sub-task is. Removed with it.
+    /// </summary>
+    public Guid? ParentId { get; set; }
 }
 
 /// <summary>A wiki page: Markdown, by its address (<c>/wiki/{Slug}</c>).</summary>
@@ -376,36 +382,6 @@ public sealed class SigningKey
     public string Name { get; set; } = "";
 
     public byte[] Key { get; set; } = [];
-}
-
-/// <summary>
-/// A step of a task ("Check the sermon graphic", under "Set up sermon slides"): ticked on its own, and the task is done
-/// when every step is. Removed with its task.
-/// </summary>
-public sealed class ChecklistStep
-{
-    public Guid Id { get; set; }
-
-    public Guid TaskId { get; set; }
-
-    public int Order { get; set; }
-
-    /// <summary>ASCII, as the task's title: the screens' fonts.</summary>
-    public string Title { get; set; } = "";
-}
-
-/// <summary>A step done at one service. Not done: no row.</summary>
-public sealed class StepTick
-{
-    public string ServiceId { get; set; } = "";
-
-    public Guid StepId { get; set; }
-
-    public Guid TaskId { get; set; }
-
-    public DateTimeOffset DoneAt { get; set; }
-
-    public string DoneBy { get; set; } = "";
 }
 
 /// <summary>A template task turned off for one service.</summary>
@@ -753,8 +729,6 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
     public DbSet<ChecklistTask> ChecklistTasks => Set<ChecklistTask>();
     public DbSet<ChecklistSkip> ChecklistSkips => Set<ChecklistSkip>();
     public DbSet<TaskTick> TaskTicks => Set<TaskTick>();
-    public DbSet<ChecklistStep> ChecklistSteps => Set<ChecklistStep>();
-    public DbSet<StepTick> StepTicks => Set<StepTick>();
     public DbSet<WikiPage> WikiPages => Set<WikiPage>();
     public DbSet<WikiRevision> WikiRevisions => Set<WikiRevision>();
     public DbSet<WikiFile> WikiFiles => Set<WikiFile>();
@@ -841,6 +815,7 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
             e.HasIndex(t => t.ServiceTypeId);
             e.HasIndex(t => t.ServiceId);
             e.HasOne<WikiPage>().WithMany().HasForeignKey(t => t.GuidePageId).OnDelete(DeleteBehavior.SetNull);
+            e.HasOne<ChecklistTask>().WithMany().HasForeignKey(t => t.ParentId).OnDelete(DeleteBehavior.Cascade);
         });
         builder.Entity<WikiPage>(e =>
         {
@@ -875,18 +850,6 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
         {
             e.ToTable("TaskTicks");
             e.HasKey(t => new { t.ServiceId, t.TaskId });
-        });
-        builder.Entity<ChecklistStep>(e =>
-        {
-            e.ToTable("ChecklistSteps");
-            e.HasIndex(s => s.TaskId);
-            e.HasOne<ChecklistTask>().WithMany().HasForeignKey(s => s.TaskId).OnDelete(DeleteBehavior.Cascade);
-        });
-        builder.Entity<StepTick>(e =>
-        {
-            e.ToTable("StepTicks");
-            e.HasKey(t => new { t.ServiceId, t.StepId });
-            e.HasIndex(t => new { t.ServiceId, t.TaskId });
         });
         builder.Entity<OAuthGrant>(e =>
         {
