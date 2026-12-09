@@ -55,6 +55,15 @@ public sealed class RosterPlan
     readonly Dictionary<string, List<On>> _byPerson = [];
     readonly Dictionary<string, string> _colours;
     readonly List<string> _stationOrder;
+    /// <summary>Each person's rules, with the pair rules (With, NotWith) also under the other person, pointing back.</summary>
+    readonly Dictionary<string, List<Rule>> _personRules = [];
+    readonly List<RosterRule> _ruleRows;
+    readonly List<RosterLesson> _lessons;
+
+    sealed record Rule(string Kind, string Arg, string? ArgName, bool Hard);
+
+    /// <summary>What the planner weighs, learned from the lessons (<see cref="RosterWeights"/>).</summary>
+    public RosterWeights Weights { get; }
 
     public string Department { get; }
     public IReadOnlyList<Slot> Slots { get; }
@@ -69,8 +78,17 @@ public sealed class RosterPlan
     public bool SameDayCrews { get; }
 
     public RosterPlan(RosterData data, IReadOnlyList<(string Name, string Colour)> stations, IEnumerable<RosterPick> picks,
-        IEnumerable<RosterSkip> skips, IEnumerable<RosterAway> away, IEnumerable<RosterPerson> rules, DateTimeOffset now)
+        IEnumerable<RosterSkip> skips, IEnumerable<RosterAway> away, IEnumerable<RosterPerson> rules, DateTimeOffset now,
+        IEnumerable<RosterRule>? personRules = null, IEnumerable<RosterLesson>? lessons = null)
     {
+        _ruleRows = [.. personRules ?? []];
+        _lessons = [.. lessons ?? []];
+        foreach (RosterRule r in _ruleRows)
+        {
+            Mine(r.PersonId).Add(new Rule(r.Kind, r.Arg, r.ArgName, r.Hard));
+            if (r.Kind is RosterRuleKinds.With or RosterRuleKinds.NotWith)
+                Mine(r.Arg).Add(new Rule(r.Kind, r.PersonId, r.PersonName, r.Hard));
+        }
         _now = now;
         _today = Day(now);
         From = Day(data.From);
@@ -192,6 +210,7 @@ public sealed class RosterPlan
             }
         }
         SameDayCrews = later >= 10 && both * 2 >= later;
+        Weights = RosterWeights.Learn(SameDayCrews, _lessons.Select(l => (l.Why, (IReadOnlyDictionary<string, double>)Parse(l.Suggested), (IReadOnlyDictionary<string, double>)Parse(l.Chosen))));
 
         // Who is on each position: Elvanto's people, else the plan's.
         foreach (Slot slot in Slots.Where(s => !s.Skipped))
@@ -236,11 +255,11 @@ public sealed class RosterPlan
                 bool isCore = slot.Core.Contains(pos.Id);
                 RosterCell cell;
                 if (elvanto.Count > 0)
-                    cell = new RosterCell(column.Name, pos.Id, isCore, [.. elvanto.Select(a => new RosterName(a.PersonId, a.Name, RosterStates.Elvanto, Warn: past ? null : Warn(a.PersonId, slot.Date)))],
+                    cell = new RosterCell(column.Name, pos.Id, isCore, [.. elvanto.Select(a => new RosterName(a.PersonId, a.Name, RosterStates.Elvanto, Warn: past ? null : Warn(a.PersonId, slot, pos)))],
                         Planned: !past && pick is { PersonId.Length: > 0 } p && elvanto.All(a => a.PersonId != p.PersonId) ? p.PersonName : null);
                 else if (!past && !slot.Skipped && pick is { PersonId.Length: > 0 })
                     cell = new RosterCell(column.Name, pos.Id, isCore,
-                        [new RosterName(pick.PersonId, pick.PersonName, slot.Service is null ? RosterStates.Planned : RosterStates.ToEnter, pick.Auto, Warn(pick.PersonId, slot.Date))]);
+                        [new RosterName(pick.PersonId, pick.PersonName, slot.Service is null ? RosterStates.Planned : RosterStates.ToEnter, pick.Auto, Warn(pick.PersonId, slot, pos))]);
                 else
                     cell = new RosterCell(column.Name, pos.Id, isCore, [], Nobody: !past && pick is { PersonId.Length: 0 });
                 if (!past && !slot.Skipped && isCore && cell.People.Count == 0 && !cell.Nobody) gaps++;
@@ -266,11 +285,12 @@ public sealed class RosterPlan
                 on.Where(o => o.Slot.Date < _today).Select(o => (DateOnly?)o.Slot.Date).Max(),
                 on.Where(o => o.Slot.Date >= _today).Select(o => (DateOnly?)o.Slot.Date).Min(),
                 roles, rule?.MaxPerMonth, rule?.OnHold ?? false,
-                [.. _away.Where(a => a.PersonId == n.Key && a.To >= _today).OrderBy(a => a.From).Select(View)]);
+                [.. _away.Where(a => a.PersonId == n.Key && a.To >= _today).OrderBy(a => a.From).Select(View)],
+                [.. _ruleRows.Where(r => r.PersonId == n.Key).OrderBy(r => r.Hard ? 0 : 1).ThenBy(r => r.CreatedAt).Select(View)]);
         })];
 
         return new RosterMonthView($"{year:0000}-{month:00}", Department, fetched, null, columns, rows, people, ToEnter(), gaps,
-            ElvantoUntil, $"{From.Year:0000}-{From.Month:00}", SameDayCrews);
+            ElvantoUntil, $"{From.Year:0000}-{From.Month:00}", SameDayCrews, Teams, PositionNames);
     }
 
     /// <summary>Every coming service Elvanto has, with the planned people not yet on it there.</summary>
@@ -281,7 +301,7 @@ public sealed class RosterPlan
                 .Select(p => (p, Pick: _picks.GetValueOrDefault((s.Key, p.Id))))
                 .Where(x => x.Pick is { PersonId.Length: > 0 })
                 .Select(x => new RosterEntryLine($"{s.Team} {x.p.Name}", x.Pick!.PersonName, x.p.Department, x.p.Team, x.p.Name,
-                    x.Pick.PersonId, Warn(x.Pick.PersonId, s.Date)))]))
+                    x.Pick.PersonId, Warn(x.Pick.PersonId, s, x.p)))]))
             .Where(g => g.Lines.Count > 0)];
 
     // --- Handing the plan to Elvanto ----------------------------------------------------------------------------------------
@@ -306,7 +326,8 @@ public sealed class RosterPlan
         return new RosterHandoff(Brief(enter, conflicts, awaiting, fetched), enter, conflicts, awaiting, fetched);
     }
 
-    static readonly System.Globalization.CultureInfo Au = System.Globalization.CultureInfo.GetCultureInfo("en-AU");
+    // The server runs in invariant-globalization mode: English day and month names, and no "en-AU" culture to ask for.
+    static readonly System.Globalization.CultureInfo Au = System.Globalization.CultureInfo.InvariantCulture;
 
     static string When(DateTimeOffset t) => t.ToOffset(ElvantoClient.Local).ToString("dddd d MMMM yyyy, h:mm tt", Au).Replace("AM", "am").Replace("PM", "pm");
 
@@ -360,11 +381,12 @@ public sealed class RosterPlan
         return b.ToString();
     }
 
-    /// <summary>Why someone shouldn't be on a service that day: away, or on hold.</summary>
-    string? Warn(string personId, DateOnly date) =>
-        _away.FirstOrDefault(a => a.PersonId == personId && a.From <= date && date <= a.To) is { } away
+    /// <summary>Why someone shouldn't be on a cell: away, on hold, or a hard rule it breaks.</summary>
+    string? Warn(string personId, Slot slot, DeskPosition pos) =>
+        _away.FirstOrDefault(a => a.PersonId == personId && a.From <= slot.Date && slot.Date <= a.To) is { } away
             ? away.Note is { Length: > 0 } why ? $"Away: {why}" : "Away"
-            : _rules.GetValueOrDefault(personId)?.OnHold == true ? "On hold" : null;
+            : _rules.GetValueOrDefault(personId)?.OnHold == true ? "On hold"
+            : Breaks(personId, slot, pos, Others(personId, slot, pos), hard: true).FirstOrDefault();
 
     public static RosterAwayView View(RosterAway a) => new(a.Id, a.PersonId, a.PersonName, a.From, a.To, a.Note);
 
@@ -382,101 +404,323 @@ public sealed class RosterPlan
                 c.InTeam ? c.Cost.Notes : [$"Not in Elvanto's {slot.Team} {pos.Name} team", .. c.Cost.Notes], c.InTeam))];
 
     /// <summary>Why someone can't be on a cell, else what counts against them (lower is better) and the facts behind it.</summary>
-    (string? Blocked, List<string> Notes, double Score) Cost(string personId, Slot slot, DeskPosition pos)
+    (string? Blocked, List<string> Notes, double Score) Cost(string personId, Slot slot, DeskPosition pos) =>
+        Evaluate(personId, slot, pos) is var e ? (e.Blocked, e.Notes, e.Score) : default;
+
+    /// <summary>What the planner weighs for someone on a cell (for a lesson): each feature's value; empty if they can't be on it.</summary>
+    public Dictionary<string, double> Features(string personId, Slot slot, DeskPosition pos) =>
+        Evaluate(personId, slot, pos) is { Blocked: null } e ? e.Features : [];
+
+    sealed record Eval(string? Blocked, List<string> Notes, Dictionary<string, double> Features, double Score);
+
+    /// <summary>Someone's other turns: everything they're on but this cell.</summary>
+    List<On> Others(string personId, Slot slot, DeskPosition pos) =>
+        [.. _byPerson.GetValueOrDefault(personId, []).Where(o => !(o.Slot.Key == slot.Key && o.Position.Id == pos.Id))];
+
+    /// <summary>The rules (hard, or weighed) someone would break on a cell, in words.</summary>
+    IEnumerable<string> Breaks(string personId, Slot slot, DeskPosition pos, List<On> on, bool hard)
+    {
+        foreach (Rule r in _personRules.GetValueOrDefault(personId, []).Where(r => r.Hard == hard))
+        {
+            bool hit = r.Kind switch
+            {
+                RosterRuleKinds.AvoidPosition => Key(Base(pos.Name)) == Key(Base(r.Arg)),
+                RosterRuleKinds.AvoidTeam => Key(slot.Team) == Key(r.Arg),
+                RosterRuleKinds.AvoidWeek => int.TryParse(r.Arg, out int w) && WeekOfMonth(slot.Date) == w,
+                RosterRuleKinds.NotWith => _byPerson.GetValueOrDefault(r.Arg, []).Any(o => o.Slot.Date == slot.Date),
+                RosterRuleKinds.Gap => int.TryParse(r.Arg, out int g) && on.Any(o => o.Slot.Date != slot.Date && Math.Abs(o.Slot.Date.DayNumber - slot.Date.DayNumber) < g * 7),
+                _ => false,
+            };
+            if (hit)
+                yield return r.Kind == RosterRuleKinds.NotWith ? $"{(hard ? "Never" : "Rather not")} the same day as {r.ArgName} (on that day)" : Text(r.Kind, r.Arg, r.ArgName, r.Hard);
+        }
+    }
+
+    Eval Evaluate(string personId, Slot slot, DeskPosition pos)
     {
         List<string> notes = [];
+        Dictionary<string, double> f = [];
+        Eval No(string why) => new(why, notes, f, 0);
         RosterPerson? rule = _rules.GetValueOrDefault(personId);
         if (rule?.OnHold == true)
-            return ("On hold", notes, 0);
+            return No("On hold");
         if (_away.FirstOrDefault(a => a.PersonId == personId && a.From <= slot.Date && slot.Date <= a.To) is { } away)
-            return (away.Note is { Length: > 0 } why ? $"Away: {why}" : $"Away {Span(away)}", notes, 0);
-        List<On> on = [.. _byPerson.GetValueOrDefault(personId, []).Where(o => !(o.Slot.Key == slot.Key && o.Position.Id == pos.Id))];
+            return No(away.Note is { Length: > 0 } why ? $"Away: {why}" : $"Away {Span(away)}");
+        List<On> on = Others(personId, slot, pos);
         if (on.FirstOrDefault(o => o.Slot.Key == slot.Key) is { Position: { } other })
-            return ($"On {other.Name} at this service", notes, 0);
+            return No($"On {other.Name} at this service");
         // Turns: days on the desk (a Sunday crew's two services are one turn), else services.
         int Turns(IEnumerable<On> list) => SameDayCrews ? list.Select(o => o.Slot.Date).Distinct().Count() : list.Count();
         List<On> monthOn = [.. on.Where(o => o.Slot.Date.Year == slot.Date.Year && o.Slot.Date.Month == slot.Date.Month)];
         int days = monthOn.Select(o => o.Slot.Date).Distinct().Count();
         if (rule?.MaxPerMonth is { } most && days >= most && monthOn.All(o => o.Slot.Date != slot.Date))
-            return ($"On {days} {(days == 1 ? "day" : "days")} this month, their most", notes, 0);
+            return No($"On {days} {(days == 1 ? "day" : "days")} this month, their most");
+        if (Breaks(personId, slot, pos, on, hard: true).FirstOrDefault() is { } broken)
+            return No(broken);
         int month = Turns(monthOn.Where(o => o.Slot.Date != slot.Date));
+        List<Rule> mine = _personRules.GetValueOrDefault(personId, []);
 
-        double score = 0;
         if (on.FirstOrDefault(o => o.Slot.Date == slot.Date) is { Slot: { } same, Position: { } samePos })
         {
             notes.Add($"On {same.Name} that day{(samePos.Name == pos.Name ? $", {samePos.Name}" : "")}");
-            score += SameDayCrews ? (samePos.Name == pos.Name ? -40 : -25) : 60;
+            f["sameDay"] = 1;
+            if (samePos.Name == pos.Name) f["samePosition"] = 1;
         }
         if (on.Where(o => o.Slot.Date != slot.Date).MinBy(o => Math.Abs(o.Slot.Date.DayNumber - slot.Date.DayNumber)) is { Slot: { } near })
         {
             int gap = Math.Abs(near.Date.DayNumber - slot.Date.DayNumber);
             if (gap < 21)
                 notes.Add($"On {near.Date:d MMM}, {(gap == 7 ? "a week" : gap == 14 ? "two weeks" : $"{gap} days")} {(near.Date < slot.Date ? "before" : "after")}");
-            score += gap < 7 ? 30 : gap < 14 ? 12 : gap < 21 ? 4 : 0;
+            f["close"] = gap < 7 ? 1 : gap < 14 ? 0.4 : gap < 21 ? 0.13 : 0;
         }
         if (month > 0) notes.Add(month == 1 ? $"1 other {(SameDayCrews ? "day" : "service")} this month" : $"{month} other {(SameDayCrews ? "days" : "services")} this month");
-        score += month * 8;
-        score += Turns(on.Where(o => o.Slot.Date != slot.Date && Math.Abs(o.Slot.Date.DayNumber - slot.Date.DayNumber) <= 56)) * 6;
-        if (on.Where(o => o.Slot.Date < slot.Date).MaxBy(o => o.Slot.Start) is { } previous && previous.Position.Name == pos.Name)
-            score += 3;
+        f["month"] = month;
+        f["load"] = Turns(on.Where(o => o.Slot.Date != slot.Date && Math.Abs(o.Slot.Date.DayNumber - slot.Date.DayNumber) <= 56));
+
+        // Habit, from what they've done (Elvanto's history and the plan before today).
+        List<On> past = [.. on.Where(o => o.Slot.Date < _today)];
+        if (past.Count >= 3)
+        {
+            double posShare = past.Count(o => Key(Base(o.Position.Name)) == Key(Base(pos.Name))) / (double)past.Count;
+            double teamShare = past.Count(o => o.Slot.Team == slot.Team) / (double)past.Count;
+            f["unusual"] = 1 - posShare;
+            f["otherTeam"] = 1 - teamShare;
+            if (posShare >= 0.5) notes.Add($"Usually {Base(pos.Name)}");
+        }
+        else
+        {
+            f["unusual"] = 0.5;
+            f["otherTeam"] = 0.5;
+        }
+
+        // The weighed rules.
+        List<string> prefPos = [.. mine.Where(r => r.Kind == RosterRuleKinds.PreferPosition).Select(r => Key(Base(r.Arg)))];
+        List<string> prefTeam = [.. mine.Where(r => r.Kind == RosterRuleKinds.PreferTeam).Select(r => Key(r.Arg))];
+        double notPreferred = 0;
+        if (prefPos.Count > 0)
+        {
+            if (prefPos.Contains(Key(Base(pos.Name)))) notes.Add($"Prefers {Base(pos.Name)}");
+            else notPreferred++;
+        }
+        if (prefTeam.Count > 0)
+        {
+            if (prefTeam.Contains(Key(slot.Team))) notes.Add($"Prefers {slot.Team}");
+            else notPreferred++;
+        }
+        if (notPreferred > 0)
+        {
+            notes.Add("Not what they prefer");
+            f["notPreferred"] = notPreferred;
+        }
+        List<string> avoid = [.. Breaks(personId, slot, pos, on, hard: false)];
+        notes.AddRange(avoid);
+        if (avoid.Count > 0) f["avoid"] = avoid.Count;
+        List<string> with = [.. mine.Where(r => r.Kind == RosterRuleKinds.With && _byPerson.GetValueOrDefault(r.Arg, []).Any(o => o.Slot.Date == slot.Date))
+            .Select(r => r.ArgName ?? "").Distinct()];
+        if (with.Count > 0)
+        {
+            notes.Add($"Serves with {string.Join(", ", with)}, on that day");
+            f["with"] = -with.Count;
+        }
+        if (mine.FirstOrDefault(r => r.Kind == RosterRuleKinds.PerMonth) is { } per && int.TryParse(per.Arg, out int n))
+        {
+            int turns = month + (monthOn.Any(o => o.Slot.Date == slot.Date) && SameDayCrews ? 0 : 1);
+            f["target"] = turns > n ? turns - n : turns < n ? -0.5 : 0;
+            notes.Add($"About {n} a month");
+        }
+
         if (on.Count == 0) notes.Add("Nothing else near");
         // Stable, per service and person: ties don't always go the same way, nor by name.
-        score += Hash(personId + slot.Key) / 4.0;
-        return (null, notes, score);
+        double score = Weights.Score(f) + Hash(personId + slot.Key) / 4.0;
+        return new Eval(null, notes, f, score);
     }
 
     // --- Auto-fill ------------------------------------------------------------------------------------------------------------
 
     /// <summary>
-    /// Fills the coming services' core positions in a month that have no one in Elvanto and no choice made by a person;
-    /// with <paramref name="redo"/>, its earlier auto-fill choices are made again too. Returns the picks to save (Auto) and
-    /// the cells whose auto pick should go, and how many cells it couldn't fill.
+    /// Fills the coming services' core positions, a month at a time from <paramref name="year"/>/<paramref name="month"/> for
+    /// <paramref name="months"/> months, where Elvanto has no one and no person has chosen; with <paramref name="redo"/>, its
+    /// earlier auto-fill choices are made again too, and without, only those that now break something (an away day, a
+    /// hard rule). Returns the picks to save (Auto), the cells whose auto pick should go, and how many it couldn't fill.
     /// </summary>
-    public (List<RosterPick> Save, List<(string Slot, string Position)> Remove, int Left) Fill(int year, int month, bool redo, string by)
+    public (List<RosterPick> Save, List<(string Slot, string Position)> Remove, int Left) Fill(int year, int month, bool redo, string by, int months = 1)
     {
-        DateOnly first = new(year, month, 1), last = first.AddMonths(1).AddDays(-1);
+        List<RosterPick> save = [];
+        List<(string, string)> remove = [];
+        int left = 0;
+        DateOnly first = new(year, month, 1);
+        for (int m = 0; m < Math.Clamp(months, 1, 6); m++)
+        {
+            var (s, r, l) = FillMonth(first.AddMonths(m), redo, by);
+            save.AddRange(s);
+            remove.AddRange(r);
+            left += l;
+        }
+        return (save, remove, left);
+    }
+
+    const double Empty = 1000, Broken = 1_000_000;
+
+    /// <summary>
+    /// A month, as a whole: a first fill, hardest position first, then a search that moves one person to another cell's
+    /// person, or swaps two (same day, or same position), wherever that lowers the month's total cost, until nothing does.
+    /// Only the cells it is filling move; Elvanto's and a person's choices stay as they are and count as they are.
+    /// </summary>
+    (List<RosterPick>, List<(string, string)>, int) FillMonth(DateOnly first, bool redo, string by)
+    {
+        DateOnly last = first.AddMonths(1).AddDays(-1);
         List<(Slot Slot, DeskPosition Pos)> targets = [];
         foreach (Slot slot in Slots.Where(s => s.Date >= first && s.Date <= last && !s.Skipped && s.Start > _now))
             foreach (DeskPosition pos in slot.Positions.Where(p => slot.Core.Contains(p.Id)))
             {
                 if (slot.Service?.People.Any(a => a.PositionId == pos.Id) == true) continue;
                 RosterPick? pick = _picks.GetValueOrDefault((slot.Key, pos.Id));
-                if (pick is not null && (!pick.Auto || !redo)) continue;
-                if (pick is not null) Unassign(slot, pos, pick.PersonId);
+                if (pick is not null && !pick.Auto) continue;
+                if (pick is not null && !redo && pick.PersonId.Length > 0 && Evaluate(pick.PersonId, slot, pos).Blocked is null) continue;
+                if (pick is { PersonId.Length: > 0 }) Unassign(slot, pos, pick.PersonId);
                 targets.Add((slot, pos));
             }
+        if (targets.Count == 0) return ([], [], 0);
+
+        string?[] who = new string?[targets.Count];
+        List<ElvantoPerson>[] can = [.. targets.Select(t => _team.Values.Where(p => p.Positions.Any(x => x.Id == t.Pos.Id))
+            .OrderBy(p => p.Id, StringComparer.Ordinal).ToList())];
+        string Name(string id) => _team.GetValueOrDefault(id)?.Name ?? id;
+
+        // A first fill: service by service, the position with the fewest people who could do it first.
+        foreach (var group in Enumerable.Range(0, targets.Count).GroupBy(i => targets[i].Slot.Key))
+            foreach (int i in group.OrderBy(i => can[i].Count(p => Evaluate(p.Id, targets[i].Slot, targets[i].Pos).Blocked is null)))
+            {
+                var best = can[i].Select(p => (p.Id, E: Evaluate(p.Id, targets[i].Slot, targets[i].Pos)))
+                    .Where(c => c.E.Blocked is null).OrderBy(c => c.E.Score).ThenBy(c => c.Id, StringComparer.Ordinal).FirstOrDefault();
+                if (best.Id is null) continue;
+                who[i] = best.Id;
+                Assign(targets[i].Slot, targets[i].Pos, best.Id, Name(best.Id));
+            }
+
+        // The search. A move changes the costs of the people it moves and of those with a rule pairing them.
+        double CostOf(int i) => who[i] is { } id ? (Evaluate(id, targets[i].Slot, targets[i].Pos) is { Blocked: null } e ? e.Score : Broken) : Empty;
+        HashSet<string> Touched(params string?[] ids)
+        {
+            HashSet<string> set = [];
+            foreach (string id in ids.OfType<string>())
+            {
+                set.Add(id);
+                foreach (Rule r in _personRules.GetValueOrDefault(id, []).Where(r => r.Kind is RosterRuleKinds.With or RosterRuleKinds.NotWith))
+                    set.Add(r.Arg);
+            }
+            return set;
+        }
+        double Sum(HashSet<string> people) => Enumerable.Range(0, targets.Count).Where(i => who[i] is { } id && people.Contains(id)).Sum(CostOf);
+        void Set(int i, string? id)
+        {
+            if (who[i] is { } old) Unassign(targets[i].Slot, targets[i].Pos, old);
+            who[i] = id;
+            if (id is not null) Assign(targets[i].Slot, targets[i].Pos, id, Name(id));
+        }
+        List<(int, int)> pairs = [.. from a in Enumerable.Range(0, targets.Count)
+                                     from b in Enumerable.Range(a + 1, targets.Count - a - 1)
+                                     where targets[a].Slot.Date == targets[b].Slot.Date || Key(targets[a].Pos.Name) == Key(targets[b].Pos.Name)
+                                     select (a, b)];
+        for (int pass = 0; pass < 12; pass++)
+        {
+            bool better = false;
+            for (int i = 0; i < targets.Count; i++)
+                foreach (ElvantoPerson p in can[i])
+                {
+                    string? was = who[i];
+                    if (p.Id == was) continue;
+                    HashSet<string> touched = Touched(was, p.Id);
+                    double before = Sum(touched) + (was is null ? Empty : 0);
+                    Set(i, p.Id);
+                    if (CostOf(i) < Broken && Sum(touched) < before - 1e-6) { better = true; continue; }
+                    Set(i, was);
+                }
+            foreach ((int a, int b) in pairs)
+            {
+                if (who[a] is not { } x || who[b] is not { } y || x == y) continue;
+                if (!can[a].Any(p => p.Id == y) || !can[b].Any(p => p.Id == x)) continue;
+                HashSet<string> touched = Touched(x, y);
+                double before = Sum(touched);
+                Set(a, null); Set(b, null); Set(a, y); Set(b, x);
+                if (CostOf(a) < Broken && CostOf(b) < Broken && Sum(touched) < before - 1e-6) { better = true; continue; }
+                Set(a, null); Set(b, null); Set(a, x); Set(b, y);
+            }
+            if (!better) break;
+        }
 
         List<RosterPick> save = [];
         List<(string, string)> remove = [];
         int left = 0;
-        foreach (var group in targets.GroupBy(t => t.Slot))
+        for (int i = 0; i < targets.Count; i++)
         {
-            // The hardest position to fill first: the fewest people who could.
-            var order = group.OrderBy(t => _team.Values.Count(p => p.Positions.Any(x => x.Id == t.Pos.Id) && Cost(p.Id, t.Slot, t.Pos).Blocked is null)).ToList();
-            foreach ((Slot slot, DeskPosition pos) in order)
-            {
-                var best = _team.Values.Where(p => p.Positions.Any(x => x.Id == pos.Id))
-                    .Select(p => (Person: p, Cost: Cost(p.Id, slot, pos)))
-                    .Where(c => c.Cost.Blocked is null)
-                    .OrderBy(c => c.Cost.Score).ThenBy(c => c.Person.Id, StringComparer.Ordinal)
-                    .FirstOrDefault();
-                bool had = _picks.ContainsKey((slot.Key, pos.Id));
-                if (best.Person is null)
-                {
-                    left++;
-                    if (had) remove.Add((slot.Key, pos.Id));
-                    continue;
-                }
-                Assign(slot, pos, best.Person.Id, best.Person.Name);
+            (Slot slot, DeskPosition pos) = targets[i];
+            if (who[i] is { } id && CostOf(i) < Broken)
                 save.Add(new RosterPick
                 {
-                    Slot = slot.Key, PositionId = pos.Id, Date = slot.Date, PersonId = best.Person.Id, PersonName = best.Person.Name,
+                    Slot = slot.Key, PositionId = pos.Id, Date = slot.Date, PersonId = id, PersonName = Name(id),
                     Auto = true, UpdatedAt = _now, UpdatedBy = by,
                 });
+            else
+            {
+                left++;
+                if (_picks.ContainsKey((slot.Key, pos.Id))) remove.Add((slot.Key, pos.Id));
             }
         }
         return (save, remove, left);
     }
+
+    // --- Rules and learning ------------------------------------------------------------------------------------------------
+
+    List<Rule> Mine(string personId) => _personRules.TryGetValue(personId, out var list) ? list : _personRules[personId] = [];
+
+    static Dictionary<string, double> Parse(string json)
+    {
+        try { return System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, double>>(json) ?? []; }
+        catch (System.Text.Json.JsonException) { return []; }
+    }
+
+    /// <summary>The desk's teams (Elvanto's sub-departments) and its positions' names (trainees as their position), for rules.</summary>
+    public List<string> Teams => [.. _team.Values.SelectMany(p => p.Positions).Where(p => p.Department == Department).Select(p => p.Team)
+        .Concat(Slots.Select(s => s.Team)).Distinct().Order(StringComparer.OrdinalIgnoreCase)];
+
+    public List<string> PositionNames => [.. _team.Values.SelectMany(p => p.Positions).Where(p => p.Department == Department)
+        .Select(p => Base(p.Name)).DistinctBy(Key)
+        .OrderBy(n => _stationOrder.IndexOf(Key(n)) is var i and >= 0 ? i : 99).ThenBy(n => n, StringComparer.OrdinalIgnoreCase)];
+
+    /// <summary>The first Sunday of a month is week 1, the eighth is week 2: whatever the day.</summary>
+    public static int WeekOfMonth(DateOnly d) => (d.Day - 1) / 7 + 1;
+
+    static readonly string[] Ordinals = ["", "first", "second", "third", "fourth", "fifth"];
+
+    /// <summary>A rule in words: "Never Mixer", "Would rather not do Sunday PM", "Serves with Grace Holowaty".</summary>
+    public static string Text(string kind, string arg, string? argName, bool hard)
+    {
+        int.TryParse(arg, out int n);
+        return kind switch
+        {
+            RosterRuleKinds.AvoidPosition => hard ? $"Never {arg}" : $"Would rather not do {arg}",
+            RosterRuleKinds.PreferPosition => $"Prefers {arg}",
+            RosterRuleKinds.AvoidTeam => hard ? $"Never {arg}" : $"Would rather not do {arg}",
+            RosterRuleKinds.PreferTeam => $"Prefers {arg}",
+            RosterRuleKinds.NotWith => hard ? $"Never the same day as {argName}" : $"Rather not the same day as {argName}",
+            RosterRuleKinds.With => $"Serves with {argName}",
+            RosterRuleKinds.AvoidWeek => $"{(hard ? "Never" : "Rather not")} in the {(n is >= 1 and <= 5 ? Ordinals[n] : arg)} week of a month",
+            RosterRuleKinds.PerMonth => $"About {arg} a month",
+            RosterRuleKinds.Gap => hard ? $"At least {arg} weeks apart" : $"Rather {arg} weeks apart",
+            _ => kind,
+        };
+    }
+
+    public static RosterRuleView View(RosterRule r) =>
+        new(r.Id, r.PersonId, r.PersonName, r.Kind, r.Arg, r.ArgName, r.Hard, Text(r.Kind, r.Arg, r.ArgName, r.Hard), r.Note, r.Source);
+
+    /// <summary>How the planner weighs people now, and the lessons behind it, newest first.</summary>
+    public RosterLearningView Learning() => new(Weights.View(),
+        [.. _lessons.OrderByDescending(l => l.CreatedAt).Select(l => new RosterLessonView(l.Id, l.Date,
+            Find(l.Slot)?.Positions.FirstOrDefault(p => p.Id == l.PositionId) is { } pos ? $"{Find(l.Slot)!.Team} {pos.Name}" : l.PositionId,
+            l.FromName, l.ToName, l.Why, l.CreatedBy, l.CreatedAt))],
+        _ruleRows.Count);
 
     // --- Helpers --------------------------------------------------------------------------------------------------------------
 

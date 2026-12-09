@@ -92,8 +92,14 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
     }
 
     static RosterPlan Plan(RosterData data, IEnumerable<RosterPick>? picks = null, IEnumerable<RosterAway>? away = null, IEnumerable<RosterPerson>? rules = null,
-        IEnumerable<RosterSkip>? skips = null) =>
-        new(data, Stations, picks ?? [], skips ?? [], away ?? [], rules ?? [], DateTimeOffset.UtcNow);
+        IEnumerable<RosterSkip>? skips = null, IEnumerable<RosterRule>? personRules = null, IEnumerable<RosterLesson>? lessons = null) =>
+        new(data, Stations, picks ?? [], skips ?? [], away ?? [], rules ?? [], DateTimeOffset.UtcNow, personRules, lessons);
+
+    static RosterRule R(string person, string kind, string arg, bool hard = false, string? argName = null) => new()
+    {
+        Id = Guid.NewGuid(), PersonId = person, PersonName = Everyone.Single(e => e.Id == person).Name, Kind = kind, Arg = arg,
+        ArgName = argName, Hard = hard, CreatedAt = DateTimeOffset.UtcNow, CreatedBy = "t",
+    };
 
     static (int Year, int Month) NextMonth() => (Today.AddMonths(1).Year, Today.AddMonths(1).Month);
 
@@ -166,6 +172,79 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
 
         (List<RosterPick> spread, _, _) = apart.Fill(year, month, false, "Tester");
         Assert.True(spread.GroupBy(p => (p.Date, p.PersonId)).Count(g => g.Count() > 1) < spread.Count / 4);
+    }
+
+    [Fact]
+    public void Auto_fill_never_breaks_a_hard_rule_and_leans_to_the_weighed_ones()
+    {
+        RosterData data = Data(crews: false);
+        (int year, int month) = NextMonth();
+        List<RosterRule> rules =
+        [
+            R("ben", RosterRuleKinds.AvoidPosition, "Mixer", hard: true),
+            R("gus", RosterRuleKinds.AvoidTeam, "Sunday PM", hard: true),
+            R("ann", RosterRuleKinds.NotWith, "ben", hard: true, argName: "Ben Brown"),
+            R("dan", RosterRuleKinds.AvoidWeek, "1", hard: true),
+            R("fay", RosterRuleKinds.PreferPosition, "Director"),
+            R("ann", RosterRuleKinds.Gap, "2", hard: true),
+        ];
+        RosterPlan plan = Plan(data, personRules: rules);
+        (List<RosterPick> save, _, int left) = plan.Fill(year, month, redo: false, "Tester", months: 2);
+        Assert.True(save.Count > 0);
+        Assert.DoesNotContain(save, p => p.PersonId == "ben" && p.PositionId.EndsWith("/Mixer"));
+        Assert.DoesNotContain(save, p => p.PersonId == "gus" && p.PositionId.StartsWith("Sunday PM"));
+        Assert.DoesNotContain(save, p => p.PersonId == "dan" && RosterPlan.WeekOfMonth(p.Date) == 1);
+        HashSet<DateOnly> annDays = [.. save.Where(p => p.PersonId == "ann").Select(p => p.Date)];
+        Assert.DoesNotContain(save, p => p.PersonId == "ben" && annDays.Contains(p.Date));
+        List<DateOnly> annOrdered = [.. annDays.Order()];
+        Assert.All(annOrdered.Zip(annOrdered.Skip(1)), d => Assert.True(d.Second.DayNumber - d.First.DayNumber >= 14));
+        // Fay, a Mixer and a Director, mostly on Director.
+        Assert.True(save.Count(p => p.PersonId == "fay" && p.PositionId.EndsWith("/Director")) >= save.Count(p => p.PersonId == "fay" && p.PositionId.EndsWith("/Mixer")));
+        // Two months: both filled.
+        Assert.Equal(2, save.Select(p => (p.Date.Year, p.Date.Month)).Distinct().Count());
+    }
+
+    [Fact]
+    public void A_new_hard_rule_flags_a_planned_name_and_auto_fill_replaces_its_own()
+    {
+        RosterData data = Data(crews: false);
+        (int year, int month) = NextMonth();
+        RosterPlan.Slot slot = Plan(data).Slots.First(s => s.Date.Year == year && s.Date.Month == month && s.Team == "Sunday AM");
+        RosterPick auto = new() { Slot = slot.Key, PositionId = "Sunday AM/Mixer", Date = slot.Date, PersonId = "eve", PersonName = "Eve Evans", Auto = true };
+        RosterPlan plan = Plan(data, picks: [auto], personRules: [R("eve", RosterRuleKinds.AvoidTeam, "Sunday AM", hard: true)]);
+        RosterName name = plan.Month(year, month, DateTimeOffset.UtcNow).Rows.Single(r => r.Key == slot.Key).Cells.Single(c => c.Column == "Mixer").People.Single();
+        Assert.Equal("Never Sunday AM", name.Warn);
+        (List<RosterPick> save, _, _) = plan.Fill(year, month, redo: false, "Tester");
+        RosterPick replaced = save.Single(p => p.Slot == slot.Key && p.PositionId == "Sunday AM/Mixer");
+        Assert.NotEqual("eve", replaced.PersonId);
+    }
+
+    [Fact]
+    public void Lessons_nudge_the_weights_and_the_same_lesson_often_makes_the_planners_choice_win()
+    {
+        // Auto-fill chose someone with a turn a week before; the planner chose someone with nothing near, "spread it out".
+        Dictionary<string, double> suggested = new() { ["close"] = 0.0, ["load"] = 3, ["month"] = 1, ["unusual"] = 0 };
+        Dictionary<string, double> chosen = new() { ["close"] = 0.0, ["load"] = 2, ["month"] = 2, ["unusual"] = 0.5 };
+        RosterWeights none = RosterWeights.Learn(false, []);
+        Assert.Equal(none.Defaults["month"], none["month"]);
+        // Chosen costs more at first: 2*6+2*8+0.5*10 = 33 against 3*6+1*8 = 26.
+        Assert.True(none.Score(chosen) > none.Score(suggested));
+        // One lesson nudges: the gap narrows, but one answer doesn't overturn the defaults.
+        RosterWeights once = RosterWeights.Learn(false, [(RosterWhy.Spread, suggested, chosen)]);
+        Assert.True(once.Score(chosen) - once.Score(suggested) < none.Score(chosen) - none.Score(suggested));
+        Assert.All(RosterWeights.Features, f => Assert.True(Math.Abs(once[f.Name] - once.Defaults[f.Name]) <= 0.15 * Math.Max(Math.Abs(f.Apart), 5) + 1e-9));
+        Assert.Equal(none["unusual"], once["unusual"]);   // Spread teaches the spreading features only
+        Assert.Equal(1, once.Lessons);
+        // Said again and again, it learns: the planner's choice would win.
+        RosterWeights spread = RosterWeights.Learn(false, Enumerable.Repeat((RosterWhy.Spread, (IReadOnlyDictionary<string, double>)suggested, (IReadOnlyDictionary<string, double>)chosen), 6));
+        Assert.True(spread.Score(chosen) < spread.Score(suggested));
+        RosterWeights fit = RosterWeights.Learn(false, [(RosterWhy.Fit, suggested, chosen)]);
+        Assert.True(fit["unusual"] < none["unusual"]);
+        // Once and the reasons that became rules teach nothing.
+        Assert.Equal(0, RosterWeights.Learn(false, [(RosterWhy.Once, suggested, chosen), (RosterWhy.NotTeam, suggested, chosen)]).Lessons);
+        // A weight never changes sign nor goes past three times its default.
+        RosterWeights many = RosterWeights.Learn(false, Enumerable.Repeat((RosterWhy.Fit, (IReadOnlyDictionary<string, double>)suggested, (IReadOnlyDictionary<string, double>)chosen), 200));
+        Assert.All(RosterWeights.Features, f => Assert.InRange(many[f.Name], Math.Min(0, 3 * f.Apart), Math.Max(0, 3 * f.Apart)));
     }
 
     [Fact]
@@ -346,6 +425,55 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
         JsonElement json = await (await client.GetAsync("/roster", TestContext.Current.CancellationToken)).JsonAsync<JsonElement>();
         Assert.Equal<string?>(["#8b5cf6", "#1f9e6e", ""],
             json.GetProperty("services")[0].GetProperty("positions").EnumerateArray().Select(p => p.GetProperty("c").GetString()));
+    }
+
+    [Fact]
+    public async Task Replacing_an_auto_pick_asks_why_and_the_answer_becomes_a_rule_or_a_lesson()
+    {
+        desk.Roster.Data = Data(crews: false, weeksAhead: 0);
+        HttpClient planner = await SignedInAsync(Permissions.Roster);
+        HttpClient reader = await SignedInAsync();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        // The month after next: the other API tests plan next month, in the same database.
+        string m = $"{Today.AddMonths(2):yyyy-MM}";
+        (await planner.PostAsJsonAsync("/api/roster/fill", new RosterFillRequest(m, false), ct)).EnsureSuccessStatusCode();
+        RosterMonthView view = await (await reader.GetAsync($"/api/roster/month?m={m}", ct)).JsonAsync<RosterMonthView>();
+        RosterRow row = view.Rows.First(r => r.Team == "Sunday AM");
+        RosterName mixer = row.Cells.Single(c => c.Column == "Mixer").People.Single();
+        Assert.True(mixer.Auto);
+        string other = new[] { "ann", "ben", "eve", "fay" }.First(id => id != mixer.PersonId && row.Cells.All(c => c.People.All(p => p.PersonId != id)));
+
+        // "They'd rather not do mornings": a weighed rule for the one auto-fill chose.
+        RosterPickResult result = await (await planner.PostAsJsonAsync("/api/roster/pick",
+            new RosterPickRequest(row.Key, "Sunday AM/Mixer", other, RosterWhy.NotTeam), ct)).JsonAsync<RosterPickResult>();
+        Assert.Equal($"{mixer.Name}: Would rather not do Sunday AM", result.Learned);
+        view = await (await reader.GetAsync($"/api/roster/month?m={m}", ct)).JsonAsync<RosterMonthView>();
+        RosterRuleView rule = view.People.Single(p => p.PersonId == mixer.PersonId).Rules!.Single();
+        Assert.Equal((RosterRuleKinds.AvoidTeam, "Sunday AM", false, "swap"), (rule.Kind, rule.Arg, rule.Hard, rule.Source));
+
+        // "A better fit": a lesson, which the learning view shows.
+        RosterRow next = view.Rows.Where(r => r.Team == "Sunday AM").Skip(1).First();
+        RosterName director = next.Cells.Single(c => c.Column == "Director").People.Single();
+        string instead = new[] { "ann", "ben", "fay", "gus" }.First(id => id != director.PersonId && next.Cells.All(c => c.People.All(p => p.PersonId != id)));
+        (await planner.PostAsJsonAsync("/api/roster/pick", new RosterPickRequest(next.Key, "Sunday AM/Director", instead, RosterWhy.Fit), ct)).EnsureSuccessStatusCode();
+        RosterLearningView learning = await (await reader.GetAsync("/api/roster/learning", ct)).JsonAsync<RosterLearningView>();
+        Assert.Equal(2, learning.Lessons.Count);
+        Assert.Equal(RosterWhy.Fit, learning.Lessons[0].Why);
+        Assert.Equal("Sunday AM Director", learning.Lessons[0].Position);
+        Assert.Equal(1, learning.Rules);
+
+        // A rule by hand, checked; and removing it and a lesson.
+        Assert.Equal(HttpStatusCode.BadRequest, (await planner.PostAsJsonAsync("/api/roster/rule", new RosterRuleRequest("eve", RosterRuleKinds.AvoidPosition, "Organ", true), ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await reader.PostAsJsonAsync("/api/roster/rule", new RosterRuleRequest("eve", RosterRuleKinds.PerMonth, "2", false), ct)).StatusCode);
+        RosterRuleView perMonth = await (await planner.PostAsJsonAsync("/api/roster/rule", new RosterRuleRequest("eve", RosterRuleKinds.PerMonth, "2", true), ct)).JsonAsync<RosterRuleView>();
+        Assert.Equal(("About 2 a month", false), (perMonth.Text, perMonth.Hard));   // only ever weighed
+        RosterRuleView never = await (await planner.PostAsJsonAsync("/api/roster/rule", new RosterRuleRequest("eve", RosterRuleKinds.AvoidPosition, "mixer - trainee", true), ct)).JsonAsync<RosterRuleView>();
+        Assert.Equal("Never Mixer", never.Text);
+        (await planner.PostAsJsonAsync("/api/roster/rule/remove", new RosterRuleIdRequest(never.Id), ct)).EnsureSuccessStatusCode();
+        (await planner.PostAsJsonAsync("/api/roster/lesson/remove", new RosterLessonIdRequest(learning.Lessons[0].Id), ct)).EnsureSuccessStatusCode();
+        learning = await (await reader.GetAsync("/api/roster/learning", ct)).JsonAsync<RosterLearningView>();
+        Assert.Single(learning.Lessons);
+        Assert.Equal(2, learning.Rules);
     }
 
     [Fact]

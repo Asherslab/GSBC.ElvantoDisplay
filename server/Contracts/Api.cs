@@ -276,7 +276,81 @@ public sealed record RosterAwayView(Guid Id, string PersonId, string Name, DateO
 /// Elvanto, and the planner's limits (<c>MaxPerMonth</c>: days).
 /// </summary>
 public sealed record RosterPersonView(string PersonId, string Name, int ThisMonth, int Days, DateOnly? Last, DateOnly? Next,
-    IReadOnlyList<string> Positions, int? MaxPerMonth, bool OnHold, IReadOnlyList<RosterAwayView> Away);
+    IReadOnlyList<string> Positions, int? MaxPerMonth, bool OnHold, IReadOnlyList<RosterAwayView> Away,
+    IReadOnlyList<RosterRuleView>? Rules = null);
+
+/// <summary>
+/// The kinds of a planner's rule about someone. Arg, by kind: a position's name ("Mixer"), a team's ("Sunday PM"),
+/// another person's Elvanto id, a week of the month ("1" to "5": the first to fifth Sunday, or whatever day the
+/// service is), or a number. Hard rules are never broken; the rest are weighed.
+/// </summary>
+public static class RosterRuleKinds
+{
+    public const string AvoidPosition = "avoid-position";
+    public const string PreferPosition = "prefer-position";
+    public const string AvoidTeam = "avoid-team";
+    public const string PreferTeam = "prefer-team";
+    /// <summary>Not on the same day as another person.</summary>
+    public const string NotWith = "not-with";
+    /// <summary>On the same days as another person where it can be (a family, a lift).</summary>
+    public const string With = "with";
+    public const string AvoidWeek = "avoid-week";
+    /// <summary>About this many days (or services) a month.</summary>
+    public const string PerMonth = "per-month";
+    /// <summary>At least this many weeks between turns.</summary>
+    public const string Gap = "gap";
+
+    public static readonly string[] All = [AvoidPosition, PreferPosition, AvoidTeam, PreferTeam, NotWith, With, AvoidWeek, PerMonth, Gap];
+
+    /// <summary>Kinds that are only ever weighed, never hard.</summary>
+    public static readonly string[] SoftOnly = [PreferPosition, PreferTeam, With, PerMonth];
+}
+
+/// <summary>A rule, with what it says in words ("Never Mixer", "Would rather not do Sunday PM").</summary>
+public sealed record RosterRuleView(Guid Id, string PersonId, string Name, string Kind, string Arg, string? ArgName, bool Hard,
+    string Text, string? Note, string Source);
+
+public sealed record RosterRuleRequest(string PersonId, string Kind, string Arg, bool Hard, string? Note = null);
+
+public sealed record RosterRuleIdRequest(Guid Id);
+
+/// <summary>
+/// Why a planner replaced an auto-fill pick (the old person with the new): each becomes a rule, an away day, or a lesson
+/// for the planner's weights. <c>Other</c>: the other person, for NotWith and With.
+/// </summary>
+public static class RosterWhy
+{
+    /// <summary>The old person is away that day: recorded as away.</summary>
+    public const string Away = "away";
+    /// <summary>The old person doesn't do this position: a hard rule.</summary>
+    public const string NotPosition = "not-position";
+    /// <summary>The old person would rather not do this team's services: a weighed rule.</summary>
+    public const string NotTeam = "not-team";
+    /// <summary>The old person and Other shouldn't be on the same day: a weighed rule.</summary>
+    public const string NotWith = "not-with";
+    /// <summary>The new person likes this position: a weighed rule.</summary>
+    public const string Prefers = "prefers";
+    /// <summary>The new person serves with Other (a family): a weighed rule.</summary>
+    public const string With = "with";
+    /// <summary>Turns should be spread out more: a lesson for the weights.</summary>
+    public const string Spread = "spread";
+    /// <summary>The new person is just a better fit: a lesson for the weights.</summary>
+    public const string Fit = "fit";
+    /// <summary>Just this once: nothing to learn.</summary>
+    public const string Once = "once";
+
+    public static readonly string[] All = [Away, NotPosition, NotTeam, NotWith, Prefers, With, Spread, Fit, Once];
+}
+
+/// <summary>One thing the planner weighs, its starting weight and the weight it has learned from lessons.</summary>
+public sealed record RosterWeightView(string Name, string Label, double Default, double Learned);
+
+public sealed record RosterLessonView(Guid Id, DateOnly Date, string Position, string From, string To, string Why, string By, DateTimeOffset At);
+
+/// <summary>How the planner weighs people now: its weights, and the lessons they were learned from (newest first).</summary>
+public sealed record RosterLearningView(IReadOnlyList<RosterWeightView> Weights, IReadOnlyList<RosterLessonView> Lessons, int Rules);
+
+public sealed record RosterLessonIdRequest(Guid Id);
 
 /// <summary>
 /// A planned person to enter on a position in Elvanto. <c>Position</c>: "Sunday AM Mixer", to read; <c>Department</c>,
@@ -310,15 +384,21 @@ public sealed record RosterHandoff(string Text, IReadOnlyList<RosterEnterGroup> 
 /// </summary>
 public sealed record RosterMonthView(string Month, string Department, DateTimeOffset? Fetched, string? Problem,
     IReadOnlyList<RosterColumn> Columns, IReadOnlyList<RosterRow> Rows, IReadOnlyList<RosterPersonView> People,
-    IReadOnlyList<RosterEnterGroup> ToEnter, int Gaps, DateOnly? ElvantoUntil, string? EarliestMonth = null, bool SameDayCrews = false);
+    IReadOnlyList<RosterEnterGroup> ToEnter, int Gaps, DateOnly? ElvantoUntil, string? EarliestMonth = null, bool SameDayCrews = false,
+    IReadOnlyList<string>? Teams = null, IReadOnlyList<string>? PositionNames = null);
 
 /// <summary>Who could fill a cell, best first. <c>Blocked</c>: why they can't (away, on hold, already on this service).</summary>
 public sealed record RosterCandidate(string PersonId, string Name, string? Blocked, IReadOnlyList<string> Notes, bool InTeam);
 
 /// <summary>PersonId null: clear the cell (auto-fill may fill it); "": nobody, on purpose.</summary>
-public sealed record RosterPickRequest(string Key, string PositionId, string? PersonId);
+/// <summary>PersonId: null clears, "" is nobody on purpose. Why (RosterWhy) and Other: when it replaces an auto-fill pick.</summary>
+public sealed record RosterPickRequest(string Key, string PositionId, string? PersonId, string? Why = null, string? Other = null);
 
-public sealed record RosterFillRequest(string Month, bool Redo);
+/// <summary>What a pick's reason became, in words ("Rule: Ann would rather not do Sunday PM"), if anything.</summary>
+public sealed record RosterPickResult(string? Learned);
+
+/// <summary>Months: how many months from Month to fill (1 to 6).</summary>
+public sealed record RosterFillRequest(string Month, bool Redo, int Months = 1);
 
 public sealed record RosterFillResult(int Filled, int Left);
 

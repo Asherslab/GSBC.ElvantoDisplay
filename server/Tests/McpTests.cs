@@ -111,6 +111,15 @@ public sealed class McpTests(DeskFactory desk) : IClassFixture<DeskFactory>
         JsonElement ok = await CallAsync(planner, "record_away", away);
         Assert.False(ok.TryGetProperty("isError", out e) && e.GetBoolean(), ok.GetRawText());
         Assert.Contains("Eve Evans", ok.GetRawText());
+
+        // A rule in words, as Claude turns "Eve can't do mornings" into one; the other person by name.
+        desk.Roster.Data = desk.Roster.Data with { People = [.. desk.Roster.Data.People, new ElvantoPerson("p-fay", "Fay Ford", [mixer])] };
+        JsonElement rule = await CallAsync(planner, "save_roster_rule", new { name = "Eve Evans", kind = RosterRuleKinds.NotWith, arg = "fay ford", hard = true });
+        Assert.False(rule.TryGetProperty("isError", out e) && e.GetBoolean(), rule.GetRawText());
+        Assert.Contains("Never the same day as Fay Ford", rule.GetRawText());
+        Assert.True((await CallAsync(reader, "save_roster_rule", new { name = "Eve Evans", kind = RosterRuleKinds.PerMonth, arg = "2" })).GetProperty("isError").GetBoolean());
+        JsonElement rules = await CallAsync(reader, "roster_rules", new { name = "eve evans" });
+        Assert.Contains("Never the same day as Fay Ford", rules.GetRawText());
     }
 
     [Fact]

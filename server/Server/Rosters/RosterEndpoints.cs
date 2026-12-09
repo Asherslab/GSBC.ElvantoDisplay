@@ -68,6 +68,57 @@ public static class RosterEndpoints
             if (slot.Service?.People.Where(a => a.PositionId == pos.Id).Select(a => a.Name).ToList() is { Count: > 0 } there)
                 return Results.Json(new Problem($"Elvanto already has {string.Join(", ", there)} on it: change it in Elvanto."), statusCode: StatusCodes.Status409Conflict);
             RosterPick? pick = await db.RosterPicks.FirstOrDefaultAsync(p => p.Slot == r.Key && p.PositionId == r.PositionId, ct);
+            string who = Checklists.Checklists.Who(http.User);
+            string? learned = null;
+            // Replacing an auto-fill pick with someone else: why, as a rule, an away day or a lesson.
+            if (r.Why is { } why && pick is { Auto: true, PersonId.Length: > 0 } was && r.PersonId is { Length: > 0 } && r.PersonId != was.PersonId)
+            {
+                if (!RosterWhy.All.Contains(why))
+                    return Results.Json(new Problem("That isn't a reason the planner knows."), statusCode: StatusCodes.Status400BadRequest);
+                ElvantoPerson? other = r.Other is null ? null : data.People.FirstOrDefault(p => p.Id == r.Other);
+                if (why is RosterWhy.NotWith or RosterWhy.With && (other is null || other.Id == was.PersonId && why == RosterWhy.NotWith || other.Id == r.PersonId && why == RosterWhy.With))
+                    return Results.Json(new Problem("Who? Choose the other person."), statusCode: StatusCodes.Status400BadRequest);
+                string newName = data.People.FirstOrDefault(p => p.Id == r.PersonId)?.Name ?? r.PersonId;
+                RosterRule Rule(string personId, string personName, string kind, string arg, bool hard, string? argName = null) => new()
+                {
+                    Id = Guid.NewGuid(), PersonId = personId, PersonName = personName, Kind = kind, Arg = arg, ArgName = argName, Hard = hard,
+                    Source = "swap", CreatedAt = DateTimeOffset.UtcNow, CreatedBy = who,
+                };
+                RosterRule? rule = why switch
+                {
+                    RosterWhy.NotPosition => Rule(was.PersonId, was.PersonName, RosterRuleKinds.AvoidPosition, RosterPlan.Base(pos.Name), true),
+                    RosterWhy.NotTeam => Rule(was.PersonId, was.PersonName, RosterRuleKinds.AvoidTeam, slot.Team, false),
+                    RosterWhy.NotWith => Rule(was.PersonId, was.PersonName, RosterRuleKinds.NotWith, other!.Id, false, other.Name),
+                    RosterWhy.Prefers => Rule(r.PersonId, newName, RosterRuleKinds.PreferPosition, RosterPlan.Base(pos.Name), false),
+                    RosterWhy.With => Rule(r.PersonId, newName, RosterRuleKinds.With, other!.Id, false, other.Name),
+                    _ => null,
+                };
+                if (rule is not null)
+                {
+                    bool have = await db.RosterRules.AnyAsync(x => x.PersonId == rule.PersonId && x.Kind == rule.Kind && x.Arg == rule.Arg, ct);
+                    if (!have) db.RosterRules.Add(rule);
+                    learned = $"{rule.PersonName}: {RosterPlan.Text(rule.Kind, rule.Arg, rule.ArgName, rule.Hard)}";
+                }
+                if (why == RosterWhy.Away)
+                {
+                    db.RosterAways.Add(new RosterAway
+                    {
+                        Id = Guid.NewGuid(), PersonId = was.PersonId, PersonName = was.PersonName, From = slot.Date, To = slot.Date,
+                        CreatedAt = DateTimeOffset.UtcNow, CreatedBy = who,
+                    });
+                    learned = $"{was.PersonName}: away {slot.Date:d MMM}";
+                }
+                if (why is RosterWhy.Spread or RosterWhy.Fit)
+                    learned = why == RosterWhy.Spread ? "Learned: spread turns out more" : $"Learned: {newName} over {was.PersonName} here";
+                db.RosterLessons.Add(new RosterLesson
+                {
+                    Id = Guid.NewGuid(), Slot = slot.Key, PositionId = pos.Id, Date = slot.Date,
+                    FromId = was.PersonId, FromName = was.PersonName, ToId = r.PersonId, ToName = newName, Why = why,
+                    Suggested = System.Text.Json.JsonSerializer.Serialize(roster.Features(was.PersonId, slot, pos)),
+                    Chosen = System.Text.Json.JsonSerializer.Serialize(roster.Features(r.PersonId, slot, pos)),
+                    CreatedAt = DateTimeOffset.UtcNow, CreatedBy = who,
+                });
+            }
             if (r.PersonId is null)
             {
                 if (pick is not null) db.RosterPicks.Remove(pick);
@@ -85,9 +136,9 @@ public static class RosterEndpoints
             pick.PersonName = name;
             pick.Auto = false;
             pick.UpdatedAt = DateTimeOffset.UtcNow;
-            pick.UpdatedBy = Checklists.Checklists.Who(http.User);
+            pick.UpdatedBy = who;
             await db.SaveChangesAsync(ct);
-            return Results.Ok();
+            return Results.Ok(new RosterPickResult(learned));
         });
 
         plan.MapPost("/fill", async (RosterFillRequest r, HttpContext http, IRosterSource source, DeskDbContext db, CancellationToken ct) =>
@@ -96,7 +147,9 @@ public static class RosterEndpoints
                 return Results.Json(new Problem("Which month? Send it as 2027-01."), statusCode: StatusCodes.Status400BadRequest);
             (int year, int month) = ym;
             (RosterPlan roster, _) = await LoadAsync(source, db, false, ct);
-            (List<RosterPick> save, List<(string Slot, string Position)> remove, int left) = roster.Fill(year, month, r.Redo, Checklists.Checklists.Who(http.User));
+            if (r.Months is < 1 or > 6)
+                return Results.Json(new Problem("Fill one to six months at a time."), statusCode: StatusCodes.Status400BadRequest);
+            (List<RosterPick> save, List<(string Slot, string Position)> remove, int left) = roster.Fill(year, month, r.Redo, Checklists.Checklists.Who(http.User), r.Months);
             List<string> slots = [.. save.Select(p => p.Slot).Concat(remove.Select(x => x.Slot)).Distinct()];
             Dictionary<(string, string), RosterPick> existing = (await db.RosterPicks.Where(p => slots.Contains(p.Slot)).ToListAsync(ct))
                 .ToDictionary(p => (p.Slot, p.PositionId));
@@ -157,6 +210,32 @@ public static class RosterEndpoints
         plan.MapPost("/away/remove", async (RosterAwayIdRequest r, DeskDbContext db, CancellationToken ct) =>
             await db.RosterAways.Where(a => a.Id == r.Id).ExecuteDeleteAsync(ct) > 0 ? Results.Ok() : Results.NotFound());
 
+        plan.MapPost("/rule", async (RosterRuleRequest r, HttpContext http, IRosterSource source, DeskDbContext db, CancellationToken ct) =>
+        {
+            (RosterPlan roster, RosterData data) = await LoadAsync(source, db, false, ct);
+            (RosterRule? rule, string? problem) = MakeRule(r, roster, data, Checklists.Checklists.Who(http.User), "planner");
+            if (rule is null)
+                return Results.Json(new Problem(problem!), statusCode: StatusCodes.Status400BadRequest);
+            // One of a kind per person and arg: saying it again changes how hard it is.
+            RosterRule? same = await db.RosterRules.FirstOrDefaultAsync(x => x.PersonId == rule.PersonId && x.Kind == rule.Kind && x.Arg == rule.Arg, ct);
+            if (same is not null) db.RosterRules.Remove(same);
+            if (rule.Kind is RosterRuleKinds.PerMonth or RosterRuleKinds.Gap)
+                db.RosterRules.RemoveRange(db.RosterRules.Where(x => x.PersonId == rule.PersonId && x.Kind == rule.Kind));
+            db.RosterRules.Add(rule);
+            await db.SaveChangesAsync(ct);
+            return Results.Ok(RosterPlan.View(rule));
+        });
+
+        plan.MapPost("/rule/remove", async (RosterRuleIdRequest r, DeskDbContext db, CancellationToken ct) =>
+            await db.RosterRules.Where(x => x.Id == r.Id).ExecuteDeleteAsync(ct) > 0 ? Results.Ok() : Results.NotFound());
+
+        // How the planner weighs people, learned from the reasons given when replacing auto-fill picks.
+        read.MapGet("/learning", async (IRosterSource source, DeskDbContext db, CancellationToken ct) =>
+            Results.Ok((await LoadAsync(source, db, false, ct)).Plan.Learning()));
+
+        plan.MapPost("/lesson/remove", async (RosterLessonIdRequest r, DeskDbContext db, CancellationToken ct) =>
+            await db.RosterLessons.Where(x => x.Id == r.Id).ExecuteDeleteAsync(ct) > 0 ? Results.Ok() : Results.NotFound());
+
         plan.MapPost("/person", async (RosterPersonRequest r, IRosterSource source, DeskDbContext db, CancellationToken ct) =>
         {
             if (r.MaxPerMonth is < 1 or > 31)
@@ -174,6 +253,51 @@ public static class RosterEndpoints
         });
     }
 
+    /// <summary>A rule as asked, checked against the department; null and a problem if it isn't one.</summary>
+    internal static (RosterRule? Rule, string? Problem) MakeRule(RosterRuleRequest r, RosterPlan plan, RosterData data, string by, string source)
+    {
+        if (!RosterRuleKinds.All.Contains(r.Kind))
+            return (null, $"A rule is one of: {string.Join(", ", RosterRuleKinds.All)}.");
+        if (data.People.FirstOrDefault(p => p.Id == r.PersonId && p.Positions.Any(x => x.Department == plan.Department)) is not { } person)
+            return (null, $"They aren't in {plan.Department} in Elvanto.");
+        string arg = r.Arg.Trim();
+        string? argName = null;
+        switch (r.Kind)
+        {
+            case RosterRuleKinds.AvoidPosition or RosterRuleKinds.PreferPosition:
+                if (plan.PositionNames.FirstOrDefault(n => RosterPlan.Key(n) == RosterPlan.Key(RosterPlan.Base(arg))) is not { } position)
+                    return (null, $"The positions are {string.Join(", ", plan.PositionNames)}.");
+                arg = position;
+                break;
+            case RosterRuleKinds.AvoidTeam or RosterRuleKinds.PreferTeam:
+                if (plan.Teams.FirstOrDefault(t => RosterPlan.Key(t) == RosterPlan.Key(arg)) is not { } team)
+                    return (null, $"The teams are {string.Join(", ", plan.Teams)}.");
+                arg = team;
+                break;
+            case RosterRuleKinds.With or RosterRuleKinds.NotWith:
+                if (data.People.FirstOrDefault(p => p.Id == arg) is not { } other || other.Id == person.Id)
+                    return (null, "Who? Another person in Elvanto.");
+                argName = other.Name;
+                break;
+            case RosterRuleKinds.AvoidWeek:
+                if (!int.TryParse(arg, out int w) || w is < 1 or > 5) return (null, "A week of the month is 1 to 5.");
+                break;
+            case RosterRuleKinds.PerMonth:
+                if (!int.TryParse(arg, out int n) || n is < 1 or > 31) return (null, "About how many a month: 1 to 31.");
+                break;
+            case RosterRuleKinds.Gap:
+                if (!int.TryParse(arg, out int g) || g is < 1 or > 12) return (null, "Weeks apart: 1 to 12.");
+                break;
+        }
+        bool hard = r.Hard && !RosterRuleKinds.SoftOnly.Contains(r.Kind);
+        string? note = string.IsNullOrWhiteSpace(r.Note) ? null : r.Note.Trim()[..Math.Min(r.Note.Trim().Length, 200)];
+        return (new RosterRule
+        {
+            Id = Guid.NewGuid(), PersonId = person.Id, PersonName = person.Name, Kind = r.Kind, Arg = arg, ArgName = argName, Hard = hard,
+            Note = note, Source = source, CreatedAt = DateTimeOffset.UtcNow, CreatedBy = by,
+        }, null);
+    }
+
     internal static async Task<(RosterPlan Plan, RosterData Data)> LoadAsync(IRosterSource source, DeskDbContext db, bool fresh, CancellationToken ct)
     {
         RosterData data = await source.GetAsync(fresh, ct);
@@ -184,7 +308,9 @@ public static class RosterEndpoints
             await db.RosterSkips.AsNoTracking().Where(s => s.Date >= from).ToListAsync(ct),
             await db.RosterAways.AsNoTracking().Where(a => a.To >= from).ToListAsync(ct),
             await db.RosterPeople.AsNoTracking().ToListAsync(ct),
-            DateTimeOffset.UtcNow);
+            DateTimeOffset.UtcNow,
+            await db.RosterRules.AsNoTracking().ToListAsync(ct),
+            await db.RosterLessons.AsNoTracking().ToListAsync(ct));
         return (plan, data);
     }
 

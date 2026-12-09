@@ -3,15 +3,16 @@ using System.Globalization;
 using GSBC.ElvantoDisplay.Contracts;
 using GSBC.ElvantoDisplay.Server.Data;
 using GSBC.ElvantoDisplay.Server.Rosters;
+using Microsoft.EntityFrameworkCore;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
 
 namespace GSBC.ElvantoDisplay.Server.Mcp;
 
 /// <summary>
-/// The roster planner over MCP (docs/desk.md, "Roster planner"): the month for anyone signed in; recording who is away
-/// with <see cref="Permissions.Roster"/>, as on the web UI. Choosing people and auto-fill stay on the Roster page, where
-/// the choices can be seen.
+/// The roster planner over MCP (docs/desk.md, "Roster planner"): the month, the hand-off and the rules for anyone signed
+/// in; recording who is away and the rules with <see cref="Permissions.Roster"/>, as on the web UI. Choosing people and
+/// auto-fill stay on the Roster page, where the choices can be seen.
 /// </summary>
 [McpServerToolType]
 internal sealed class RosterTools(DeskDbContext db, IHttpContextAccessor http, IRosterSource source)
@@ -43,7 +44,8 @@ internal sealed class RosterTools(DeskDbContext db, IHttpContextAccessor http, I
                     c.Planned,
                 }),
             }),
-            Team = v.People.Select(p => new { p.Name, p.ThisMonth, p.Days, p.Next, p.MaxPerMonth, p.OnHold, p.Positions, Away = p.Away.Select(a => new { a.From, a.To, a.Note }) }),
+            Team = v.People.Select(p => new { p.Name, p.ThisMonth, p.Days, p.Next, p.MaxPerMonth, p.OnHold, p.Positions,
+                Away = p.Away.Select(a => new { a.From, a.To, a.Note }), Rules = (p.Rules ?? []).Select(r => r.Text) }),
             ToEnterInElvanto = v.ToEnter,
         };
     }
@@ -72,19 +74,75 @@ internal sealed class RosterTools(DeskDbContext db, IHttpContextAccessor http, I
     {
         Need(Permissions.Roster);
         if (to < from) throw new McpException("The last day is before the first.");
-        RosterData data = await source.GetAsync(false);
-        List<ElvantoPerson> found = [.. data.People.Where(p => p.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase))];
-        if (found.Count != 1)
-            throw new McpException(found.Count == 0 ? $"No one called {name} is in a department in Elvanto." : $"More than one {name}: use the web UI.");
+        ElvantoPerson person = One(await source.GetAsync(false), name);
         RosterAway away = new()
         {
-            Id = Guid.NewGuid(), PersonId = found[0].Id, PersonName = found[0].Name, From = from, To = to,
+            Id = Guid.NewGuid(), PersonId = person.Id, PersonName = person.Name, From = from, To = to,
             Note = string.IsNullOrWhiteSpace(note) ? null : note.Trim(), CreatedAt = DateTimeOffset.UtcNow,
             CreatedBy = Checklists.Checklists.Who(http.HttpContext!.User),
         };
         db.RosterAways.Add(away);
         await db.SaveChangesAsync();
         return RosterPlan.View(away);
+    }
+
+    [McpServerTool(Name = "roster_rules", Title = "The desk roster's rules", ReadOnly = true, Idempotent = true)]
+    [Description("""
+        The planners' rules about people for the desk roster's auto-fill, each in words with its id, kind and whether it
+        is hard (never broken) or weighed; and the teams and positions a rule can name. Without a name: everyone's.
+        """)]
+    public async Task<object> Rules([Description("A person's name, or empty for everyone.")] string? name = null)
+    {
+        (RosterPlan plan, _) = await RosterEndpoints.LoadAsync(source, db, false, CancellationToken.None);
+        List<RosterRule> rules = await db.RosterRules.AsNoTracking().OrderBy(r => r.PersonName).ThenBy(r => r.CreatedAt).ToListAsync();
+        return new
+        {
+            Rules = rules.Where(r => string.IsNullOrWhiteSpace(name) || r.PersonName.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase))
+                .Select(r => new { r.Id, Person = r.PersonName, r.Kind, r.Arg, r.ArgName, r.Hard, Rule = RosterPlan.Text(r.Kind, r.Arg, r.ArgName, r.Hard), r.Note, r.Source }),
+            plan.Teams, Positions = plan.PositionNames, Kinds = RosterRuleKinds.All,
+        };
+    }
+
+    [McpServerTool(Name = "save_roster_rule", Title = "Add a desk roster rule", Idempotent = true)]
+    [Description("""
+        Adds a rule about someone in the desk's Elvanto department, for auto-fill. Turn what the planner says into one:
+        kind avoid-position / prefer-position (arg: a position, "Mixer"), avoid-team / prefer-team (arg: a team, "Sunday
+        PM"), not-with / with (arg: the other person's name; with is for a family or a lift: the same days where it can be),
+        avoid-week (arg: 1 to 5, the week of the month: "not the first Sunday" is 1), per-month (arg: about how many days a
+        month), gap (arg: at least how many weeks between turns). hard: never broken (only the avoid kinds, not-with and gap
+        can be); otherwise weighed against everything else, which suits "would rather", "prefers", "usually". Saying the
+        same rule again replaces it. Ask the planner when it isn't clear which is meant, or whether it is hard.
+        """)]
+    public async Task<RosterRuleView> SaveRule(string name, string kind, string arg, bool hard = false, string? note = null)
+    {
+        Need(Permissions.Roster);
+        (RosterPlan plan, RosterData data) = await RosterEndpoints.LoadAsync(source, db, false, CancellationToken.None);
+        ElvantoPerson person = One(data, name);
+        if (kind is RosterRuleKinds.With or RosterRuleKinds.NotWith)
+            arg = One(data, arg).Id;
+        (RosterRule? rule, string? problem) = RosterEndpoints.MakeRule(new RosterRuleRequest(person.Id, kind, arg, hard, note), plan, data,
+            Checklists.Checklists.Who(http.HttpContext!.User), "mcp");
+        if (rule is null) throw new McpException(problem!);
+        db.RosterRules.RemoveRange(db.RosterRules.Where(x => x.PersonId == rule.PersonId && x.Kind == rule.Kind
+            && (x.Arg == rule.Arg || rule.Kind == RosterRuleKinds.PerMonth || rule.Kind == RosterRuleKinds.Gap)));
+        db.RosterRules.Add(rule);
+        await db.SaveChangesAsync();
+        return RosterPlan.View(rule);
+    }
+
+    [McpServerTool(Name = "remove_roster_rule", Title = "Remove a desk roster rule", Destructive = true)]
+    [Description("Removes a rule (its id, from roster_rules). Auto-fill stops keeping to it the next time it fills.")]
+    public async Task<string> RemoveRule(Guid id)
+    {
+        Need(Permissions.Roster);
+        return await db.RosterRules.Where(r => r.Id == id).ExecuteDeleteAsync() > 0 ? "Removed." : throw new McpException("There's no rule with that id.");
+    }
+
+    static ElvantoPerson One(RosterData data, string name)
+    {
+        List<ElvantoPerson> found = [.. data.People.Where(p => p.Name.Equals(name.Trim(), StringComparison.OrdinalIgnoreCase))];
+        return found.Count == 1 ? found[0]
+            : throw new McpException(found.Count == 0 ? $"No one called {name} is in a department in Elvanto." : $"More than one {name}: use the web UI.");
     }
 
     static (int, int) Parse(string? month)

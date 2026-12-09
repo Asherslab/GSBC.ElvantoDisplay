@@ -472,6 +472,73 @@ public sealed class RosterAway
 }
 
 /// <summary>How the planner treats someone: at most so many services a month, or none for now.</summary>
+/// <summary>
+/// A planner's rule about someone for the roster planner (docs/desk.md, "Roster planner"): what they can't or would rather
+/// not do, who they serve with or not, how often. <see cref="Kind"/> is one of <c>RosterRuleKinds</c>; <see cref="Arg"/>
+/// is a position or team name, another person's Elvanto id, a week of the month or a number, by kind. Hard: never broken
+/// (auto-fill doesn't, and a name that breaks it is flagged); else weighed against everything else.
+/// </summary>
+public sealed class RosterRule
+{
+    public Guid Id { get; set; }
+
+    public string PersonId { get; set; } = "";
+
+    public string PersonName { get; set; } = "";
+
+    public string Kind { get; set; } = "";
+
+    public string Arg { get; set; } = "";
+
+    /// <summary>For a rule about another person: their name, as it was.</summary>
+    public string? ArgName { get; set; }
+
+    public bool Hard { get; set; }
+
+    public string? Note { get; set; }
+
+    /// <summary>Where it came from: "planner" (set by hand), "swap" (a reason given when changing an auto-fill pick), "mcp".</summary>
+    public string Source { get; set; } = "planner";
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public string CreatedBy { get; set; } = "";
+}
+
+/// <summary>
+/// A planner replacing an auto-fill pick, and why: what the planner learns from. <see cref="Suggested"/> and
+/// <see cref="Chosen"/> are what the planner weighed for each (feature name to value, as JSON), at the time.
+/// </summary>
+public sealed class RosterLesson
+{
+    public Guid Id { get; set; }
+
+    public string Slot { get; set; } = "";
+
+    public string PositionId { get; set; } = "";
+
+    public DateOnly Date { get; set; }
+
+    public string FromId { get; set; } = "";
+
+    public string FromName { get; set; } = "";
+
+    public string ToId { get; set; } = "";
+
+    public string ToName { get; set; } = "";
+
+    /// <summary>One of <c>RosterWhy</c>.</summary>
+    public string Why { get; set; } = "";
+
+    public string Suggested { get; set; } = "{}";
+
+    public string Chosen { get; set; } = "{}";
+
+    public DateTimeOffset CreatedAt { get; set; }
+
+    public string CreatedBy { get; set; } = "";
+}
+
 public sealed class RosterPerson
 {
     /// <summary>Elvanto's person id.</summary>
@@ -549,6 +616,8 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
     public DbSet<RosterSkip> RosterSkips => Set<RosterSkip>();
     public DbSet<RosterAway> RosterAways => Set<RosterAway>();
     public DbSet<RosterPerson> RosterPeople => Set<RosterPerson>();
+    public DbSet<RosterRule> RosterRules => Set<RosterRule>();
+    public DbSet<RosterLesson> RosterLessons => Set<RosterLesson>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
     protected override void OnModelCreating(ModelBuilder builder)
@@ -684,6 +753,16 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
         {
             e.ToTable("RosterPeople");
             e.HasKey(p => p.PersonId);
+        });
+        builder.Entity<RosterRule>(e =>
+        {
+            e.ToTable("RosterRules");
+            e.HasIndex(r => r.PersonId);
+        });
+        builder.Entity<RosterLesson>(e =>
+        {
+            e.ToTable("RosterLessons");
+            e.HasIndex(l => l.CreatedAt);
         });
         builder.Entity<DeviceCode>(e =>
         {
