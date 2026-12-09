@@ -699,3 +699,8 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
   background: var(--raised); border: 1px solid #464a54; box-shadow: 0 12px 28px rgb(0 0 0 / 0.5);
 }
 .share-items .btn { justify-content: flex-start; text-align: left; white-space: nowrap; }
+
+/* Services: what's added to the roster, and Elvanto's types and services that could be. */
+.services-page { display: grid; gap: 28px; align-content: start; max-width: 880px; }
+.services-lead { margin: 0; max-width: 64ch; }
+.services-team { max-width: 280px; }

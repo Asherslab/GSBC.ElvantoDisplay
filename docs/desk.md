@@ -144,6 +144,11 @@ months Elvanto doesn't have yet. Decided 2026-12-09:
   default. "How it learns" shows each weight, where it started and the lessons, any of which can be forgotten. Not a
   trained model: the desk has about ten services a month and fifteen people, too little for one, and this way every
   choice can say why.
+- **Added services** (decided 2026-12-09; /rosters/services): the roster has every Elvanto service with the desk's
+  positions. A planner can add one of Elvanto's service types (every service of it Elvanto has, as it shows: Wednesday
+  nights, once they start) or one service (once), each on a team's positions. A team only from being added doesn't
+  count toward that team's core positions. The hand-off says when Elvanto's service has no desk positions yet, to add
+  them there first. Services Elvanto doesn't have can't be added: add them in Elvanto.
 - **Training** (decided 2026-12-09; /rosters/training; MCP `roster_training`, `set_training`,
   `record_training_check_in`): kept here per person and station, in stages. *Watching*, then *running it* while someone
   trained oversees, both on Elvanto's "- Trainee" seat beside whoever is on the station; then *on their own*, on the

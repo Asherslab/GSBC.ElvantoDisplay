@@ -1,0 +1,157 @@
+@page "/rosters/services"
+@using System.Globalization
+@inject Session Session
+@inject Api Api
+@inject ISnackbar Snackbar
+
+<PageTitle>Services · Roster · Desk</PageTitle>
+
+@* Elvanto's services the desk isn't rostered on there, added to the roster (docs/desk.md, "Added services"): a type,
+   for every service of it Elvanto has (Wednesday nights, once they start), or one service, once. Each goes on a
+   team's positions. *@
+<header class="band">
+    <h1>Services</h1>
+    @if (_view is { } v)
+    {
+        <span class="sub">Which of Elvanto's services are rostered</span>
+    }
+    <span class="spacer"></span>
+    <a class="btn quiet" href="rosters">‹ The roster</a>
+</header>
+
+<div class="page services-page">
+    @if (_problem is not null)
+    {
+        <p class="problem" role="alert">@_problem</p>
+    }
+    @if (_view is null)
+    {
+        <div class="skeleton"></div><div class="skeleton"></div>
+    }
+    else
+    {
+        <p class="muted services-lead">
+            The roster has every service in Elvanto with @_view.Department's positions. Add a service type to roster every
+            service of it Elvanto has, or a single service once. Each is rostered on one team's positions.
+        </p>
+
+        @if (CanPlan && _view.Teams.Count > 0)
+        {
+            <div class="field services-team">
+                <label for="team">On the positions of</label>
+                <select id="team" @bind="_team">
+                    @foreach (string t in _view.Teams) { <option value="@t">@t</option> }
+                </select>
+            </div>
+        }
+
+        <section aria-labelledby="added">
+            <h2 class="h2" id="added"><span>Added</span><span>@_view.Added.Count</span></h2>
+            @if (_view.Added.Count == 0)
+            {
+                <p class="hint muted">Nothing added yet.</p>
+            }
+            <div class="rows">
+                @foreach (RosterAddedView a in _view.Added)
+                {
+                    <div class="row">
+                        <div>
+                            <div class="title">@(a.Kind == RosterAddKinds.Type ? $"Every {a.Name}" : a.Name)</div>
+                            <div class="detail">@a.Team's positions · @(a.Next is { } n ? $"next {When.Day(n)}" : "none coming in Elvanto") · added by @a.By</div>
+                        </div>
+                        @if (CanPlan)
+                        {
+                            <button class="btn quiet small" @onclick="() => SaveAsync(a.Kind, a.ElvantoId, false)" disabled="@_busy">Take off</button>
+                        }
+                    </div>
+                }
+            </div>
+        </section>
+
+        <section aria-labelledby="types">
+            <h2 class="h2" id="types"><span>Service types not rostered</span><span>@_view.Types.Count</span></h2>
+            @if (_view.Types.Count == 0)
+            {
+                <p class="hint muted">Every type with services coming in Elvanto is on the roster.</p>
+            }
+            <div class="rows">
+                @foreach (RosterTypeChoice t in _view.Types)
+                {
+                    <div class="row">
+                        <div>
+                            <div class="title">@t.Name</div>
+                            <div class="detail">@(t.Usual is { } u ? $"{u} · " : "")@t.Coming coming@(t.Next is { } n ? $", next {When.Day(n)}" : "")</div>
+                        </div>
+                        @if (CanPlan)
+                        {
+                            <button class="btn quiet small" @onclick="() => SaveAsync(RosterAddKinds.Type, t.TypeId, true)" disabled="@_busy">Roster every one</button>
+                        }
+                    </div>
+                }
+            </div>
+        </section>
+
+        <section aria-labelledby="once">
+            <h2 class="h2" id="once"><span>Services not rostered</span><span>@_view.Services.Count</span></h2>
+            @if (_view.Services.Count == 0)
+            {
+                <p class="hint muted">Every coming service in Elvanto is on the roster.</p>
+            }
+            <div class="rows">
+                @foreach (RosterServiceChoice s in _view.Services.Take(_allServices ? int.MaxValue : 12))
+                {
+                    <div class="row">
+                        <div>
+                            <div class="title">@s.Name</div>
+                            <div class="detail">@When.Day(s.Start), @When.Time(s.Start)</div>
+                        </div>
+                        @if (CanPlan)
+                        {
+                            <button class="btn quiet small" @onclick="() => SaveAsync(RosterAddKinds.Service, s.ServiceId, true)" disabled="@_busy">Roster this one</button>
+                        }
+                    </div>
+                }
+            </div>
+            @if (!_allServices && _view.Services.Count > 12)
+            {
+                <button class="btn quiet small gap-top" @onclick="() => _allServices = true">Show all @_view.Services.Count</button>
+            }
+        </section>
+    }
+</div>
+
+@code {
+    RosterServicesView? _view;
+    string? _problem, _team;
+    bool _busy, _allServices;
+
+    bool CanPlan => Session.Can(Permissions.Roster);
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!await Session.RequireAsync())
+            return;
+        Result<RosterServicesView> r = await Api.GetAsync<RosterServicesView>("api/roster/services");
+        Show(r.Value);
+        _problem = r.Problem;
+    }
+
+    void Show(RosterServicesView? v)
+    {
+        if (v is null) return;
+        _view = v;
+        // The team most added things use, else the last (a night's team, usually), until the planner picks one.
+        _team ??= v.Added.GroupBy(a => a.Team).OrderByDescending(g => g.Count()).Select(g => g.Key).FirstOrDefault() ?? v.Teams.LastOrDefault();
+    }
+
+    async Task SaveAsync(string kind, string id, bool add)
+    {
+        _busy = true;
+        Result<RosterServicesView> r = await Api.PostAsync<RosterServicesView>("api/roster/services", new RosterAddRequest(kind, id, _team, add));
+        _busy = false;
+        _problem = r.Problem;
+        Show(r.Value);
+        if (r.Value is not null && add)
+            Snackbar.Add("On the roster now. Fill on the roster to give it people.", Severity.Normal);
+    }
+}
