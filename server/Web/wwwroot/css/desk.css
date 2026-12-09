@@ -506,6 +506,11 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
 .roster tr.skipped td { font-style: italic; }
 .roster .who { display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .roster .who.planned, .roster .who.to-enter { font-weight: 500; }
+/* Hovering someone in "The team this month": their name stands out in the month, everyone else's steps back. */
+.roster.spotlit .who:not(.lit) { opacity: 0.35; }
+.roster .who.lit { color: var(--lead); background: var(--amber); margin: -2px -6px; padding: 2px 6px; font-weight: 800; }
+.roster .who.lit .mark { outline: 1px solid var(--lead); }
+.team-row.lit { background: var(--raised-2); box-shadow: inset 3px 0 0 var(--amber); }
 .roster .na { color: var(--rule); }
 .roster .gap { color: var(--amber); font-weight: 700; }
 .roster .planned-note { display: block; color: var(--muted); font-size: var(--t-small); padding-left: 16px; }
