@@ -330,6 +330,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
 .station-tasks + .station-tasks { margin-top: 40px; }
 .station-name { display: inline-flex; align-items: center; gap: 8px; color: var(--bone); }
+.station-name .who { color: var(--muted); font-weight: 400; font-size: 0.85em; margin-left: 4px; }
 .phase-label { margin: 16px 0 4px; font-size: var(--t-small); color: var(--muted); }
 .task-row { grid-template-columns: minmax(0, 1fr) auto auto; }
 .task-row .tags { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; }

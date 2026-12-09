@@ -180,7 +180,8 @@ public static class TaskStates
     public const string Checked = "checked";
 }
 
-public sealed record StationChecklist(Guid StationId, string Name, string Colour, StationKind Kind, IReadOnlyList<TaskView> Tasks);
+/// <summary>A station's tasks for a service. <c>Who</c>: who Elvanto has rostered on the position named like the station ("" if nobody).</summary>
+public sealed record StationChecklist(Guid StationId, string Name, string Colour, StationKind Kind, IReadOnlyList<TaskView> Tasks, string Who = "");
 
 /// <summary>A service's checklists: its type's template with that service's changes, and the ticks so far.</summary>
 public sealed record ChecklistView(

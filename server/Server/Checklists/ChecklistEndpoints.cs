@@ -74,7 +74,7 @@ public static class ChecklistEndpoints
 
         read.MapGet("/services/{id}", async (string id, RunSheetCache cache, DeskDbContext db) =>
             Checklists.Find(cache, id) is { } service
-                ? Results.Ok(await Checklists.ResolveAsync(db, service, withSkipped: true))
+                ? Results.Ok(await Checklists.ResolveAsync(db, service, withSkipped: true, cache))
                 : Results.Json(new Problem("That service isn't in the next three weeks."), statusCode: StatusCodes.Status404NotFound));
 
         edit.MapPost("/services/skip", async (SkipRequest request, RunSheetCache cache, DeskDbContext db, Changes changes) =>
@@ -95,7 +95,7 @@ public static class ChecklistEndpoints
 
         // --- Live: the service on show ------------------------------------------------------------------------------------
         read.MapGet("/live", async (RunSheetCache cache, DeskDbContext db) =>
-            Checklists.Current(cache) is { } service ? Results.Ok(await Checklists.ResolveAsync(db, service)) : Results.NoContent());
+            Checklists.Current(cache) is { } service ? Results.Ok(await Checklists.ResolveAsync(db, service, cache: cache)) : Results.NoContent());
 
         direct.MapPost("/tick", async (TickRequest request, HttpContext http, RunSheetCache cache, DeskDbContext db, Changes changes) =>
         {

@@ -146,7 +146,7 @@
                     bool everything = _expanded.Contains(st.StationId);
                     List<TaskView> shown = [.. st.Tasks.Where(t => everything || t.State == TaskStates.Open)];
                     <h3 class="h2 section-gap" style="@Glass.Style(st.Colour)">
-                        <span class="station-name"><i class="chip" aria-hidden="true"></i>@st.Name</span>
+                        <span class="station-name"><i class="chip" aria-hidden="true"></i>@st.Name@if (st.Who.Length > 0) {<span class="who">@st.Who</span>}</span>
                         <button class="btn quiet small" @onclick="() => Toggle(st.StationId)" aria-expanded="@(everything ? "true" : "false")">
                             @(st.Tasks.Count(t => t.State != TaskStates.Open)) of @st.Tasks.Count · @(everything ? "Outstanding" : "All")
                         </button>

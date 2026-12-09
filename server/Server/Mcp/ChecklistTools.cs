@@ -25,6 +25,26 @@ internal sealed class ChecklistTools(DeskDbContext db, IHttpContextAccessor http
             .OfType<object>().ToList();
     }
 
+    [McpServerTool(Name = "roster", Title = "Who is rostered", ReadOnly = true, Idempotent = true)]
+    [Description("""
+        Who Elvanto has rostered on a service (whatever their reply), by sub-department and position in Elvanto's order, and
+        who is on each checklist station (the position named like it, as the screens show it; "" when nobody is). Without a
+        service id: the one on show.
+        """)]
+    public async Task<object> Roster([Description("Elvanto's service id (upcoming_services), or empty for the one on show.")] string? serviceId = null)
+    {
+        string? id = string.IsNullOrWhiteSpace(serviceId) ? cache.Current?.Id : serviceId;
+        RosterService service = cache.Roster.FirstOrDefault(r => r.Id == id)
+            ?? throw new McpException(id is null ? "No service is on show." : "That service isn't in the next three weeks, or has no plan.");
+        List<string> stations = await db.Stations.AsNoTracking().OrderBy(s => s.Name).Select(s => s.Name).ToListAsync();
+        return new
+        {
+            service.Id, service.Name, service.Start, Type = service.Type?.Name,
+            Positions = service.Positions.Select(p => new { p.Group, p.Position, People = p.Names }),
+            Stations = stations.Select(s => new { Station = s, Who = ScreenChecklists.Who(service.Positions, s) }),
+        };
+    }
+
     [McpServerTool(Name = "checklist", Title = "A service's checklist", ReadOnly = true, Idempotent = true)]
     [Description("""
         A service's checklists, per station: its type's template plus its own extras (minus tasks turned off for it), each task's
@@ -35,7 +55,7 @@ internal sealed class ChecklistTools(DeskDbContext db, IHttpContextAccessor http
     {
         Checklists.Checklists.ServiceRef service = (string.IsNullOrWhiteSpace(serviceId) ? Checklists.Checklists.Current(cache) : Checklists.Checklists.Find(cache, serviceId))
             ?? throw new McpException(string.IsNullOrWhiteSpace(serviceId) ? "No service is on show." : "That service isn't in the next three weeks.");
-        return await Checklists.Checklists.ResolveAsync(db, service, withSkipped: true);
+        return await Checklists.Checklists.ResolveAsync(db, service, withSkipped: true, cache);
     }
 
     [McpServerTool(Name = "checklist_templates", Title = "Checklist templates", ReadOnly = true, Idempotent = true)]

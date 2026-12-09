@@ -19,14 +19,16 @@ namespace GSBC.ElvantoDisplay.Server.Checklists;
 /// "#rrggbb". Every screen with a station gets one, even with no service on show ("service" empty) or no tasks: its
 /// tabs depend on it.
 /// <code>
-/// {"version", "service", "name", "start", "station", "colour", "kind": "checklist"|"overview",
-///  "tasks": [task],                                   its own
-///  "stations": [{"name", "colour", "tasks": [task]}], overview: every other station with tasks
+/// {"version", "service", "name", "start", "station", "colour", "who", "kind": "checklist"|"overview",
+///  "tasks": [task],                                          its own
+///  "stations": [{"name", "colour", "who", "tasks": [task]}], overview: every other station with tasks
 ///  "check": [{"id", "t", "station", "by"}]}           overview: done, waiting for the Director's check
 /// task: {"id", "ph": "b"|"a", "t", "h", "g", "due", "chk", "st": "o"|"d"|"c", "by", "at", "re"}   at: when it was done (0: open)
 /// "g": the guide's address for a QR code; a wiki page's is a signed link (Wiki/WikiLinks.cs), new every 6 hours.
 /// </code>
 /// A station's screen never sees "c" on its own tasks: the station never sees the Director's check.
+/// "who": the people rostered in Elvanto on the position named like the station ("Live Stream" is the Livestream
+/// station: case, spaces and punctuation don't count), joined with ", "; "" when nobody is or no position matches.
 /// </remarks>
 public static class ScreenChecklists
 {
@@ -42,7 +44,7 @@ public static class ScreenChecklists
         var body = new Dictionary<string, object?>
         {
             ["service"] = "", ["name"] = "", ["start"] = 0L,
-            ["station"] = Html.Ascii(station.Name), ["colour"] = station.Colour, ["kind"] = overview ? "overview" : "checklist",
+            ["station"] = Html.Ascii(station.Name), ["colour"] = station.Colour, ["who"] = "", ["kind"] = overview ? "overview" : "checklist",
             ["tasks"] = Array.Empty<object>(),
         };
         if (Checklists.Current(cache) is { } service)
@@ -62,6 +64,8 @@ public static class ScreenChecklists
                 st = t.State == TaskStates.Open ? "o" : seesCheck && t.State == TaskStates.Checked ? "c" : "d",
                 by = Html.Ascii(t.DoneBy ?? ""), at = Unix(t.DoneAt), re = Html.Ascii(t.ReopenedBy ?? ""),
             };
+            List<RosterPosition> roster = cache.Roster.FirstOrDefault(r => r.Id == service.Id)?.Positions ?? [];
+            body["who"] = Who(roster, station.Name);
             body["service"] = service.Id;
             body["name"] = Html.Ascii(service.Name);
             body["start"] = service.Start.ToUnixTimeSeconds();
@@ -69,7 +73,7 @@ public static class ScreenChecklists
             if (overview)
             {
                 body["stations"] = view.Stations.Where(s => s.StationId != stationId && s.Tasks.Count > 0)
-                    .Select(s => new { name = Html.Ascii(s.Name), colour = s.Colour, tasks = s.Tasks.Select(t => Task(t, true)).ToList() }).ToList();
+                    .Select(s => new { name = Html.Ascii(s.Name), colour = s.Colour, who = Who(roster, s.Name), tasks = s.Tasks.Select(t => Task(t, true)).ToList() }).ToList();
                 body["check"] = view.ToCheck.Select(t => new
                 {
                     id = t.Id, t = t.Title, station = Html.Ascii(view.Stations.First(s => s.StationId == t.StationId).Name), by = Html.Ascii(t.DoneBy ?? ""),
@@ -79,6 +83,14 @@ public static class ScreenChecklists
         string version = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(body, Json)))[..16];
         body = new Dictionary<string, object?> { ["version"] = version }.Concat(body).ToDictionary();
         return (body, version);
+    }
+
+    /// <summary>Who is rostered on the position named like the station, for its screen ("" if nobody).</summary>
+    internal static string Who(IEnumerable<RosterPosition> roster, string station)
+    {
+        static string Key(string s) => new([.. s.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant)]);
+        string key = Key(station);
+        return Html.Ascii(string.Join(", ", roster.Where(p => Key(p.Position) == key).SelectMany(p => p.Names).Distinct()));
     }
 
     public static void MapScreenChecklists(this WebApplication app)

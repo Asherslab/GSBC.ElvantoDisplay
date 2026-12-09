@@ -231,7 +231,12 @@ stateless; gsbc.argo's comments and README say otherwise today and change with i
    service it's in (before it until the run sheet's last item is swiped done, then after); tapping its name
    shows the full list with who did each task. Every task opens a detail sheet (station, due time, who did it
    and when, hint, QR code); Done there goes back to the list. The checklist's text stays in PSRAM, so a full
-   checklist with long hints costs internal RAM almost nothing (measured: 31 tasks, ~11 KB of hints).*
+   checklist with long hints costs internal RAM almost nothing (measured: 31 tasks, ~11 KB of hints).
+   Then (2026-12-09): who is rostered on each station, from Elvanto: the position named like the station (case,
+   spaces and punctuation ignored, so "Live Stream" is the Livestream station), shown beside the station's name on
+   the overview's cards, a station screen's header and the Live page, and in the MCP `roster` tool. A pre-service
+   task without its own time is due by the start (amber ten minutes out, red once it starts). The run sheet's
+   header counts down to the start for the three hours before it.*
 4. **Wiki:** pages, permissions, signed links. *Built 2026-12-08 (server and web only). As built: Markdown
    pages by address (/wiki/{slug}), rendered on the server with raw HTML off and script links dropped; every
    save kept as a revision (the editor brings one back), and a save from a stale copy refused rather than

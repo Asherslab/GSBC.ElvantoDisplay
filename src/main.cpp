@@ -1872,7 +1872,8 @@ static void rebuildContent(time_t now) {
 
 static void publishHeader(int next);
 struct Checklist;
-static String clHeaderTitle(), clHeaderWhen();
+static String clHeaderTitle(), clHeaderWhen(), clHeaderWho();
+static String fitHead(const String &s, const lgfx::IFont *font, int maxW);
 static String clStatusLine(time_t now, uint8_t &color);
 
 static void drawHeader(time_t now, const String &st) {
@@ -1884,8 +1885,14 @@ static void drawHeader(time_t now, const String &st) {
     // The checklist tab's header: the station, then the service.
     header.setFont(&fonts::FreeSansBold18pt7b);
     header.setTextColor(C_TEXT);
-    header.drawString(clHeaderTitle(), 16, 18);
+    String title = clHeaderTitle();
+    header.drawString(title, 16, 18);
+    int wx = 16 + header.textWidth(title) + 14;
     header.setFont(&fonts::FreeSans12pt7b);
+    if (clHeaderWho().length() && W - 130 - wx > 60) {  // who's rostered on this station
+      header.setTextColor(C_DIM);
+      header.drawString(fitHead(clHeaderWho(), &fonts::FreeSans12pt7b, W - 130 - wx), wx, 26);
+    }
     header.setTextColor(C_ACCENT);
     header.drawString(clHeaderWhen(), 16, 62);
   } else if (plan.items.empty()) {
@@ -1939,9 +1946,18 @@ static void drawHeader(time_t now, const String &st) {
     header.setTextColor(color);
   } else {
     header.setTextColor(C_DIM);
-    int n = 0; for (auto &x : plan.items) if (!x.heading) n++;
-    line = String(n) + " items";
-    if (lastOk) line += "  -  updated " + fmtTime(lastOk, true);
+    long left = plan.start && now > 1700000000 ? (long)(plan.start - now) : -1;
+    if (left > 0 && left <= 3 * 3600) {
+      // Counting down to the start, for walk-in music and the stream: in the accent colour, instead of the count.
+      long m = (left + 59) / 60;
+      header.setTextColor(C_ACCENT);
+      line = "Starts in " + (m >= 60 ? String(m / 60) + " h " + (m % 60 ? String(m % 60) + " min" : String()) : String(m) + " min");
+      line.trim();  // the link icon shows whether it's current; "updated" won't fit beside this
+    } else {
+      int n = 0; for (auto &x : plan.items) if (!x.heading) n++;
+      line = String(n) + " items";
+      if (lastOk) line += "  -  updated " + fmtTime(lastOk, true);
+    }
   }
   header.drawString(line, 16, 100);
 
@@ -3006,10 +3022,10 @@ struct PStr {
 };
 
 struct ClTask { PStr id, title, hint, guide, by, reopened; bool before = true, needsCheck = false; time_t due = 0, at = 0; char st = 'o'; };
-struct ClStation { PStr name; uint8_t colour = C_ACCENT; std::vector<ClTask> tasks; };
+struct ClStation { PStr name, who; uint8_t colour = C_ACCENT; std::vector<ClTask> tasks; };
 struct ClCheck { PStr id, title, station, by; };
 struct Checklist {
-  String service, name, station;
+  String service, name, station, who;  // who: rostered on this station in Elvanto ("" if nobody, or an older server)
   bool overview = false;
   time_t start = 0;
   uint8_t colour = C_ACCENT;
@@ -3056,6 +3072,7 @@ static void parseChecklist() {
   cl.service = d["service"] | "";
   cl.name = d["name"] | "";
   cl.station = d["station"] | "";
+  cl.who = d["who"] | "";
   cl.overview = String(d["kind"] | "") == "overview";
   cl.start = d["start"] | 0L;
   int slot = 0;
@@ -3064,6 +3081,7 @@ static void parseChecklist() {
   for (JsonObject o : d["stations"].as<JsonArray>()) {
     ClStation st;
     st.name = PStr(o["name"].as<const char *>());
+    st.who = PStr(o["who"].as<const char *>());
     st.colour = stationColour(slot++, o["colour"] | "");
     for (JsonObject x : o["tasks"].as<JsonArray>()) st.tasks.push_back(taskFromJson(x));
     cl.stations.push_back(st);
@@ -3105,16 +3123,20 @@ static int clTotal() {
 
 // What's left: this screen's open tasks, and on the Director's, the tasks to check. Late: one of them (or, on the
 // Director's, any station's) is overdue; soon: one is due within CL_SOON_S.
+// When a task is due: its own time, else a before-the-service task by the start (so one left open turns amber ten
+// minutes out and red once the service starts), else never (0).
+static time_t dueBy(const ClTask &t) { return t.due ? t.due : t.before ? cl.start : 0; }
+
 static int clLeft(time_t now, bool &late, bool &soon) {
   late = soon = false;
   int left = 0;
   auto due = [&](time_t t) { if (!t) return; if (now > t) late = true; else if (t - now < CL_SOON_S) soon = true; };
   for (auto &t : cl.tasks)
-    if (!clDone(t)) { left++; due(t.due); }
+    if (!clDone(t)) { left++; due(dueBy(t)); }
   if (cl.overview) {
     for (auto &c : cl.check) if (!clHandled(c.id)) left++;
     for (auto &st : cl.stations)
-      for (auto &t : st.tasks) if (!clDone(t)) due(t.due);
+      for (auto &t : st.tasks) if (!clDone(t)) due(dueBy(t));
   }
   return left;
 }
@@ -3131,6 +3153,7 @@ static String clStatusLine(time_t now, uint8_t &color) {
 }
 
 static String clHeaderTitle() { return cl.station; }
+static String clHeaderWho() { return cl.who; }
 static String clHeaderWhen() {
   if (!cl.service.length()) return "No service on show";
   struct tm l;
@@ -3215,7 +3238,9 @@ static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uin
   bool done = clDone(t), more = t.hint.length() || t.guide.length();
   const int bx = CX + 16, tx = CX + 72, right = CX + CW - (more ? 44 : 16);
   auto lines = wrap(t.title, fTitle, right - tx);
-  String when = dueText(t.due);
+  // A task without its own time shows the start once it's close (or past) and it isn't done.
+  time_t due = dueBy(t);
+  String when = t.due || (due && !done && now > due - CL_SOON_S) ? dueText(due) : String();
   bool notes = when.length() || note.length();
   int h = max(66, 14 + (int)lines.size() * 30 + (notes ? 24 : 0) + 10);
   if (s) {
@@ -3227,7 +3252,7 @@ static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uin
     s->setFont(fSmall);
     int nx = tx;
     if (when.length()) {
-      s->setTextColor(dueColour(t.due, done, now));
+      s->setTextColor(dueColour(due, done, now));
       s->drawString(when, nx, ty + 2);
       meas.setFont(fSmall);
       nx += meas.textWidth(when) + 14;
@@ -3249,10 +3274,11 @@ static String taskNote(const ClTask &t, bool done, uint8_t &color) {
   return "";
 }
 
-// A card: measured with body(nullptr, y), then drawn behind body(s, y). Returns where the next card goes.
+// A card: measured with body(nullptr, y), then drawn behind body(s, y). Returns where the next card goes. The title
+// has who's on it beside it, dimmer, when there's room.
 template <typename Body>
 static int card(LGFX_Sprite *s, int y, uint8_t colour, const String &title, const String &count, int done, int total,
-                int expand, Body body) {
+                int expand, Body body, const String &who = String()) {
   const int headH = total ? 60 : 52;
   int end = body(nullptr, y + headH) + 8;
   if (s) {
@@ -3273,6 +3299,12 @@ static int card(LGFX_Sprite *s, int y, uint8_t colour, const String &title, cons
     s->setTextDatum(textdatum_t::top_right);
     s->drawString(count, rx, y + 18);
     s->setTextDatum(textdatum_t::top_left);
+    if (who.length()) {
+      s->setFont(&fonts::FreeSansBold12pt7b);
+      int wx = CX + 22 + s->textWidth(title) + 10, room = rx - s->textWidth(count) - 12 - wx;
+      s->setFont(&fonts::FreeSans9pt7b);
+      if (room > 40) s->drawString(fitHead(who, &fonts::FreeSans9pt7b, room), wx, y + 18);
+    }
     if (total) {
       int bx = CX + 22, bw = CW - 38;
       s->fillRoundRect(bx, y + 46, bw, 6, 3, C_RULE);
@@ -3405,7 +3437,7 @@ static int checklistLayout(LGFX_Sprite *s, time_t now) {
           return ry + 34;
         }
         return taskRows(c, ry, st.tasks, ph, true, now);
-      });
+      }, String(st.who));
     }
     if (!cl.tasks.empty()) {
       int done = countDone(cl.tasks, 2), total = cl.tasks.size();
