@@ -95,8 +95,11 @@ public sealed class WikiTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.Contains("default-src 'none'", open.Headers.GetValues("Content-Security-Policy").Single());
 
         // Tampered with, or for another page: refused.
-        char last = path[^1];
-        Assert.Equal(HttpStatusCode.NotFound, (await desk.Client().GetAsync(path[..^1] + (last == 'A' ? 'B' : 'A'))).StatusCode);
+        // The token's first character: every bit of it counts (base64url's last character has spare bits, so changing
+        // it can decode to the same token).
+        int at = path.IndexOf("/g/", StringComparison.Ordinal) + 3;
+        string tampered = path[..at] + (path[at] == 'A' ? 'Q' : 'A') + path[(at + 1)..];
+        Assert.Equal(HttpStatusCode.NotFound, (await desk.Client().GetAsync(tampered)).StatusCode);
         // Expired: made 19 hours ago.
         string old = new Uri(await links.UrlAsync(page.Id, DateTimeOffset.UtcNow.AddHours(-19))).AbsolutePath;
         Assert.Equal(HttpStatusCode.NotFound, (await desk.Client().GetAsync(old)).StatusCode);
