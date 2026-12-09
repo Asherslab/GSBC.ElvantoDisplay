@@ -73,7 +73,18 @@
                     <a class="btn quiet" href="rosters/who" title="Which positions each person does, and who's advanced: auto-fill goes by this">Who does what</a>
                     <a class="btn quiet" href="rosters/training" title="Who's training on which station, how they're going, and their turns">Training</a>
                 }
-                <button class="btn quiet" @onclick="CopyAsync" title="The month as text, to paste in a message">Copy</button>
+                <details class="share-menu">
+                    <summary class="btn quiet" title="For the team's chat: names only, nothing a planner sees">Share</summary>
+                    <div class="share-items" role="group" aria-label="Share the roster">
+                        <button class="btn quiet small" @onclick="ShareMonthAsync">@MonthName(_month), as a picture</button>
+                        @if (_next is { } next)
+                        {
+                            <button class="btn quiet small" @onclick="ShareNextAsync">@NextName(next.Day), as a picture</button>
+                            <button class="btn quiet small" @onclick="CopyNextAsync">@NextName(next.Day), as text</button>
+                        }
+                        <button class="btn quiet small" @onclick="CopyAsync">@MonthName(_month), as text</button>
+                    </div>
+                </details>
                 <button class="btn quiet" @onclick="RefreshAsync" disabled="@_busy" title="Read Elvanto again">Refresh</button>
             </div>
             @if (_view.Rows.Where(r => !r.Past && r.Advanced).SelectMany(r => r.Cells).SelectMany(c => c.People).Count(p => p.Flag is not null) is var flagged and > 0)
@@ -332,6 +343,110 @@
         _view = r.Value ?? _view;
         _problem = r.Problem;
         if (_learning is null) await LoadLearningAsync();
+        await LoadNextAsync();
+    }
+
+    // --- Sharing, for the team's chat: names only. No warnings, flags, advanced marks, stages or who auto-filled; a planned
+    // name that can't stand (away, a hard rule) is left out. The picture is drawn in the browser (js/share.js).
+
+    IJSObjectReference? _share;
+    (DateOnly Day, RosterMonthView View, List<RosterRow> Rows)? _next;
+
+    protected override async Task OnAfterRenderAsync(bool firstRender)
+    {
+        // Imported ahead: Safari copies a picture only from within the click, so nothing may be awaited first.
+        if (firstRender) _share = await Js.InvokeAsync<IJSObjectReference>("import", "./js/share.js");
+    }
+
+    /// <summary>The next day with a service after today, from this month or the next: on a Saturday, Sunday's.</summary>
+    async Task LoadNextAsync()
+    {
+        foreach (DateOnly m in new[] { ThisMonth, ThisMonth.AddMonths(1) })
+        {
+            RosterMonthView? v = m == _month ? _view : (await Api.GetAsync<RosterMonthView>($"api/roster/month?m={m:yyyy-MM}")).Value;
+            if (v is null) break;
+            List<RosterRow> rows = [.. v.Rows.Where(r => r.Date > Today && !r.Skipped && r.Cells.Any(c => Shown(c).Any()))];
+            if (rows.Count == 0) continue;
+            DateOnly day = rows.Min(r => r.Date);
+            _next = (day, v, [.. rows.Where(r => r.Date == day)]);
+            return;
+        }
+        _next = null;
+    }
+
+    static IEnumerable<string> Shown(RosterCell c) =>
+        c.People.Where(p => p.State == RosterStates.Elvanto || p.Warn is null).Select(p => p.Name);
+
+    static string NextName(DateOnly day) => day == Today.AddDays(1) ? "Tomorrow" : day.ToString("dddd d MMM", Au);
+
+    object Spec(string title, string? sub, RosterMonthView v, IReadOnlyList<RosterRow> rows)
+    {
+        List<RosterColumn> columns = [.. v.Columns.Where(c => rows.Any(r => r.Cells.Any(x => x.Column == c.Name && Shown(x).Any())))];
+        return new
+        {
+            title, sub,
+            columns = columns.Select(c => new { name = c.Name, glass = c.Colour, on = c.Colour is { } g ? Glass.On(g) : null }),
+            rows = rows.Select(r => new
+            {
+                day = r.Date.ToString("ddd d MMM", Au), time = When.Time(r.Start), name = r.Name,
+                cells = columns.Select(c => r.Cells.FirstOrDefault(x => x.Column == c.Name) is { } x ? Shown(x).ToArray() : []),
+            }),
+        };
+    }
+
+    async Task ShareMonthAsync()
+    {
+        if (_view is null || _share is null) return;
+        List<RosterRow> rows = [.. _view.Rows.Where(r => !r.Skipped && r.Cells.Any(c => Shown(c).Any()))];
+        await ShareAsync(Spec($"{MonthName(_month)} roster", _view.Department, _view, rows), $"roster-{_month:yyyy-MM}.png");
+    }
+
+    async Task ShareNextAsync()
+    {
+        if (_next is not { } n || _share is null) return;
+        string title = n.Day == Today.AddDays(1) ? $"Tomorrow, {n.Day.ToString("dddd d MMMM", Au)}" : n.Day.ToString("dddd d MMMM", Au);
+        await ShareAsync(Spec(title, n.View.Department, n.View, n.Rows), $"roster-{n.Day:yyyy-MM-dd}.png");
+    }
+
+    async Task ShareAsync(object spec, string file)
+    {
+        try
+        {
+            string how = await _share!.InvokeAsync<string>("share", spec, file);
+            if (how != "cancelled")
+                Snackbar.Add(how switch { "copied" => "Copied the picture: paste it in the chat.", "shared" => "Shared.", _ => "This browser wouldn't copy a picture: it's downloaded instead." },
+                    Severity.Normal);
+        }
+        catch (JSException)
+        {
+            Snackbar.Add("Couldn't make the picture.", Severity.Warning);
+        }
+    }
+
+    async Task CopyNextAsync()
+    {
+        if (_next is not { } n) return;
+        System.Text.StringBuilder text = new($"{(n.Day == Today.AddDays(1) ? "Tomorrow's roster" : "Roster")}, {n.Day.ToString("dddd d MMMM", Au)}\n");
+        foreach (RosterRow row in n.Rows)
+        {
+            text.Append($"\n{row.Name}, {When.Time(row.Start)}\n");
+            foreach (RosterCell c in row.Cells.Where(c => Shown(c).Any()))
+                text.Append($"{c.Column}: {string.Join(", ", Shown(c))}\n");
+        }
+        await CopyTextAsync(text.ToString().TrimEnd(), "Copied: paste it in the chat.");
+    }
+
+    async Task CopyTextAsync(string text, string done)
+    {
+        try
+        {
+            await Js.InvokeVoidAsync("navigator.clipboard.writeText", text);
+            Snackbar.Add(done, Severity.Normal);
+        }
+        catch (JSException)
+        {
+            Snackbar.Add("This browser wouldn't copy.", Severity.Warning);
+        }
     }
 
     RosterLearningView? _learning;
@@ -610,22 +725,14 @@
     async Task CopyAsync()
     {
         if (_view is null) return;
-        System.Text.StringBuilder text = new($"Desk roster, {MonthName(_month)}\n");
-        foreach (RosterRow row in _view.Rows.Where(r => !r.Skipped && r.Cells.Any(c => c.People.Count > 0)))
+        System.Text.StringBuilder text = new($"{MonthName(_month)} roster\n");
+        foreach (RosterRow row in _view.Rows.Where(r => !r.Skipped && r.Cells.Any(c => Shown(c).Any())))
         {
             text.Append($"\n{row.Date.ToString("ddd d MMM", Au)}, {When.Time(row.Start)} {row.Name}\n");
-            foreach (RosterCell c in row.Cells.Where(c => c.People.Count > 0))
-                text.Append($"  {c.Column}: {string.Join(", ", c.People.Select(p => p.Name))}\n");
+            foreach (RosterCell c in row.Cells.Where(c => Shown(c).Any()))
+                text.Append($"  {c.Column}: {string.Join(", ", Shown(c))}\n");
         }
-        try
-        {
-            await Js.InvokeVoidAsync("navigator.clipboard.writeText", text.ToString());
-            Snackbar.Add("Copied the month.", Severity.Normal);
-        }
-        catch (JSException)
-        {
-            Snackbar.Add("This browser wouldn't copy: select the table instead.", Severity.Warning);
-        }
+        await CopyTextAsync(text.ToString().TrimEnd(), "Copied the month.");
     }
 
     // The hand-off read fresh from the server, so it says what Elvanto has now, not when the page was opened.
@@ -679,7 +786,11 @@
         if (_modal is not null) await _modal.InvokeVoidAsync("close", _dialog);
     }
 
-    public void Dispose() => _self?.Dispose();
+    public void Dispose()
+    {
+        _self?.Dispose();
+        _ = _share?.DisposeAsync();
+    }
 
     [JSInvokable]
     public void Closed()

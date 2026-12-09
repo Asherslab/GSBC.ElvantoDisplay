@@ -683,3 +683,14 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
   .trainee-cols { grid-template-columns: 1fr; }
   .steps li { font-size: 0.75rem; padding: 6px 4px; }
 }
+
+/* Share: a small menu under its button, for the team's chat. */
+.share-menu { position: relative; }
+.share-menu > summary { list-style: none; }
+.share-menu > summary::-webkit-details-marker { display: none; }
+.share-menu > summary::after { content: " ▾"; color: var(--muted); }
+.share-items {
+  position: absolute; z-index: 20; right: 0; top: calc(100% + 4px); display: grid; gap: 4px; min-width: 240px; padding: 8px;
+  background: var(--raised); border: 1px solid #464a54; box-shadow: 0 12px 28px rgb(0 0 0 / 0.5);
+}
+.share-items .btn { justify-content: flex-start; text-align: left; white-space: nowrap; }
