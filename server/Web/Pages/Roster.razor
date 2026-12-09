@@ -53,6 +53,8 @@
                 {
                     <button class="btn @(_view.Gaps > 0 ? "primary" : "")" @onclick="() => FillAsync(false)" disabled="@(_busy || _view.Gaps == 0)"
                             aria-busy="@(_busy ? "true" : "false")">@(_view.Gaps > 0 ? $"Fill {_view.Gaps} {(_view.Gaps == 1 ? "gap" : "gaps")}" : "No gaps")</button>
+                    <button class="btn quiet" @onclick="() => FillAsync(false, 3)" disabled="@_busy"
+                            title="Fill this month and the next two as a whole, keeping to away dates and everyone's rules">Fill 3 months</button>
                     @if (_view.Rows.Any(r => r.Cells.Any(c => c.People.Any(p => p.Auto))))
                     {
                         <button class="btn quiet" @onclick="() => FillAsync(true)" disabled="@_busy"
@@ -214,6 +216,43 @@
                     : "Teams and positions come from Elvanto's departments: change them there.")</p>
             }
         </section>
+
+        @if (_learning is { } learning)
+        {
+            <section aria-labelledby="learns">
+                <h2 class="h2" id="learns"><span>How it learns</span><span>@(learning.Lessons.Count > 0 ? learning.Lessons.Count.ToString() : "")</span></h2>
+                <p class="muted">When you replace an auto-fill pick, it asks why. "Spread out" and "a better fit" nudge these weights toward your choice: one answer a little, the same answer often a lot. The other reasons become rules (@learning.Rules so far). The lowest cost wins.</p>
+                <table class="weights">
+                    <thead><tr><th scope="col">It weighs</th><th scope="col" class="num">Start</th><th scope="col" class="num">Now</th></tr></thead>
+                    <tbody>
+                        @foreach (RosterWeightView w in learning.Weights.Where(w => w.Default != 0 || w.Learned != 0))
+                        {
+                            <tr class="@(Math.Abs(w.Learned - w.Default) >= 0.5 ? "moved" : "")">
+                                <td>@w.Label</td><td class="num">@w.Default.ToString("0.#")</td><td class="num">@w.Learned.ToString("0.#")</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+                @if (learning.Lessons.Count > 0)
+                {
+                    <div class="rows gap-top">
+                        @foreach (RosterLessonView l in learning.Lessons.Take(12))
+                        {
+                            <div class="row lesson-row">
+                                <div>
+                                    <div class="title">@l.To over @l.From</div>
+                                    <div class="detail">@l.Position, @l.Date.ToString("d MMM", Au) · @WhyText(l.Why) · @l.By</div>
+                                </div>
+                                @if (CanPlan)
+                                {
+                                    <button class="btn quiet small" @onclick="() => RemoveLessonAsync(l)" disabled="@_busy" title="Forget this: the weights are learned again without it">Forget</button>
+                                }
+                            </div>
+                        }
+                    </div>
+                }
+            </section>
+        }
     </aside>
 </div>
 
@@ -259,7 +298,12 @@
         Result<RosterMonthView> r = await Api.GetAsync<RosterMonthView>($"api/roster/month?m={_month:yyyy-MM}{(fresh ? "&fresh=true" : "")}");
         _view = r.Value ?? _view;
         _problem = r.Problem;
+        if (_learning is null) await LoadLearningAsync();
     }
+
+    RosterLearningView? _learning;
+
+    async Task LoadLearningAsync() => _learning = (await Api.GetAsync<RosterLearningView>("api/roster/learning")).Value ?? _learning;
 
     static string Link(DateOnly month) => month == ThisMonth ? "rosters" : $"rosters?m={month:yyyy-MM}";
 
@@ -338,6 +382,7 @@
             return;
         }
         _open = (row.Key, cell.Column);
+        _swap = null;
         _candidates = null;
         Result<List<RosterCandidate>> r = await Api.GetAsync<List<RosterCandidate>>(
             $"api/roster/candidates?key={Uri.EscapeDataString(row.Key)}&position={Uri.EscapeDataString(cell.PositionId!)}");
@@ -363,7 +408,11 @@
                 }
                 <button class="btn quiet small" @onclick="() => _open = null">Close</button>
             </div>
-            @if (_candidates is null)
+            @if (_swap is { } swap && swap.Key == row.Key && swap.Column == cell.Column)
+            {
+                @WhyStep(row, cell, swap.From, swap.To)
+            }
+            else if (_candidates is null)
             {
                 <div class="skeleton"></div>
             }
@@ -395,11 +444,86 @@
     {
         bool chosen = c.PersonId == current;
         <button class="candidate" aria-pressed="@(chosen ? "true" : "false")" disabled="@(_busy || c.Blocked is not null)"
-                @onclick="() => PickAsync(row, cell, c.PersonId)">
+                @onclick="() => ChooseAsync(row, cell, c)">
             <span class="name">@c.Name</span>
             <span class="why @(c.Blocked is not null ? "blocked" : "")">@(c.Blocked ?? string.Join(" · ", c.Notes.Where(n => !n.StartsWith("Not in Elvanto"))))</span>
         </button>
     };
+
+    // --- Replacing an auto-fill pick: why? -------------------------------------------------------------------------------
+
+    (string Key, string Column, RosterName From, RosterCandidate To)? _swap;
+    string? _swapOther;
+
+    /// <summary>Choosing someone over auto-fill's pick asks why first: the answer is how the planner learns.</summary>
+    async Task ChooseAsync(RosterRow row, RosterCell cell, RosterCandidate c)
+    {
+        if (cell.People.FirstOrDefault() is { Auto: true } auto && auto.PersonId != c.PersonId)
+        {
+            _swap = (row.Key, cell.Column, auto, c);
+            _swapOther = null;
+            return;
+        }
+        await PickAsync(row, cell, c.PersonId);
+    }
+
+    static string Position(string column) => column.Split(" - ")[0];
+
+    RenderFragment WhyStep(RosterRow row, RosterCell cell, RosterName from, RosterCandidate to) => __builder =>
+    {
+        string pos = Position(cell.Column);
+        List<RosterPersonView> people = [.. (_view?.People ?? []).Where(p => p.PersonId != from.PersonId && p.PersonId != to.PersonId)
+            .OrderBy(p => OnThatDay(row.Date, p.PersonId) ? 0 : 1).ThenBy(p => p.Name)];
+        <div class="why-step" role="group" aria-label="Why the change">
+            <p class="why-ask"><b>Why @to.Name, not @from.Name?</b> <span class="muted">Auto-fill chose @from.Name. What you say here is how it learns.</span></p>
+            <div class="reasons">
+                <button class="reason" @onclick="() => WhyAsync(row, cell, to, RosterWhy.Away)" disabled="@_busy">@from.Name is away that day<small>Recorded as away</small></button>
+                <button class="reason" @onclick="() => WhyAsync(row, cell, to, RosterWhy.NotPosition)" disabled="@_busy">@from.Name doesn't do @pos<small>Rule: never @pos</small></button>
+                <button class="reason" @onclick="() => WhyAsync(row, cell, to, RosterWhy.NotTeam)" disabled="@_busy">@from.Name would rather not do @row.Team<small>Weighed rule</small></button>
+                <button class="reason" @onclick="() => WhyAsync(row, cell, to, RosterWhy.Prefers)" disabled="@_busy">@to.Name likes @pos<small>Weighed rule</small></button>
+                <button class="reason" @onclick="() => WhyAsync(row, cell, to, RosterWhy.Spread)" disabled="@_busy">Spread the turns out more<small>Learns how much turns count</small></button>
+                <button class="reason" @onclick="() => WhyAsync(row, cell, to, RosterWhy.Fit)" disabled="@_busy">@to.Name is a better fit<small>Learns from the difference</small></button>
+            </div>
+            <div class="reason-pair">
+                <div class="field">
+                    <label for="other-@row.Key">Someone else</label>
+                    <select id="other-@row.Key" @bind="_swapOther">
+                        <option value="">Choose…</option>
+                        @foreach (RosterPersonView p in people)
+                        {
+                            <option value="@p.PersonId">@p.Name@(OnThatDay(row.Date, p.PersonId) ? " (on that day)" : "")</option>
+                        }
+                    </select>
+                </div>
+                <button class="btn" @onclick="() => WhyAsync(row, cell, to, RosterWhy.NotWith)" disabled="@(_busy || string.IsNullOrEmpty(_swapOther))">@from.Name shouldn't be on with them</button>
+                <button class="btn" @onclick="() => WhyAsync(row, cell, to, RosterWhy.With)" disabled="@(_busy || string.IsNullOrEmpty(_swapOther))">@to.Name serves with them</button>
+            </div>
+            <div class="why-foot">
+                <button class="btn quiet small" @onclick="() => WhyAsync(row, cell, to, RosterWhy.Once)" disabled="@_busy">Just this once</button>
+                <button class="btn quiet small" @onclick="() => _swap = null">Back</button>
+            </div>
+        </div>
+    };
+
+    bool OnThatDay(DateOnly date, string personId) =>
+        _view?.Rows.Where(r => r.Date == date).Any(r => r.Cells.Any(c => c.People.Any(p => p.PersonId == personId))) == true;
+
+    async Task WhyAsync(RosterRow row, RosterCell cell, RosterCandidate to, string why)
+    {
+        _busy = true;
+        Result<RosterPickResult> r = await Api.PostAsync<RosterPickResult>("api/roster/pick",
+            new RosterPickRequest(row.Key, cell.PositionId!, to.PersonId, why, why is RosterWhy.NotWith or RosterWhy.With ? _swapOther : null));
+        _busy = false;
+        _problem = r.Problem;
+        if (r.Value is { } done)
+        {
+            _swap = null;
+            _open = null;
+            Snackbar.Add(done.Learned is { } l ? $"{to.Name} on {cell.Column}. {l}." : $"{to.Name} on {cell.Column}.", Severity.Normal);
+        }
+        await LoadAsync();
+        await LoadLearningAsync();
+    }
 
     async Task PickAsync(RosterRow row, RosterCell cell, string? personId)
     {
@@ -412,18 +536,18 @@
         await LoadAsync();
     }
 
-    async Task FillAsync(bool redo)
+    async Task FillAsync(bool redo, int months = 1)
     {
         _busy = true;
         _said = null;
-        Result<RosterFillResult> r = await Api.PostAsync<RosterFillResult>("api/roster/fill", new RosterFillRequest($"{_month:yyyy-MM}", redo));
+        Result<RosterFillResult> r = await Api.PostAsync<RosterFillResult>("api/roster/fill", new RosterFillRequest($"{_month:yyyy-MM}", redo, months));
         _busy = false;
         _problem = r.Problem;
         if (r.Value is { } f)
             _said = (f.Filled, f.Left) switch
             {
                 (0, 0) => "Nothing to fill.",
-                (var n, 0) => $"Filled {n} {(n == 1 ? "position" : "positions")}. Check them, then enter them in Elvanto once it has the services.",
+                (var n, 0) => $"Filled {n} {(n == 1 ? "position" : "positions")}{(months > 1 ? $" over {months} months" : "")}. Check them, then enter them in Elvanto once it has the services.",
                 (var n, var l) => $"Filled {n}; {l} couldn't be: no one in the team is free. Choose someone, or set it to Nobody.",
             };
         _open = null;
@@ -520,6 +644,64 @@
                         title="Not rostered at all for now, without leaving the team in Elvanto">On hold</button>
                 <button class="btn" @onclick="() => SavePersonAsync(p)" disabled="@_busy">Save</button>
             </div>
+            <h3 class="h3">Rules</h3>
+            @if (p.Rules is { Count: > 0 } rules)
+            {
+                @foreach (RosterRuleView rule in rules)
+                {
+                    <div class="away-line rule-line">
+                        <span><span class="tag @(rule.Hard ? "amber" : "")">@(rule.Hard ? "Always" : "Weighed")</span> @rule.Text@(rule.Note is { } rn ? $": {rn}" : "")</span>
+                        <button class="btn quiet small" @onclick="() => RemoveRuleAsync(rule)" disabled="@_busy">Remove</button>
+                    </div>
+                }
+            }
+            else
+            {
+                <p class="hint muted">None yet. Add one here, or give a reason when you change an auto-fill pick.</p>
+            }
+            <div class="rule-add">
+                <div class="field">
+                    <label for="kind-@p.PersonId">New rule</label>
+                    <select id="kind-@p.PersonId" @bind="_ruleKind" @bind:after="() => _ruleArg = null">
+                        @foreach ((string kind, string label) in RuleKinds)
+                        {
+                            <option value="@kind">@label</option>
+                        }
+                    </select>
+                </div>
+                <div class="field">
+                    <label for="arg-@p.PersonId">@ArgLabel(_ruleKind)</label>
+                    @switch (_ruleKind)
+                    {
+                        case RosterRuleKinds.AvoidPosition or RosterRuleKinds.PreferPosition:
+                            <select id="arg-@p.PersonId" @bind="_ruleArg"><option value="">Choose…</option>
+                                @foreach (string n in _view?.PositionNames ?? []) { <option value="@n">@n</option> }</select>
+                            break;
+                        case RosterRuleKinds.AvoidTeam or RosterRuleKinds.PreferTeam:
+                            <select id="arg-@p.PersonId" @bind="_ruleArg"><option value="">Choose…</option>
+                                @foreach (string t in _view?.Teams ?? []) { <option value="@t">@t</option> }</select>
+                            break;
+                        case RosterRuleKinds.With or RosterRuleKinds.NotWith:
+                            <select id="arg-@p.PersonId" @bind="_ruleArg"><option value="">Choose…</option>
+                                @foreach (RosterPersonView o in (_view?.People ?? []).Where(o => o.PersonId != p.PersonId)) { <option value="@o.PersonId">@o.Name</option> }</select>
+                            break;
+                        case RosterRuleKinds.AvoidWeek:
+                            <select id="arg-@p.PersonId" @bind="_ruleArg"><option value="">Choose…</option>
+                                @for (int w = 1; w <= 5; w++) { int week = w; <option value="@week">@(new[] { "", "First", "Second", "Third", "Fourth", "Fifth" }[week])</option> }</select>
+                            break;
+                        default:
+                            <input id="arg-@p.PersonId" type="number" min="1" max="@(_ruleKind == RosterRuleKinds.Gap ? 12 : 31)" @bind="_ruleArg" />
+                            break;
+                    }
+                </div>
+                @if (!RosterRuleKinds.SoftOnly.Contains(_ruleKind))
+                {
+                    <button type="button" class="toggle" aria-pressed="@(_ruleHard ? "true" : "false")" @onclick="() => _ruleHard = !_ruleHard"
+                            title="Always: auto-fill never breaks it. Otherwise it's weighed against everything else.">Always</button>
+                }
+                <button class="btn" @onclick="() => AddRuleAsync(p)" disabled="@(_busy || string.IsNullOrWhiteSpace(_ruleArg))">Add</button>
+            </div>
+            <h3 class="h3">Away</h3>
             @foreach (RosterAwayView a in p.Away)
             {
                 <div class="away-line">
@@ -542,8 +724,83 @@
                 </div>
                 <button class="btn" @onclick="() => AddAwayAsync(p)" disabled="@(_busy || _awayFrom is null)">Add</button>
             </div>
-            <p class="hint muted">Planned services while they're away stay as they are: clear them, or Redo the auto-fill.</p>
+            <p class="hint muted">Auto-fill replaces its own picks that a new away date or "Always" rule breaks, next time it fills. Picks made by a person stay, flagged.</p>
         </div>
+    };
+
+    string _ruleKind = RosterRuleKinds.PreferTeam;
+    string? _ruleArg;
+    bool _ruleHard;
+
+    static readonly (string Kind, string Label)[] RuleKinds =
+    [
+        (RosterRuleKinds.PreferTeam, "Prefers a team"),
+        (RosterRuleKinds.AvoidTeam, "Not a team"),
+        (RosterRuleKinds.PreferPosition, "Prefers a position"),
+        (RosterRuleKinds.AvoidPosition, "Not a position"),
+        (RosterRuleKinds.With, "Serves with"),
+        (RosterRuleKinds.NotWith, "Not the same day as"),
+        (RosterRuleKinds.AvoidWeek, "Not a week of the month"),
+        (RosterRuleKinds.PerMonth, "About this many a month"),
+        (RosterRuleKinds.Gap, "Weeks between turns, at least"),
+    ];
+
+    static string ArgLabel(string kind) => kind switch
+    {
+        RosterRuleKinds.AvoidPosition or RosterRuleKinds.PreferPosition => "Position",
+        RosterRuleKinds.AvoidTeam or RosterRuleKinds.PreferTeam => "Team",
+        RosterRuleKinds.With or RosterRuleKinds.NotWith => "Who",
+        RosterRuleKinds.AvoidWeek => "Week",
+        RosterRuleKinds.Gap => "Weeks",
+        _ => "How many",
+    };
+
+    async Task AddRuleAsync(RosterPersonView p)
+    {
+        _busy = true;
+        Result<RosterRuleView> r = await Api.PostAsync<RosterRuleView>("api/roster/rule", new RosterRuleRequest(p.PersonId, _ruleKind, _ruleArg!, _ruleHard));
+        _busy = false;
+        _problem = r.Problem;
+        if (r.Value is { } rule)
+        {
+            Snackbar.Add($"{p.Name}: {rule.Text}.", Severity.Normal);
+            _ruleArg = null;
+            _ruleHard = false;
+        }
+        await LoadAsync();
+        await LoadLearningAsync();
+    }
+
+    async Task RemoveRuleAsync(RosterRuleView rule)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/roster/rule/remove", new RosterRuleIdRequest(rule.Id));
+        _busy = false;
+        _problem = r.Problem;
+        await LoadAsync();
+        await LoadLearningAsync();
+    }
+
+    async Task RemoveLessonAsync(RosterLessonView lesson)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/roster/lesson/remove", new RosterLessonIdRequest(lesson.Id));
+        _busy = false;
+        _problem = r.Problem;
+        await LoadLearningAsync();
+    }
+
+    static string WhyText(string why) => why switch
+    {
+        RosterWhy.Away => "away",
+        RosterWhy.NotPosition => "doesn't do the position",
+        RosterWhy.NotTeam => "would rather not do the team",
+        RosterWhy.NotWith => "not with someone",
+        RosterWhy.Prefers => "likes the position",
+        RosterWhy.With => "serves with someone",
+        RosterWhy.Spread => "spread the turns out",
+        RosterWhy.Fit => "a better fit",
+        _ => "just this once",
     };
 
     async Task SavePersonAsync(RosterPersonView p)

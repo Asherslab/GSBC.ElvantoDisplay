@@ -560,3 +560,28 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
   .roster td:has(> .cell) { padding-left: 0; }
   .roster .cell { padding-left: 12px; }
 }
+
+/* Roster: why a planner replaced an auto-fill pick; rules; how it learns */
+.why-step { display: grid; gap: 12px; padding: 4px 0; }
+.why-ask { margin: 0; }
+.reasons { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px; }
+.reason {
+  display: grid; gap: 2px; min-height: 44px; padding: 8px 10px; text-align: left; cursor: pointer; font: inherit;
+  background: var(--ground); border: 1px solid var(--rule); color: var(--bone);
+  transition: border-color 150ms ease-out, background-color 150ms ease-out;
+}
+.reason:hover:not(:disabled) { border-color: var(--amber); background: var(--raised-2); }
+.reason:disabled { cursor: not-allowed; opacity: 0.55; }
+.reason small { color: var(--muted); font-size: var(--t-small); }
+.reason-pair { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; }
+.why-foot { display: flex; gap: 8px; }
+.rule-line { color: var(--bone); }
+.rule-line .tag { margin-right: 6px; }
+.rule-add { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; margin-bottom: 12px; }
+.rule-add .field { min-width: 140px; }
+.person-edit .h3 { margin: 14px 0 6px; font-size: var(--t-caps); letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); }
+.weights { width: 100%; border-collapse: collapse; font-size: var(--t-small); margin-top: 8px; }
+.weights th, .weights td { padding: 5px 4px; border-bottom: 1px solid var(--rule); text-align: left; }
+.weights .num { text-align: right; font-variant-numeric: tabular-nums; }
+.weights tr.moved td { color: var(--amber); }
+.lesson-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
