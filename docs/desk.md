@@ -57,8 +57,9 @@ station's task; it is recorded as ticked by the Director.
 - **Sub-tasks** (decided 2026-12-09): a task can have sub-tasks, one level deep ("Set up sermon slides": check the
   graphic, print the notes, enter the verses). Each is a task of its own (title, hint, guide, due time, Director's
   check), always at its task's station and before or after with it, and ticked on its own: on the screen, on Live, or
-  by the Director. Ticking the last open one ticks the task; unticking or reopening one reopens it; the task can still
-  be ticked as a whole. Turning the task off for a service turns its sub-tasks off; removing it removes them. The
+  by the Director. Ticking the last open one ticks the task, and the task can't be ticked any other way (its box waits
+  until they're all done: the web and the screens' firmware show it so, and the server refuses it); unticking or
+  reopening one reopens it. Turning the task off for a service turns its sub-tasks off; removing it removes them. The
   screens get them inside their task ("sub"), so firmware from before them shows the task as it was.
 - **Ticks** are stored by service and task, with who (station, Director, or person), when, and a copy of the
   task's title, so history survives template edits.
