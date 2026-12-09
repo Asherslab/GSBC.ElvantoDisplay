@@ -29,13 +29,17 @@ namespace GSBC.ElvantoDisplay.Server.Checklists;
 /// A station's screen never sees "c" on its own tasks: the station never sees the Director's check.
 /// "who": the people rostered in Elvanto on the position named like the station ("Live Stream" is the Livestream
 /// station: case, spaces and punctuation don't count), joined with ", "; "" when nobody is or no position matches.
+/// "train": the trainees on the service (docs/desk.md, "Training"), for "How did they go?": on a station's screen those on
+/// that station, on the Director's all of them. <c>{"p": person id, "n": name, "s": station, "st": stage, "v": this
+/// screen's check-in for them at this service ("" none)}</c>. Check-ins: <c>POST /device/checkin</c>.
 /// </remarks>
 public static class ScreenChecklists
 {
     static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = null };
 
     /// <summary>The screen's checklist and its version, or null: it has no station.</summary>
-    internal static async Task<(object Body, string Version)?> ForAsync(DeskDbContext db, RunSheetCache cache, WikiLinks links, Guid deviceId, CancellationToken ct = default)
+    internal static async Task<(object Body, string Version)?> ForAsync(DeskDbContext db, RunSheetCache cache, WikiLinks links, Guid deviceId,
+        GSBC.ElvantoDisplay.Server.Rosters.IRosterSource? rosters = null, CancellationToken ct = default)
     {
         if (await db.Devices.AsNoTracking().Where(d => d.Id == deviceId).Select(d => d.StationId).FirstOrDefaultAsync(ct) is not { } stationId
             || await db.Stations.AsNoTracking().FirstOrDefaultAsync(s => s.Id == stationId, ct) is not { } station)
@@ -70,6 +74,22 @@ public static class ScreenChecklists
             body["name"] = Html.Ascii(service.Name);
             body["start"] = service.Start.ToUnixTimeSeconds();
             body["tasks"] = view.Stations.FirstOrDefault(s => s.StationId == stationId)?.Tasks.Select(t => Task(t, overview)).ToList() ?? [];
+            if (rosters?.Cached?.Services.FirstOrDefault(s => s.Id == service.Id) is { } elvanto)
+            {
+                var trainees = GSBC.ElvantoDisplay.Server.Rosters.RosterPlan.TraineesOn(elvanto, await db.RosterTrainings.AsNoTracking().ToListAsync(ct))
+                    .Where(t => overview || GSBC.ElvantoDisplay.Server.Rosters.RosterPlan.Key(t.Station) == GSBC.ElvantoDisplay.Server.Rosters.RosterPlan.Key(station.Name))
+                    .ToList();
+                if (trainees.Count > 0)
+                {
+                    List<RosterCheckIn> mine = await db.RosterCheckIns.AsNoTracking()
+                        .Where(c => c.ServiceId == service.Id && c.Station == station.Name).OrderByDescending(c => c.At).ToListAsync(ct);
+                    body["train"] = trainees.Select(t => new
+                    {
+                        p = t.PersonId, n = Html.Ascii(t.Name), s = Html.Ascii(t.Station), st = t.Stage,
+                        v = mine.FirstOrDefault(c => c.PersonId == t.PersonId && c.Position == t.Station)?.Verdict ?? "",
+                    }).ToList();
+                }
+            }
             if (overview)
             {
                 body["stations"] = view.Stations.Where(s => s.StationId != stationId && s.Tasks.Count > 0)
@@ -97,8 +117,8 @@ public static class ScreenChecklists
     {
         RouteGroupBuilder screen = app.MapGroup("/device").RequireAuthorization(p => p.AddAuthenticationSchemes(DeviceAuthentication.SchemeName).RequireAuthenticatedUser());
 
-        screen.MapGet("/checklist", async (HttpContext http, DeskDbContext db, RunSheetCache cache, WikiLinks links) =>
-            DeviceAuthentication.DeviceId(http.User) is { } id && await ForAsync(db, cache, links, id, http.RequestAborted) is { } list
+        screen.MapGet("/checklist", async (HttpContext http, DeskDbContext db, RunSheetCache cache, WikiLinks links, GSBC.ElvantoDisplay.Server.Rosters.IRosterSource rosters) =>
+            DeviceAuthentication.DeviceId(http.User) is { } id && await ForAsync(db, cache, links, id, rosters, http.RequestAborted) is { } list
                 ? Results.Json(list.Body, Json)
                 : Results.NoContent());
 
@@ -118,6 +138,8 @@ public static class ScreenChecklists
             return Results.NoContent();
         });
 
+        screen.MapPost("/checkin", CheckInAsync);
+
         screen.MapPost("/check", async (ScreenCheck check, HttpContext http, DeskDbContext db, RunSheetCache cache, Changes changes) =>
         {
             if (await StationAsync(http, db) is not { Kind: StationKind.Overview })
@@ -131,6 +153,37 @@ public static class ScreenChecklists
         });
     }
 
+    /// <summary>
+    /// How a trainee went, from a station's screen (as their mentor) or the Director's. At: Unix seconds, for one queued
+    /// while offline. The screen's own latest one shows on it; a later one replaces it there.
+    /// </summary>
+    static async Task<IResult> CheckInAsync(ScreenCheckIn r, HttpContext http, DeskDbContext db, RunSheetCache cache, GSBC.ElvantoDisplay.Server.Rosters.IRosterSource rosters, Changes changes)
+    {
+        if (await StationAsync(http, db) is not { } station)
+            return Results.Json(new { error = "This screen has no station." }, statusCode: StatusCodes.Status403Forbidden);
+        if (!RosterVerdicts.All.Contains(r.Verdict))
+            return Results.Json(new { error = "How did they go: more-time, getting-there or ready." }, statusCode: StatusCodes.Status400BadRequest);
+        bool director = station.Kind == StationKind.Overview;
+        if (!director && GSBC.ElvantoDisplay.Server.Rosters.RosterPlan.Key(r.Station) != GSBC.ElvantoDisplay.Server.Rosters.RosterPlan.Key(station.Name))
+            return Results.Json(new { error = "That is another station's trainee." }, statusCode: StatusCodes.Status403Forbidden);
+        if (rosters.Cached?.Services.FirstOrDefault(s => s.Id == r.Service) is not { } service
+            || GSBC.ElvantoDisplay.Server.Rosters.RosterPlan.TraineesOn(service, await db.RosterTrainings.AsNoTracking().ToListAsync())
+                .FirstOrDefault(t => t.PersonId == r.Person && GSBC.ElvantoDisplay.Server.Rosters.RosterPlan.Key(t.Station) == GSBC.ElvantoDisplay.Server.Rosters.RosterPlan.Key(r.Station)) is not { } trainee)
+            return Results.Json(new { error = "They aren't training on that service." }, statusCode: StatusCodes.Status404NotFound);
+        string who = Who(cache.Roster.FirstOrDefault(s => s.Id == service.Id)?.Positions ?? [], director ? "Director" : station.Name);
+        DateTimeOffset at = r.At is > 0 and var t ? DateTimeOffset.FromUnixTimeSeconds(t) : DateTimeOffset.UtcNow;
+        db.RosterCheckIns.Add(new RosterCheckIn
+        {
+            Id = Guid.NewGuid(), PersonId = trainee.PersonId, PersonName = trainee.Name, Position = trainee.Station, ServiceId = service.Id,
+            Date = GSBC.ElvantoDisplay.Server.Rosters.RosterPlan.Day(service.Start), Stage = trainee.Stage, Verdict = r.Verdict,
+            By = who.Length > 0 ? $"{who} ({(director ? "Director" : station.Name)} screen)" : $"{station.Name} screen",
+            Role = director ? RosterCheckInRoles.Director : RosterCheckInRoles.Mentor, Source = "screen", Station = station.Name, At = at,
+        });
+        await db.SaveChangesAsync();
+        changes.Signal();
+        return Results.NoContent();
+    }
+
     static async Task<Station?> StationAsync(HttpContext http, DeskDbContext db) =>
         DeviceAuthentication.DeviceId(http.User) is { } id
         && await db.Devices.AsNoTracking().Where(d => d.Id == id).Select(d => d.StationId).FirstOrDefaultAsync() is { } sid
@@ -141,4 +194,7 @@ public static class ScreenChecklists
     public sealed record ScreenTick(string Service, Guid Task, bool Done, long At = 0);
 
     public sealed record ScreenCheck(string Service, Guid Task, bool Reopen);
+
+    /// <summary>A screen's check-in on a trainee: the service, the person, their station, a verdict (RosterVerdicts).</summary>
+    public sealed record ScreenCheckIn(string Service, string Person, string Station, string Verdict, long At = 0);
 }

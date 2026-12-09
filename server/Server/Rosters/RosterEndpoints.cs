@@ -173,6 +173,8 @@ public static class RosterEndpoints
             return Results.Ok(new RosterFillResult(save.Count, left));
         });
 
+        app.MapRosterTraining(read, plan);
+
         plan.MapPost("/skip", async (RosterSkipRequest r, IRosterSource source, DeskDbContext db, CancellationToken ct) =>
         {
             (RosterPlan roster, _) = await LoadAsync(source, db, false, ct);
@@ -351,7 +353,10 @@ public static class RosterEndpoints
             await db.RosterPeople.AsNoTracking().ToListAsync(ct),
             DateTimeOffset.UtcNow,
             await db.RosterRules.AsNoTracking().ToListAsync(ct),
-            await db.RosterLessons.AsNoTracking().ToListAsync(ct));
+            await db.RosterLessons.AsNoTracking().ToListAsync(ct),
+            await db.RosterTrainings.AsNoTracking().ToListAsync(ct),
+            await db.RosterCheckIns.AsNoTracking().ToListAsync(ct),
+            await db.RosterAdvanced.AsNoTracking().Where(a => a.Date >= from).ToListAsync(ct));
         return (plan, data);
     }
 

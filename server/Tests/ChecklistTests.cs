@@ -6,6 +6,7 @@ using GSBC.ElvantoDisplay.Contracts;
 using GSBC.ElvantoDisplay.Server;
 using GSBC.ElvantoDisplay.Server.Checklists;
 using GSBC.ElvantoDisplay.Server.Data;
+using GSBC.ElvantoDisplay.Server.Rosters;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace GSBC.ElvantoDisplay.Tests;
@@ -193,6 +194,60 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
         // The Director's screen ticks another station's task.
         Assert.Equal(HttpStatusCode.NoContent, (await Screen(director, HttpMethod.Post, "/device/tick", new { service = today, task = slides.Id, done = true })).StatusCode);
         Assert.Equal("Director", State(await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>(), slides.Id).DoneBy);
+    }
+
+    [Fact]
+    public async Task A_trainee_on_the_service_gets_a_check_in_from_their_station_and_the_director()
+    {
+        (string today, _) = await ServicesAsync();
+        HttpClient editor = await desk.SignedInAsync(Permissions.Tasks, Permissions.Fleet);
+        string mixer = await EnrolAndApprove(editor, "aa:bb:cc:00:10:11", "Mixer screen t" + Sunday.Id, Mixer);
+        string director = await EnrolAndApprove(editor, "aa:bb:cc:00:10:12", "Director screen t" + Sunday.Id, Director);
+        // Elvanto has Tess on the Mixer's trainee seat at today's service; she's watching, here.
+        DeskPosition seat = new("am/mixer-trainee", "Production Ministry", "Sunday AM", "Mixer - Trainee"), main = new("am/mixer", "Production Ministry", "Sunday AM", "Mixer");
+        string tess = "tess-" + Sunday.Id;
+        var start = desk.Services.GetRequiredService<RunSheetCache>().Current!.Start;
+        desk.Roster.Data = new RosterData(
+            [new ElvantoService(today, "Morning Service", start, Sunday, [main, seat],
+                [new DeskAssignment(main.Id, "asher", "Asher Parry"), new DeskAssignment(seat.Id, tess, "Tess Trainee")])],
+            [new ElvantoPerson(tess, "Tess Trainee", [seat])], start.AddMonths(-6), DateTimeOffset.UtcNow);
+        using (IServiceScope scope = desk.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DeskDbContext>();
+            db.RosterTrainings.Add(new RosterTraining
+            {
+                Id = Guid.NewGuid(), PersonId = tess, PersonName = "Tess Trainee", Position = "Mixer", Stage = RosterStages.Watching,
+                StartedAt = DateTimeOffset.UtcNow, StageAt = DateTimeOffset.UtcNow, UpdatedAt = DateTimeOffset.UtcNow, UpdatedBy = "t",
+            });
+            await db.SaveChangesAsync();
+        }
+
+        JsonElement list = await (await Screen(mixer, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>();
+        JsonElement trainee = Assert.Single(list.GetProperty("train").EnumerateArray());
+        Assert.Equal((tess, "Tess Trainee", "Mixer", "watching", ""), (trainee.GetProperty("p").GetString(), trainee.GetProperty("n").GetString(),
+            trainee.GetProperty("s").GetString(), trainee.GetProperty("st").GetString(), trainee.GetProperty("v").GetString()));
+        Assert.Equal(HttpStatusCode.NoContent, (await Screen(mixer, HttpMethod.Post, "/device/checkin",
+            new { service = today, person = tess, station = "Mixer", verdict = RosterVerdicts.GettingThere })).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await Screen(mixer, HttpMethod.Post, "/device/checkin",
+            new { service = today, person = tess, station = "Presenter PC", verdict = RosterVerdicts.Ready })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Screen(mixer, HttpMethod.Post, "/device/checkin",
+            new { service = today, person = tess, station = "Mixer", verdict = "great" })).StatusCode);
+        list = await (await Screen(mixer, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>();
+        Assert.Equal(RosterVerdicts.GettingThere, list.GetProperty("train")[0].GetProperty("v").GetString());
+
+        // The Director's screen sees her too, without the Mixer's check-in, and gives its own.
+        JsonElement overview = await (await Screen(director, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>();
+        Assert.Equal("", Assert.Single(overview.GetProperty("train").EnumerateArray()).GetProperty("v").GetString());
+        Assert.Equal(HttpStatusCode.NoContent, (await Screen(director, HttpMethod.Post, "/device/checkin",
+            new { service = today, person = tess, station = "Mixer", verdict = RosterVerdicts.Ready })).StatusCode);
+        using (IServiceScope scope = desk.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DeskDbContext>();
+            List<RosterCheckIn> checkIns = [.. db.RosterCheckIns.Where(c => c.PersonId == tess).OrderBy(c => c.At)];
+            Assert.Equal([(RosterCheckInRoles.Mentor, RosterVerdicts.GettingThere), (RosterCheckInRoles.Director, RosterVerdicts.Ready)],
+                checkIns.Select(c => (c.Role, c.Verdict)));
+            Assert.Equal("Asher Parry (Mixer screen)", checkIns[0].By);
+        }
     }
 
     [Fact]

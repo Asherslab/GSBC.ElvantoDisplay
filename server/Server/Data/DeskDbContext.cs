@@ -509,6 +509,79 @@ public sealed class RosterRule
 /// A planner replacing an auto-fill pick, and why: what the planner learns from. <see cref="Suggested"/> and
 /// <see cref="Chosen"/> are what the planner weighed for each (feature name to value, as JSON), at the time.
 /// </summary>
+/// <summary>
+/// Someone training on a station (docs/desk.md, "Training"): one per person and station, gone once they're trained (the
+/// position is then theirs, in <see cref="RosterPerson.Positions"/>) or stop.
+/// </summary>
+public sealed class RosterTraining
+{
+    public Guid Id { get; set; }
+
+    public string PersonId { get; set; } = "";
+
+    public string PersonName { get; set; } = "";
+
+    /// <summary>The station's position, by name, without "- Trainee": "Mixer".</summary>
+    public string Position { get; set; } = "";
+
+    /// <summary>One of RosterStages.Training.</summary>
+    public string Stage { get; set; } = "";
+
+    /// <summary>About how many turns a month auto-fill gives them; null: two.</summary>
+    public int? PerMonth { get; set; }
+
+    public string? Note { get; set; }
+
+    public DateTimeOffset StartedAt { get; set; }
+
+    /// <summary>When they reached this stage.</summary>
+    public DateTimeOffset StageAt { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public string UpdatedBy { get; set; } = "";
+}
+
+/// <summary>How a trainee went on a service: from the mentor's or the director's screen, the web or Claude.</summary>
+public sealed class RosterCheckIn
+{
+    public Guid Id { get; set; }
+
+    public string PersonId { get; set; } = "";
+
+    public string PersonName { get; set; } = "";
+
+    /// <summary>The station's position, by name: "Mixer".</summary>
+    public string Position { get; set; } = "";
+
+    /// <summary>Elvanto's service id, when it was for one.</summary>
+    public string? ServiceId { get; set; }
+
+    public DateOnly Date { get; set; }
+
+    /// <summary>Their stage then.</summary>
+    public string Stage { get; set; } = "";
+
+    /// <summary>One of RosterVerdicts.All.</summary>
+    public string Verdict { get; set; } = "";
+
+    public string? Note { get; set; }
+
+    /// <summary>Who: the person signed in, or the screen's station and who was rostered on it.</summary>
+    public string By { get; set; } = "";
+
+    /// <summary>One of RosterCheckInRoles.All.</summary>
+    public string Role { get; set; } = "";
+
+    /// <summary>screen, web or mcp.</summary>
+    public string Source { get; set; } = "";
+
+    /// <summary>The screen's station, for one from a screen: its own check-in shows on it.</summary>
+    public string? Station { get; set; }
+
+    public DateTimeOffset At { get; set; }
+}
+
 public sealed class RosterLesson
 {
     public Guid Id { get; set; }
@@ -556,6 +629,21 @@ public sealed class RosterPerson
     /// Null until a planner sets them, and until then the names of their positions in Elvanto.
     /// </summary>
     public List<string>? Positions { get; set; }
+
+    /// <summary>The positions they're an advanced operator on, by name: put on services marked advanced. Never shown to the team.</summary>
+    public List<string>? Advanced { get; set; }
+}
+
+/// <summary>A service marked as needing advanced operators (a high-stress event): by its slot, as skips are.</summary>
+public sealed class RosterAdvanced
+{
+    public string Slot { get; set; } = "";
+
+    public DateOnly Date { get; set; }
+
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public string UpdatedBy { get; set; } = "";
 }
 
 public enum DeviceCodeStatus { Pending, Approved, Denied, Collected }
@@ -624,6 +712,9 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
     public DbSet<RosterPerson> RosterPeople => Set<RosterPerson>();
     public DbSet<RosterRule> RosterRules => Set<RosterRule>();
     public DbSet<RosterLesson> RosterLessons => Set<RosterLesson>();
+    public DbSet<RosterTraining> RosterTrainings => Set<RosterTraining>();
+    public DbSet<RosterAdvanced> RosterAdvanced => Set<RosterAdvanced>();
+    public DbSet<RosterCheckIn> RosterCheckIns => Set<RosterCheckIn>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
     protected override void OnModelCreating(ModelBuilder builder)
@@ -769,6 +860,22 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
         {
             e.ToTable("RosterLessons");
             e.HasIndex(l => l.CreatedAt);
+        });
+        builder.Entity<RosterAdvanced>(e =>
+        {
+            e.ToTable("RosterAdvanced");
+            e.HasKey(a => a.Slot);
+        });
+        builder.Entity<RosterTraining>(e =>
+        {
+            e.ToTable("RosterTrainings");
+            e.HasIndex(t => new { t.PersonId, t.Position }).IsUnique();
+        });
+        builder.Entity<RosterCheckIn>(e =>
+        {
+            e.ToTable("RosterCheckIns");
+            e.HasIndex(c => new { c.PersonId, c.Position });
+            e.HasIndex(c => c.ServiceId);
         });
         builder.Entity<DeviceCode>(e =>
         {

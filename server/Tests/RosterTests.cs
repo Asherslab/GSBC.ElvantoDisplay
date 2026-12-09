@@ -92,8 +92,9 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
     }
 
     static RosterPlan Plan(RosterData data, IEnumerable<RosterPick>? picks = null, IEnumerable<RosterAway>? away = null, IEnumerable<RosterPerson>? rules = null,
-        IEnumerable<RosterSkip>? skips = null, IEnumerable<RosterRule>? personRules = null, IEnumerable<RosterLesson>? lessons = null) =>
-        new(data, Stations, picks ?? [], skips ?? [], away ?? [], rules ?? [], DateTimeOffset.UtcNow, personRules, lessons);
+        IEnumerable<RosterSkip>? skips = null, IEnumerable<RosterRule>? personRules = null, IEnumerable<RosterLesson>? lessons = null,
+        IEnumerable<RosterTraining>? training = null, IEnumerable<RosterCheckIn>? checkIns = null, IEnumerable<RosterAdvanced>? advanced = null) =>
+        new(data, Stations, picks ?? [], skips ?? [], away ?? [], rules ?? [], DateTimeOffset.UtcNow, personRules, lessons, training, checkIns, advanced);
 
     static RosterRule R(string person, string kind, string arg, bool hard = false, string? argName = null) => new()
     {
@@ -265,6 +266,90 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
         RosterPlan handed = Plan(data, picks: [cat], rules: [new RosterPerson { PersonId = "cat", PersonName = "Cat Clark", Positions = ["Director"] }]);
         Assert.Contains(handed.ToEnter().SelectMany(g => g.Lines), l => l.PersonId == "cat" && l.NotInElvanto);
         Assert.Contains("Elvanto doesn't have them in", handed.Handoff(DateTimeOffset.UtcNow).Text);
+    }
+
+    static RosterTraining Training(string person, string position, string stage, int? perMonth = null) => new()
+    {
+        Id = Guid.NewGuid(), PersonId = person, PersonName = Everyone.Single(e => e.Id == person).Name, Position = position, Stage = stage, PerMonth = perMonth,
+        StartedAt = DateTimeOffset.UtcNow.AddMonths(-1), StageAt = DateTimeOffset.UtcNow.AddMonths(-1), UpdatedAt = DateTimeOffset.UtcNow, UpdatedBy = "t",
+    };
+
+    [Fact]
+    public void A_trainee_watching_gets_their_turns_on_the_trainee_seat_beside_someone_on_the_station()
+    {
+        RosterData data = Data(crews: false);
+        (int year, int month) = NextMonth();
+        RosterPlan plan = Plan(data, training: [Training("cat", "Mixer", RosterStages.Watching, perMonth: 2)]);
+        (List<RosterPick> save, _, _) = plan.Fill(year, month, redo: false, "Tester");
+        List<RosterPick> seats = [.. save.Where(p => p.PersonId == "cat" && p.PositionId.EndsWith("/Mixer - Trainee"))];
+        Assert.Equal(2, seats.Count);
+        foreach (RosterPick seat in seats)
+        {
+            RosterPick mentor = save.Single(p => p.Slot == seat.Slot && p.PositionId == seat.PositionId.Replace(" - Trainee", ""));
+            Assert.NotEqual("cat", mentor.PersonId);
+            Assert.DoesNotContain(save, p => p.Slot == seat.Slot && p.PersonId == "cat" && p != seat);   // nothing else at that service
+        }
+        Assert.True(Math.Abs(seats[0].Date.DayNumber - seats[1].Date.DayNumber) >= 7);   // spread out
+        // Never on the Mixer itself while watching.
+        Assert.DoesNotContain(save, p => p.PersonId == "cat" && p.PositionId.EndsWith("/Mixer"));
+
+        RosterTraineeView view = Plan(data, picks: save, training: [Training("cat", "Mixer", RosterStages.Watching, perMonth: 2)]).Training().Trainees.Single();
+        Assert.Equal(2, view.Turns.Count(t => t.Upcoming && t.Planned));
+        Assert.All(view.Turns.Where(t => t.Upcoming), t => Assert.NotNull(t.Mentor));
+    }
+
+    [Fact]
+    public void On_their_own_a_trainee_takes_the_position_only_with_a_director_and_never_at_an_advanced_service()
+    {
+        RosterData data = Data(crews: false);
+        (int year, int month) = NextMonth();
+        RosterPlan.Slot first = Plan(data).Slots.First(s => s.Date.Year == year && s.Date.Month == month);
+        RosterAdvanced advanced = new() { Slot = first.Key, Date = first.Date, UpdatedAt = DateTimeOffset.UtcNow, UpdatedBy = "t" };
+        List<RosterPerson> people =
+        [
+            new() { PersonId = "ann", PersonName = "Ann Archer", Advanced = ["Presenter PC", "Mixer", "Live Stream", "Director"] },
+            new() { PersonId = "ben", PersonName = "Ben Brown", Advanced = ["Presenter PC", "Mixer", "Live Stream", "Director"] },
+        ];
+        RosterPlan plan = Plan(data, rules: people, training: [Training("cat", "Mixer", RosterStages.Solo), Training("dan", "Mixer", RosterStages.Watching)],
+            advanced: [advanced]);
+        Assert.Contains("mixer", plan.Does("cat"));
+        (List<RosterPick> save, _, _) = plan.Fill(year, month, redo: false, "Tester");
+        RosterPlan after = Plan(data, picks: save, rules: people, training: [Training("cat", "Mixer", RosterStages.Solo)], advanced: [advanced]);
+        foreach (RosterPick p in save.Where(p => p.PersonId == "cat" && p.PositionId.EndsWith("/Mixer")))
+        {
+            RosterPlan.Slot slot = after.Find(p.Slot)!;
+            Assert.Contains(save, d => d.Slot == p.Slot && d.PositionId.EndsWith("/Director"));
+            Assert.NotEqual(first.Key, p.Slot);
+        }
+        // The advanced service: Ann and Ben on it, no one training, and the two who aren't advanced flagged.
+        List<RosterPick> there = [.. save.Where(p => p.Slot == first.Key)];
+        Assert.Contains(there, p => p.PersonId == "ann");
+        Assert.Contains(there, p => p.PersonId == "ben");
+        Assert.DoesNotContain(there, p => p.PositionId.Contains("Trainee") || p.PersonId == "cat");
+        RosterRow row = after.Month(year, month, DateTimeOffset.UtcNow).Rows.Single(r => r.Key == first.Key);
+        Assert.True(row.Advanced);
+        Assert.Equal(2, row.Cells.SelectMany(c => c.People).Count(n => n.Flag is not null));
+        Assert.All(row.Cells.SelectMany(c => c.People), n => Assert.Null(n.Warn));   // flagged, not held back
+    }
+
+    [Fact]
+    public void Training_flags_who_is_ready_and_suggests_who_Elvanto_has_had_training()
+    {
+        RosterData data = Data(crews: false);
+        RosterTraining eve = Training("eve", "Director", RosterStages.Running);
+        RosterCheckIn Ready(string role) => new()
+        {
+            Id = Guid.NewGuid(), PersonId = "eve", PersonName = "Eve Evans", Position = "Director", Date = Today, Stage = RosterStages.Running,
+            Verdict = RosterVerdicts.Ready, By = "t", Role = role, Source = "web", At = DateTimeOffset.UtcNow,
+        };
+        RosterTrainingOverview one = Plan(data, training: [eve], checkIns: [Ready(RosterCheckInRoles.Mentor)]).Training();
+        Assert.False(one.Trainees.Single().ReadyToMove);
+        RosterTrainingOverview director = Plan(data, training: [eve], checkIns: [Ready(RosterCheckInRoles.Director)]).Training();
+        Assert.True(director.Trainees.Single().ReadyToMove);   // a director's word counts on its own
+        // Ivy has been on the Mixer's trainee seat in Elvanto: a suggestion.
+        RosterTrainingSuggestion ivy = Assert.Single(one.Suggestions, s => s.PersonId == "ivy");
+        Assert.Equal("Mixer", ivy.Position);
+        Assert.True(ivy.Turns > 0);
     }
 
     [Fact]

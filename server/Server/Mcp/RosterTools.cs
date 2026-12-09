@@ -35,17 +35,17 @@ internal sealed class RosterTools(DeskDbContext db, IHttpContextAccessor http, I
             v.Month, v.Department, v.ElvantoUntil, v.Gaps, CountsDays = v.SameDayCrews,
             Services = v.Rows.Select(r => new
             {
-                r.Date, Start = r.Start, r.Name, r.Team, InElvanto = r.ServiceId is not null, NoService = r.Skipped,
+                r.Date, Start = r.Start, r.Name, r.Team, InElvanto = r.ServiceId is not null, NoService = r.Skipped, r.Advanced,
                 Positions = r.Cells.Where(c => c.PositionId is not null).Select(c => new
                 {
                     Position = c.Column,
-                    People = c.People.Select(p => new { p.Name, p.State, p.Warn }),
+                    People = c.People.Select(p => new { p.Name, p.State, p.Warn, p.Flag }),
                     Open = !r.Past && c.Core && c.People.Count == 0 && !c.Nobody,
                     c.Planned,
                 }),
             }),
             v.Roles,
-            Team = v.People.Select(p => new { p.Name, p.ThisMonth, p.Days, p.Next, p.MaxPerMonth, p.OnHold, p.Positions, PositionsFromElvanto = !p.PositionsSet,
+            Team = v.People.Select(p => new { p.Name, p.ThisMonth, p.Days, p.Next, p.MaxPerMonth, p.OnHold, p.Positions, PositionsFromElvanto = !p.PositionsSet, p.Advanced,
                 Away = p.Away.Select(a => new { a.From, a.To, a.Note }), Rules = (p.Rules ?? []).Select(r => r.Text) }),
             ToEnterInElvanto = v.ToEnter,
         };
@@ -157,6 +157,97 @@ internal sealed class RosterTools(DeskDbContext db, IHttpContextAccessor http, I
             source, db, CancellationToken.None);
         return view ?? throw new McpException(problem ?? "Not saved.");
     }
+
+    [McpServerTool(Name = "roster_training", Title = "Who is training on the desk", ReadOnly = true, Idempotent = true)]
+    [Description("""
+        Everyone training on a desk station: their stage (watching: beside a trained person; running: they run it while one
+        oversees; solo: on their own, with a director on), turns a month auto-fill aims for, their turns so far and coming
+        (with whom), the check-ins from mentors, directors and planners, and flags (no turn lately, ready to move on). Also
+        people Elvanto has had on a "- Trainee" position who aren't in training here, and stations with no trainee seat.
+        """)]
+    public async Task<RosterTrainingOverview> Training() =>
+        (await RosterEndpoints.LoadAsync(source, db, false, CancellationToken.None)).Plan.Training();
+
+    [McpServerTool(Name = "set_training", Title = "Start or move on someone's desk training", Idempotent = true)]
+    [Description("""
+        Starts, moves on, finishes or stops someone's training on a station ("Mixer"). stage: watching, running, solo
+        (auto-fill then puts them on the position itself, only with a director on), trained (the position becomes theirs)
+        or stop. per_month: turns a month auto-fill aims for (1 to 8; default 2). A planner decides when someone moves on:
+        ask before moving anyone a stage unless the planner said to.
+        """)]
+    public async Task<string> SetTraining(string name, string station, string stage, int? per_month = null, string? note = null)
+    {
+        Need(Permissions.Roster);
+        ElvantoPerson person = One(await source.GetAsync(false), name);
+        return await RosterTrainingEndpoints.SetTrainingAsync(new RosterTrainingRequest(person.Id, station, stage, per_month, note), Who(), source, db,
+            CancellationToken.None) is { } problem ? throw new McpException(problem) : $"{person.Name}, {station}: {RosterStages.Label(stage)}.";
+    }
+
+    [McpServerTool(Name = "record_training_check_in", Title = "Record how a trainee went", Idempotent = false)]
+    [Description("""
+        Records how a trainee went on a station: verdict more-time, getting-there or ready; role mentor (sat with them),
+        director (directed that service) or planner. For their latest turn on it, unless date (2027-01-17) says which.
+        """)]
+    public async Task<string> CheckIn(string name, string station, string verdict, string role, string? note = null, string? date = null)
+    {
+        Need(Permissions.Roster);
+        ElvantoPerson person = One(await source.GetAsync(false), name);
+        DateOnly? on = null;
+        if (!string.IsNullOrWhiteSpace(date))
+            on = DateOnly.TryParseExact(date.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly d) ? d
+                : throw new McpException("Send the date as 2027-01-17.");
+        return await RosterTrainingEndpoints.CheckInAsync(new RosterCheckInRequest(person.Id, station, verdict, role, note, on), Who(), "mcp", source, db,
+            CancellationToken.None) is { } problem ? throw new McpException(problem) : $"Recorded: {person.Name}, {RosterVerdicts.Label(verdict)}.";
+    }
+
+    [McpServerTool(Name = "set_advanced_operator", Title = "Mark someone an advanced operator", Idempotent = true)]
+    [Description("""
+        Marks someone as an advanced operator on a desk position ("Mixer"), or not. Services marked advanced get advanced
+        operators where auto-fill can find them, and no trainees. Never shown to the team.
+        """)]
+    public async Task<string> SetAdvanced(string name, string position, bool advanced)
+    {
+        Need(Permissions.Roster);
+        (RosterPlan plan, RosterData data) = await RosterEndpoints.LoadAsync(source, db, false, CancellationToken.None);
+        ElvantoPerson person = One(data, name);
+        if (plan.Roles.FirstOrDefault(n => RosterPlan.Key(n) == RosterPlan.Key(position)) is not { } role)
+            throw new McpException($"The positions are {string.Join(", ", plan.Roles)}.");
+        RosterPerson? row = await db.RosterPeople.FindAsync(person.Id);
+        if (row is null) db.RosterPeople.Add(row = new RosterPerson { PersonId = person.Id });
+        row.PersonName = person.Name;
+        List<string> list = [.. (row.Advanced ?? []).Where(a => RosterPlan.Key(a) != RosterPlan.Key(role))];
+        if (advanced) list.Add(role);
+        row.Advanced = list.Count > 0 ? list : null;
+        await db.SaveChangesAsync();
+        return $"{person.Name} is {(advanced ? "" : "not ")}an advanced operator on {role}.";
+    }
+
+    [McpServerTool(Name = "mark_advanced_service", Title = "Mark a service as needing advanced operators", Idempotent = true)]
+    [Description("""
+        Marks a coming desk service as needing advanced operators (a high-stress event), or not: by date (2027-01-17) and,
+        where that day has more than one, a word of its name or team ("PM", "Carols"). Auto-fill then puts advanced
+        operators on where it can, no trainees, and the Roster page flags anyone who isn't.
+        """)]
+    public async Task<string> MarkAdvanced(string date, bool advanced, string? service = null)
+    {
+        Need(Permissions.Roster);
+        if (!DateOnly.TryParseExact(date.Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly day))
+            throw new McpException("Send the date as 2027-01-17.");
+        (RosterPlan plan, _) = await RosterEndpoints.LoadAsync(source, db, false, CancellationToken.None);
+        List<RosterPlan.Slot> slots = [.. plan.Slots.Where(s => s.Date == day && !s.Skipped)];
+        if (!string.IsNullOrWhiteSpace(service))
+            slots = [.. slots.Where(s => $"{s.Name} {s.Team}".Contains(service.Trim(), StringComparison.OrdinalIgnoreCase))];
+        if (slots.Count != 1)
+            throw new McpException(slots.Count == 0 ? "No desk service then." : $"Which one: {string.Join(", ", slots.Select(s => $"{s.Name} ({s.Team})"))}?");
+        RosterAdvanced? mark = await db.RosterAdvanced.FindAsync(slots[0].Key);
+        if (advanced && mark is null)
+            db.RosterAdvanced.Add(new RosterAdvanced { Slot = slots[0].Key, Date = day, UpdatedAt = DateTimeOffset.UtcNow, UpdatedBy = Who() });
+        if (!advanced && mark is not null) db.RosterAdvanced.Remove(mark);
+        await db.SaveChangesAsync();
+        return $"{slots[0].Name}, {day:d MMM}: {(advanced ? "marked advanced. Fill again to put advanced operators on." : "not marked advanced.")}";
+    }
+
+    string Who() => http.HttpContext is { } c ? Checklists.Checklists.Who(c.User) : "Claude";
 
     static ElvantoPerson One(RosterData data, string name)
     {

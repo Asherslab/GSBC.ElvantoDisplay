@@ -31,6 +31,7 @@ public sealed class RosterWeights
         new("with", "Each person they serve with on that day (less)", 12, 12, false),
         new("target", "Over their usual days a month (under: less)", 15, 15, true),
         new("regular", "Their position whenever they can (less)", 20, 20, false),
+        new("notAdvanced", "Not advanced on it, at a service marked advanced", 150, 150, false),
     ];
 
     readonly Dictionary<string, double> _w;

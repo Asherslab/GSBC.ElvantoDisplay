@@ -118,11 +118,12 @@ static bool checklistMode = false;  // the checklist screen is up (see openCheck
 struct ClAction {
   uint32_t seq;
   String service, task;
-  char kind;      // 't' tick (done says which way), 'c' check, 'r' reopen (the Director's)
+  char kind;      // 't' tick (done says which way), 'c' check, 'r' reopen (the Director's), 'k' a trainee's check-in
   bool done;
   long at;        // when, Unix seconds (0: clock not set)
   bool sent = false;
   uint32_t sentMs = 0;
+  String station, verdict;  // a check-in: task is the trainee's person id
 };
 static const char *CHECKLIST_FILE = "/checklist.json", *TICKS_FILE = "/ticks.json";
 // Parsed JSON that can be large goes in PSRAM: internal RAM is scarce, and TLS needs it in 16 KB pieces.
@@ -628,6 +629,7 @@ static void queueTicksSave() {
     unsent = true;
     JsonObject o = a.add<JsonObject>();
     o["s"] = x.service; o["t"] = x.task; o["k"] = String(x.kind); o["d"] = x.done; o["a"] = x.at;
+    if (x.kind == 'k') { o["st"] = x.station; o["v"] = x.verdict; }
   }
   clUnsent = unsent;
   ticksToSave = "";
@@ -656,7 +658,8 @@ static void loadChecklistFiles() {
     JsonDocument d;
     if (!deserializeJson(d, f))
       for (JsonObject o : d.as<JsonArray>())
-        clQueue.push_back({++clSeq, o["s"] | "", o["t"] | "", (o["k"] | "t")[0], o["d"] | false, o["a"] | 0L});
+        clQueue.push_back({++clSeq, o["s"] | "", o["t"] | "", (o["k"] | "t")[0], o["d"] | false, o["a"] | 0L, false, 0,
+                           o["st"] | "", o["v"] | ""});
     f.close();
   }
   clUnsent = !clQueue.empty();
@@ -1278,14 +1281,15 @@ static bool postActions() {
     if (!any) return true;
     JsonDocument r;
     r["service"] = a.service;
-    r["task"] = a.task;
+    if (a.kind == 'k') { r["person"] = a.task; r["station"] = a.station; r["verdict"] = a.verdict; r["at"] = a.at; }
+    else r["task"] = a.task;
     if (a.kind == 't') { r["done"] = a.done; r["at"] = a.at; }
-    else r["reopen"] = a.kind == 'r';
+    else if (a.kind != 'k') r["reopen"] = a.kind == 'r';
     String body;
     serializeJson(r, body);
     WiFiClientSecure c;
     int code;
-    bool reached = serverRequest(c, "POST", a.kind == 't' ? "/device/tick" : "/device/check", body, code);
+    bool reached = serverRequest(c, "POST", a.kind == 't' ? "/device/tick" : a.kind == 'k' ? "/device/checkin" : "/device/check", body, code);
     c.stop();
     bool ok = reached && code >= 200 && code < 300;
     bool refused = reached && code >= 400 && code < 500 && code != 401 && code != 408 && code != 429;
@@ -3049,6 +3053,8 @@ struct PStr {
 struct ClTask { PStr id, title, hint, guide, by, reopened; bool before = true, needsCheck = false; time_t due = 0, at = 0; char st = 'o'; };
 struct ClStation { PStr name, who; uint8_t colour = C_ACCENT; std::vector<ClTask> tasks; };
 struct ClCheck { PStr id, title, station, by; };
+// A trainee on the service, for "How did they go?": their person id, name, station, stage, and this screen's check-in.
+struct ClTrainee { PStr person, name, station, stage, verdict; };
 struct Checklist {
   String service, name, station, who;  // who: rostered on this station in Elvanto ("" if nobody, or an older server)
   bool overview = false;
@@ -3057,6 +3063,7 @@ struct Checklist {
   std::vector<ClTask> tasks;
   std::vector<ClStation> stations;
   std::vector<ClCheck> check;
+  std::vector<ClTrainee> train;
 };
 static Checklist cl;               // UI loop only
 static std::vector<ClAction> clShown;  // clQueue as of the last draw: what this screen has ticked but the server not yet shown
@@ -3115,7 +3122,21 @@ static void parseChecklist() {
   for (JsonObject o : d["check"].as<JsonArray>())
     cl.check.push_back({PStr(o["id"].as<const char *>()), PStr(o["t"].as<const char *>()), PStr(o["station"].as<const char *>()),
                         PStr(o["by"].as<const char *>())});
+  for (JsonObject o : d["train"].as<JsonArray>())  // servers before 2026-12-09 don't send it
+    cl.train.push_back({PStr(o["p"].as<const char *>()), PStr(o["n"].as<const char *>()), PStr(o["s"].as<const char *>()),
+                        PStr(o["st"].as<const char *>()), PStr(o["v"].as<const char *>())});
 }
+
+// A trainee's check-in as this screen shows it: the last one given here, else the server's ("" for none).
+static String clVerdict(const ClTrainee &t) {
+  String v = t.verdict;
+  for (auto &a : clShown)
+    if (a.kind == 'k' && a.service == cl.service && a.task == t.person && a.station == t.station) v = a.verdict;
+  return v;
+}
+
+// From the start of the service: "How did they go?" is for after a trainee's turn, or during it.
+static bool clAsksTrainees(time_t now) { return !cl.train.empty() && cl.start && now >= cl.start; }
 
 static void snapshotQueue() {
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -3159,6 +3180,8 @@ static int clLeft(time_t now, bool &late, bool &soon) {
   auto due = [&](time_t t) { if (!t) return; if (now > t) late = true; else if (t - now < CL_SOON_S) soon = true; };
   for (auto &t : cl.tasks)
     if (!clDone(t)) { left++; due(dueBy(t)); }
+  if (clAsksTrainees(now))
+    for (auto &t : cl.train) if (!clVerdict(t).length()) left++;
   if (cl.overview) {
     for (auto &c : cl.check) if (!clHandled(c.id)) left++;
     for (auto &st : cl.stations)
@@ -3173,7 +3196,7 @@ static String clStatusLine(time_t now, uint8_t &color) {
   bool late, soon;
   int left = clLeft(now, late, soon);
   if (!cl.service.length()) { color = C_DIM; return "No service on show"; }
-  if (!clTotal()) { color = C_DIM; return "Nothing to do for this service"; }
+  if (!clTotal() && !clAsksTrainees(now)) { color = C_DIM; return "Nothing to do for this service"; }
   color = left ? (late ? C_ERR : soon ? C_WARN : C_TEXT) : C_OK;
   return left ? String(left) + (cl.overview && !cl.tasks.empty() ? " left for you" : " left") : String("All done");
 }
@@ -3201,6 +3224,8 @@ static bool clWantsScreen(time_t now) {
   snapshotQueue();
   bool before = now >= cl.start - CL_BEFORE_S && now < cl.start, after = serviceOver();
   if (!before && !after) return false;
+  if (after)
+    for (auto &t : cl.train) if (!clVerdict(t).length()) return true;  // how did they go?
   for (auto &t : cl.tasks)
     if (t.before == before && !clDone(t)) return true;
   if (!cl.overview) return false;
@@ -3229,8 +3254,28 @@ static void clQueueAction(char kind, const String &task, bool done) {
   Serial.printf("checklist: %c %s%s\n", kind, task.c_str(), kind == 't' ? (done ? " done" : " open") : "");
 }
 
-enum ClHitKind : uint8_t { CH_TICK, CH_DETAIL, CH_CHECK, CH_REOPEN, CH_BACK, CH_EXPAND };
-struct ClHit { int x0, y0, x1, y1; ClHitKind kind; String task; bool done; };
+// How a trainee went, from this screen: queued, shown at once, sent by the events task as ticks are. A second one
+// before the first is sent replaces it.
+static void clQueueCheckIn(const String &person, const String &station, const String &verdict) {
+  time_t now = time(nullptr);
+  xSemaphoreTake(lock, portMAX_DELAY);
+  for (size_t i = 0; i < clQueue.size(); i++)
+    if (!clQueue[i].sent && clQueue[i].kind == 'k' && clQueue[i].task == person && clQueue[i].station == station && clQueue[i].service == cl.service) {
+      clQueue.erase(clQueue.begin() + i);
+      break;
+    }
+  ClAction a{++clSeq, cl.service, person, 'k', true, now > 1700000000 ? (long)now : 0L};
+  a.station = station;
+  a.verdict = verdict;
+  clQueue.push_back(a);
+  queueTicksSave();
+  xSemaphoreGive(lock);
+  if (eventsTaskHandle) xTaskNotifyGive(eventsTaskHandle);
+  Serial.printf("checklist: check-in %s on %s: %s\n", person.c_str(), station.c_str(), verdict.c_str());
+}
+
+enum ClHitKind : uint8_t { CH_TICK, CH_DETAIL, CH_CHECK, CH_REOPEN, CH_BACK, CH_EXPAND, CH_VERDICT };
+struct ClHit { int x0, y0, x1, y1; ClHitKind kind; String task; bool done; String station = String(), verdict = String(); };
 static std::vector<ClHit> clHits;
 static String clDetail;  // the task whose detail sheet is up ("" for the cards)
 static uint32_t clIdleMs = 0;
@@ -3402,12 +3447,59 @@ static void centred(LGFX_Sprite *s, int y, const String &a, const String &b) {
   s->setTextDatum(textdatum_t::top_left);
 }
 
+// "How did they go?": each trainee on the service (on the Director's, every one; on a station's, its own), with
+// three buttons. The one given here is lit; another tap changes it. Goes first: it's what the screen came back for.
+static const char *const VERDICTS[3] = {"more-time", "getting-there", "ready"};
+static const char *const VERDICT_LABELS[3] = {"More time", "Getting there", "Ready"};
+
+static String stageText(const PStr &stage) {
+  if (!strcmp(stage.p, "running")) return "running it";
+  if (!strcmp(stage.p, "solo")) return "on their own";
+  return "watching";
+}
+
+static int traineeCard(LGFX_Sprite *s, int y) {
+  int open = 0;
+  for (auto &t : cl.train) if (!clVerdict(t).length()) open++;
+  return card(s, y, C_WARN, "How did they go?", open ? String(open) + " to answer" : String("Thanks"), 0, 0, -1, [&](LGFX_Sprite *c, int ry) {
+    for (size_t i = 0; i < cl.train.size(); i++) {
+      const ClTrainee &t = cl.train[i];
+      String given = clVerdict(t);
+      const int tx = CX + 22, bw = (CW - 38 - 16) / 3, h = 132;
+      if (c) {
+        c->setFont(&fonts::FreeSansBold12pt7b);
+        c->setTextColor(C_TEXT);
+        c->drawString(t.name, tx, ry + 12);
+        c->setFont(&fonts::FreeSans9pt7b);
+        c->setTextColor(C_DIM);
+        c->drawString(String(t.station) + ", " + stageText(t.stage), tx, ry + 42);
+        for (int k = 0; k < 3; k++) {
+          Btn b{tx + k * (bw + 8), ry + 70, bw, 50};
+          bool lit = given == VERDICTS[k];
+          uint8_t bg = lit ? (k == 2 ? C_OK : k == 0 ? C_WARN : C_TEXT) : C_RULE;
+          button(*c, b, VERDICT_LABELS[k], bg, lit ? C_BG : C_TEXT, &fonts::FreeSansBold9pt7b);
+          c->setTextDatum(textdatum_t::top_left);
+          ClHit hit{b.x, b.y, b.x + b.w, b.y + b.h, CH_VERDICT, String(t.person), false};
+          hit.station = t.station;
+          hit.verdict = VERDICTS[k];
+          clHits.push_back(hit);
+        }
+        if (i + 1 < cl.train.size()) c->drawFastHLine(tx, ry + h - 1, CX + CW - 16 - tx, C_RULE);
+      }
+      ry += h;
+    }
+    return ry;
+  });
+}
+
 // One pass to measure (s == nullptr), another to draw.
 static int checklistLayout(LGFX_Sprite *s, time_t now) {
   clHits.clear();
   int y = 14;
   if (!cl.service.length()) { centred(s, 120, "No service on show", "The checklist comes with the next service."); return 260; }
-  if (!clTotal()) { centred(s, 120, "Nothing to do for this service", "Tasks are set on the Checklists page."); return 260; }
+  bool asks = clAsksTrainees(now);
+  if (!clTotal() && !asks) { centred(s, 120, "Nothing to do for this service", "Tasks are set on the Checklists page."); return 260; }
+  if (asks) y = traineeCard(s, y);
   if (cl.overview) {
     int pending = 0;
     for (auto &c : cl.check) if (!clHandled(c.id)) pending++;
@@ -3675,6 +3767,7 @@ static void checklistTap(int x, int cy) {
         if (clDetail.length() && !hit.done) { clDetail = ""; scrollY = savedClScroll; }  // done with it
         break;
       case CH_CHECK: clQueueAction('c', hit.task, true); break;
+      case CH_VERDICT: clQueueCheckIn(hit.task, hit.station, hit.verdict); break;
       case CH_REOPEN: clQueueAction('r', hit.task, false); break;
       case CH_EXPAND: {
         bool was = false;

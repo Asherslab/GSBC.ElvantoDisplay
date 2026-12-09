@@ -187,7 +187,8 @@ screens.MapPost("/progress", (ProgressState req, RunSheetCache cache, Progress p
 // Held open for as long as the display stays connected. Each wake (a change, or the ping interval) sends
 // the state if it differs from what this connection last sent, else a comment line as a keepalive.
 screens.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress progress, Changes changes, IConfiguration config, DeviceSeen seen,
-    FleetSignal fleet, FirmwareReleases releases, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db, GSBC.ElvantoDisplay.Server.Wiki.WikiLinks links) =>
+    FleetSignal fleet, FirmwareReleases releases, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db, GSBC.ElvantoDisplay.Server.Wiki.WikiLinks links,
+    GSBC.ElvantoDisplay.Server.Rosters.IRosterSource rosters) =>
 {
     var ct = http.RequestAborted;
     var device = DeviceAuthentication.DeviceId(http.User);   // an approved screen: online for as long as this stream is open
@@ -212,7 +213,7 @@ screens.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress
                 var offer = releases.Decide(FirmwareReleases.ChannelOf(row), running, false, ServiceWindow.Live(cache.Current, progress, DateTimeOffset.UtcNow));
                 json = $"{json[..^1]},\"fw\":{JsonSerializer.Serialize(offer.Image?.Version ?? "")}}}";
                 // Its checklist's version ("" for none): when it differs from its copy's, it fetches /device/checklist.
-                var checklist = await ScreenChecklists.ForAsync(db, cache, links, screen, ct);
+                var checklist = await ScreenChecklists.ForAsync(db, cache, links, screen, rosters, ct);
                 json = $"{json[..^1]},\"cl\":{JsonSerializer.Serialize(checklist?.Version ?? "")}}}";
             }
             // A command rides in the state line, which then goes even if the state hasn't changed.

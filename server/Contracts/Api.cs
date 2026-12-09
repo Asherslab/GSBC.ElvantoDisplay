@@ -253,7 +253,9 @@ public static class RosterStates
 public sealed record RosterColumn(string Name, string? Colour, bool Core);
 
 /// <summary>Someone on a cell. <c>Warn</c>: why they shouldn't be ("Away: Camping", "On hold"), as the plan stands now.</summary>
-public sealed record RosterName(string PersonId, string Name, string State, bool Auto = false, string? Warn = null);
+/// <remarks><c>Warn</c>: they can't be on it (away, a hard rule), so it isn't to enter. <c>Flag</c>: worth a look, but it stands
+/// ("Not marked advanced on Mixer", on a service marked advanced).</remarks>
+public sealed record RosterName(string PersonId, string Name, string State, bool Auto = false, string? Warn = null, string? Flag = null);
 
 /// <summary>
 /// One position of one service. <c>PositionId</c> null: the service has no such position. <c>Core</c>: filled at most
@@ -266,8 +268,10 @@ public sealed record RosterCell(string Column, string? PositionId, bool Core, IR
 /// A service in the month. <c>Key</c>: the plan's slot. <c>ServiceId</c>: Elvanto's, once it has the service.
 /// <c>Expected</c>: not in Elvanto yet, expected from its type's weekly pattern; <c>Skipped</c>: marked as no service.
 /// </summary>
+/// <remarks><c>Advanced</c>: marked as needing advanced operators (a high-stress service): no one in training, and advanced
+/// people where auto-fill can.</remarks>
 public sealed record RosterRow(string Key, DateOnly Date, DateTimeOffset Start, string Name, string Team, string? ServiceId,
-    bool Past, bool Expected, bool Skipped, IReadOnlyList<RosterCell> Cells);
+    bool Past, bool Expected, bool Skipped, IReadOnlyList<RosterCell> Cells, bool Advanced = false);
 
 public sealed record RosterAwayView(Guid Id, string PersonId, string Name, DateOnly From, DateOnly To, string? Note);
 
@@ -279,7 +283,7 @@ public sealed record RosterAwayView(Guid Id, string PersonId, string Name, DateO
 /// still Elvanto's, before a planner has set them.</remarks>
 public sealed record RosterPersonView(string PersonId, string Name, int ThisMonth, int Days, DateOnly? Last, DateOnly? Next,
     IReadOnlyList<string> Positions, int? MaxPerMonth, bool OnHold, IReadOnlyList<RosterAwayView> Away,
-    IReadOnlyList<RosterRuleView>? Rules = null, bool PositionsSet = false);
+    IReadOnlyList<RosterRuleView>? Rules = null, bool PositionsSet = false, IReadOnlyList<string>? Advanced = null);
 
 /// <summary>The positions someone does, by name (<see cref="RosterMonthView.Roles"/>); null goes back to Elvanto's.</summary>
 public sealed record RosterPositionsRequest(string PersonId, IReadOnlyList<string>? Positions);
@@ -413,8 +417,97 @@ public sealed record RosterFillResult(int Filled, int Left);
 
 public sealed record RosterSkipRequest(string Key, bool Skip);
 
+/// <summary>Marks a service (its slot key) as needing advanced operators, or not.</summary>
+public sealed record RosterAdvancedRequest(string Key, bool Advanced);
+
+/// <summary>Marks someone as an advanced operator on a position ("Mixer"), or not.</summary>
+public sealed record RosterPersonAdvancedRequest(string PersonId, string Position, bool Advanced);
+
 public sealed record RosterAwayRequest(string PersonId, DateOnly From, DateOnly To, string? Note);
 
 public sealed record RosterAwayIdRequest(Guid Id);
 
 public sealed record RosterPersonRequest(string PersonId, int? MaxPerMonth, bool OnHold);
+
+// --- Training ---------------------------------------------------------------------------------------------------------------
+
+/// <summary>
+/// How far someone is in training on a station: they watch beside a trained person, then run it while one oversees (both
+/// in Elvanto's "- Trainee" position), then go on alone with a director on. Trained: the position is theirs, and the
+/// training record goes.
+/// </summary>
+public static class RosterStages
+{
+    public const string Watching = "watching";
+    public const string Running = "running";
+    public const string Solo = "solo";
+    /// <summary>As a request only: training's done, and the position is added to theirs.</summary>
+    public const string Trained = "trained";
+    /// <summary>As a request only: training stops, without the position.</summary>
+    public const string Stop = "stop";
+
+    public static readonly string[] Training = [Watching, Running, Solo];
+
+    public static string Label(string stage) => stage switch
+    {
+        Watching => "Watching", Running => "Running it, overseen", Solo => "On their own, director on",
+        Trained => "Trained", _ => stage,
+    };
+}
+
+/// <summary>How a training turn went, from the mentor, the director or a planner.</summary>
+public static class RosterVerdicts
+{
+    public const string MoreTime = "more-time";
+    public const string GettingThere = "getting-there";
+    public const string Ready = "ready";
+
+    public static readonly string[] All = [MoreTime, GettingThere, Ready];
+
+    public static string Label(string verdict) => verdict switch
+    {
+        MoreTime => "Needs more time", GettingThere => "Getting there", Ready => "Ready for the next step", _ => verdict,
+    };
+}
+
+/// <summary>Who gave a check-in.</summary>
+public static class RosterCheckInRoles
+{
+    public const string Mentor = "mentor";
+    public const string Director = "director";
+    public const string Planner = "planner";
+
+    public static readonly string[] All = [Mentor, Director, Planner];
+}
+
+/// <summary>A turn a trainee had, or has coming: a "- Trainee" seat beside someone trained, or the position itself.</summary>
+public sealed record RosterTrainingTurn(DateOnly Date, string Service, string Position, string? Mentor, bool Solo, bool Planned, bool Upcoming);
+
+public sealed record RosterCheckInView(Guid Id, DateOnly Date, string Verdict, string? Note, string By, string Role, string Source,
+    DateTimeOffset At);
+
+/// <summary>
+/// Someone in training on a station: their stage, pace (turns a month auto-fill aims for), turns so far and coming, the
+/// check-ins, and anything to look at ("No turn in 6 weeks", "3 'ready' since they started running").
+/// </summary>
+public sealed record RosterTraineeView(Guid Id, string PersonId, string Name, string Position, string Stage, int PerMonth,
+    DateOnly Started, DateOnly StageSince, string? Note, IReadOnlyList<RosterTrainingTurn> Turns, IReadOnlyList<RosterCheckInView> CheckIns,
+    IReadOnlyList<string> Flags, bool ReadyToMove);
+
+/// <summary>Someone Elvanto has had in a "- Trainee" position lately, who isn't in training here or trained on it.</summary>
+public sealed record RosterTrainingSuggestion(string PersonId, string Name, string Position, int Turns, DateOnly Last);
+
+/// <summary>Training, for the Training page: who's in it, who might be, and the stations ("Mixer") and the department.</summary>
+/// <remarks><see cref="NoSeat"/>: a station's teams with no "- Trainee" position in Elvanto, where a trainee can't be put.</remarks>
+public sealed record RosterTrainingOverview(IReadOnlyList<RosterTraineeView> Trainees, IReadOnlyList<RosterTrainingSuggestion> Suggestions,
+    IReadOnlyList<string> Positions, IReadOnlyList<RosterPersonRef> People, IReadOnlyDictionary<string, IReadOnlyList<string>> NoSeat);
+
+public sealed record RosterPersonRef(string PersonId, string Name);
+
+public sealed record RosterCheckInIdRequest(Guid Id);
+
+/// <summary>Starts, moves on or ends someone's training on a station (Stage: one of <see cref="RosterStages"/>).</summary>
+public sealed record RosterTrainingRequest(string PersonId, string Position, string Stage, int? PerMonth = null, string? Note = null);
+
+/// <summary>How a trainee went: on a service (Date, default the latest they were on), from a role.</summary>
+public sealed record RosterCheckInRequest(string PersonId, string Position, string Verdict, string Role, string? Note = null, DateOnly? Date = null);
