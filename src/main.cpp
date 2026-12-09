@@ -3053,6 +3053,9 @@ struct PStr {
 struct ClTask { PStr id, title, hint, guide, by, reopened; bool before = true, needsCheck = false; time_t due = 0, at = 0; char st = 'o'; };
 struct ClStation { PStr name, who; uint8_t colour = C_ACCENT; std::vector<ClTask> tasks; };
 struct ClCheck { PStr id, title, station, by; };
+// "train N" on USB serial: N pretend trainees, asked about at once, whose answers stay on the screen (test-* ids).
+static int testTrainees = 0;
+
 // A trainee on the service, for "How did they go?": their person id, name, station, stage, and this screen's check-in.
 struct ClTrainee { PStr person, name, station, stage, verdict; };
 struct Checklist {
@@ -3125,6 +3128,11 @@ static void parseChecklist() {
   for (JsonObject o : d["train"].as<JsonArray>())  // servers before 2026-12-09 don't send it
     cl.train.push_back({PStr(o["p"].as<const char *>()), PStr(o["n"].as<const char *>()), PStr(o["s"].as<const char *>()),
                         PStr(o["st"].as<const char *>()), PStr(o["v"].as<const char *>())});
+  static const char *const stages[3] = {"watching", "running", "solo"};
+  static const char *const names[3] = {"Test Trainee", "Second Trainee", "Third Trainee"};
+  static const char *const ids[6] = {"test-0", "test-1", "test-2", "test-3", "test-4", "test-5"};
+  for (int i = 0; i < testTrainees; i++)  // "train N" on USB serial: pretend ones, for the camera jig
+    cl.train.push_back({PStr(ids[i]), PStr(names[i % 3]), PStr("Mixer"), PStr(stages[i % 3]), PStr("")});
 }
 
 // A trainee's check-in as this screen shows it: the last one given here, else the server's ("" for none).
@@ -3136,7 +3144,7 @@ static String clVerdict(const ClTrainee &t) {
 }
 
 // From the start of the service: "How did they go?" is for after a trainee's turn, or during it.
-static bool clAsksTrainees(time_t now) { return !cl.train.empty() && cl.start && now >= cl.start; }
+static bool clAsksTrainees(time_t now) { return !cl.train.empty() && ((cl.start && now >= cl.start) || testTrainees); }
 
 static void snapshotQueue() {
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -3767,7 +3775,13 @@ static void checklistTap(int x, int cy) {
         if (clDetail.length() && !hit.done) { clDetail = ""; scrollY = savedClScroll; }  // done with it
         break;
       case CH_CHECK: clQueueAction('c', hit.task, true); break;
-      case CH_VERDICT: clQueueCheckIn(hit.task, hit.station, hit.verdict); break;
+      case CH_VERDICT:
+        if (hit.task.startsWith("test-")) {
+          for (auto &t : cl.train)
+            if (hit.task == t.person.p)
+              for (const char *v : VERDICTS) if (hit.verdict == v) t.verdict = PStr(v);  // static: PStr only points
+        } else clQueueCheckIn(hit.task, hit.station, hit.verdict);
+        break;
       case CH_REOPEN: clQueueAction('r', hit.task, false); break;
       case CH_EXPAND: {
         bool was = false;
@@ -4538,7 +4552,8 @@ static void devPoll() {
 }
 
 // Test gestures over USB serial: "tap X Y" or "drag X1 Y1 X2 Y2 MS" (portrait pixels; MS how long the finger moves),
-// and "pattern MS": the whole panel white for MS, for tools/screen to find the screen in its camera's picture.
+// "pattern MS": the whole panel white for MS, for tools/screen to find the screen in its camera's picture; and
+// "train N": N pretend trainees on the checklist, to see "How did they go?" (their answers never leave the screen).
 // Only from the USB port: the screen reads nothing else from serial, and the network never reaches this.
 static void pollSerial() {
   static String line;
@@ -4557,7 +4572,13 @@ static void pollSerial() {
     } else if (sscanf(line.c_str(), "pattern %d", &ms) == 1) {
       whiteStart = millis(); whiteMs = constrain(ms, 100, 10000); testWhite = true;
       Serial.printf("test: pattern for %d ms\n", (int)whiteMs);
-    } else if (line.length()) Serial.printf("test: unknown \"%s\" (tap X Y, drag X1 Y1 X2 Y2 MS, pattern MS)\n", line.c_str());
+    } else if (sscanf(line.c_str(), "train %d", &a) == 1) {
+      testTrainees = constrain(a, 0, 6);
+      xSemaphoreTake(lock, portMAX_DELAY);
+      clChanged = true;
+      xSemaphoreGive(lock);
+      Serial.printf("test: %d pretend trainees\n", testTrainees);
+    } else if (line.length()) Serial.printf("test: unknown \"%s\" (tap X Y, drag X1 Y1 X2 Y2 MS, pattern MS, train N)\n", line.c_str());
     line = "";
   }
 }
