@@ -13,7 +13,7 @@
 //   POST /dev/unlock {"pin": "12345678"}  checks the code for a display's hidden developer menu
 //                    (needs DEV_PIN); the display only shows the menu if this says ok
 //   GET  /roster     who is rostered on the service on show and those of the next three weeks (with a
-//                    plan), for the display's roster screen; also takes ?at=
+//                    plan), for the display's roster screen, each position with its station's glass ("c"); also takes ?at=
 //   GET  /progress   {"service": "<id>", "done": "<item id>"}: the last item marked done on a display
 //                    ("" for none), shared by every display; reset when the service changes
 //   POST /progress   the same body, from a swipe; 409 (with the current state) if the service has moved on
@@ -36,6 +36,7 @@
 //                    (Firmware/FirmwareReleases.cs)
 //   GET  /device/codes  {"salt", "print", "dev"}: salted SHA-256 of PRINT_PIN and DEV_PIN ("" if not set), so an
 //                    approved screen checks typed codes itself, without a ~2 s TLS handshake each time
+//   /api/roster      the desk roster: Elvanto's, and the plan for what it doesn't have yet (Rosters/)
 //   /api/checklists  the checklists: templates, a service's changes, ticks (Checklists/)
 //   /mcp             the MCP endpoint, for an app such as Claude Code acting as a signed-in person, with its OAuth
 //                    sign-in (/.well-known/oauth-*, /oauth/register, /oauth/authorize, /oauth/token; Mcp/OAuth.cs)
@@ -65,6 +66,7 @@ builder.AddDeviceFlow();
 builder.AddDeviceCommands();
 builder.AddFirmware();
 builder.AddMcpEndpoint();
+GSBC.ElvantoDisplay.Server.Rosters.RosterEndpoints.AddRoster(builder);
 builder.Services.AddHttpClient<ElvantoClient>(c => c.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHttpClient<IppPrinter>(c => c.Timeout = TimeSpan.FromSeconds(60))
     // The printer's certificate is self-signed; this client only ever talks to it, on the LAN.
@@ -115,6 +117,7 @@ app.MapMcpEndpoint();
 app.MapChecklists();
 GSBC.ElvantoDisplay.Server.Wiki.WikiEndpoints.MapWiki(app);
 app.MapScreenChecklists();
+GSBC.ElvantoDisplay.Server.Rosters.RosterEndpoints.MapRoster(app);
 
 // A screen asking who it is: 401 once its token is revoked (or never was), which sends it back to its approval QR code.
 app.MapGet("/device/me", async (HttpContext http, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>
@@ -153,9 +156,9 @@ screens.MapGet("/display", async (DateTimeOffset? at, RunSheetCache cache, Elvan
         ? Results.Json(DisplayJson(s, config["PRINT_PIN"]?.Length ?? 0))
         : Results.Json(new { error = cache.Error ?? "loading" }, statusCode: 503));
 
-screens.MapGet("/roster", async (DateTimeOffset? at, RunSheetCache cache, ElvantoClient elvanto, CancellationToken ct) =>
+screens.MapGet("/roster", async (DateTimeOffset? at, RunSheetCache cache, ElvantoClient elvanto, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db, CancellationToken ct) =>
     (at is { } t ? (await elvanto.FetchAsync(t, ct)).Roster : cache.Current != null ? cache.Roster : null) is { } r
-        ? Results.Json(RosterJson(r))
+        ? Results.Json(RosterJson(r, await db.Stations.AsNoTracking().Select(s => new { s.Name, s.Colour }).ToDictionaryAsync(s => s.Name, s => s.Colour, ct)))
         : Results.Json(new { error = cache.Error ?? "loading" }, statusCode: 503));
 
 screens.MapGet("/print.pdf", async (DateTimeOffset? at, RunSheetCache cache, ElvantoClient elvanto, CancellationToken ct) =>
@@ -346,20 +349,26 @@ static async Task<GSBC.ElvantoDisplay.Contracts.LiveView> LiveView(RunSheetCache
 
 // One position per entry, in Elvanto's order; the display starts a heading wherever g changes.
 // Names are one per line.
-static object RosterJson(List<RosterService> roster) => new
+// c: the glass of the station a position is named like ("Live Stream" and "Mixer - Trainee" too), "#rrggbb"; "" if none.
+static object RosterJson(List<RosterService> roster, Dictionary<string, string> stations)
 {
-    services = roster.Select(s => new
+    Dictionary<string, string> glass = stations.GroupBy(s => GSBC.ElvantoDisplay.Server.Rosters.RosterPlan.Key(s.Key)).ToDictionary(g => g.Key, g => g.First().Value);
+    return new
     {
-        name = Html.Ascii(s.Name),
-        start = s.Start.ToUnixTimeSeconds(),
-        positions = s.Positions.Select(p => new
+        services = roster.Select(s => new
         {
-            g = Html.Ascii(p.Group),
-            p = Html.Ascii(p.Position),
-            n = Html.Ascii(string.Join("\n", p.Names)),
+            name = Html.Ascii(s.Name),
+            start = s.Start.ToUnixTimeSeconds(),
+            positions = s.Positions.Select(p => new
+            {
+                g = Html.Ascii(p.Group),
+                p = Html.Ascii(p.Position),
+                n = Html.Ascii(string.Join("\n", p.Names)),
+                c = glass.GetValueOrDefault(GSBC.ElvantoDisplay.Server.Rosters.RosterPlan.Key(GSBC.ElvantoDisplay.Server.Rosters.RosterPlan.Base(p.Position)), ""),
+            }),
         }),
-    }),
-};
+    };
+}
 
 record ProgressState(string Service, string? Done);
 record PrintRequest(string Pin, int Copies = 1, bool DryRun = false);

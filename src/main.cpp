@@ -68,6 +68,13 @@ static const uint8_t PALETTE[][3] = {
   {120, 190, 255}, {38, 44, 54}, {30, 36, 46}, {48, 40, 22}, {255, 120, 100}, {90, 205, 120}, {240, 210, 70},
 };
 
+// Station slots: what each of the palette's last three entries holds now (stationColour), and how many the checklist
+// took (parseChecklist); the rest are free for the roster's glass (rosterGlass).
+static String slotHex[3];
+static int clSlots = 0;
+static uint8_t stationColour(int slot, const String &hex);
+static bool haveChecklist = false;  // this screen has a station (so it has tabs)
+
 // ---------- model ----------
 
 struct Item {
@@ -2780,7 +2787,7 @@ static bool printTap(int px, int py) {
 // Tap the people icon in the header for who is rostered: the service on show first, then those of
 // the next three weeks, paged with the arrows or a sideways swipe. Fetched from the server on opening.
 
-struct RosterPos { String group, pos, names; };
+struct RosterPos { String group, pos, names, glass; };  // glass: its station's colour, "#rrggbb", or ""
 struct RosterSvc { String name; time_t start = 0; std::vector<RosterPos> pos; };
 static std::vector<RosterSvc> roster;
 static int rosterIdx = 0;
@@ -2842,7 +2849,7 @@ static bool parseRoster(String &err) {
     svc.name = o["name"] | "";
     svc.start = o["start"] | 0L;
     for (JsonObject p : o["positions"].as<JsonArray>())
-      svc.pos.push_back({p["g"] | "", p["p"] | "", p["n"] | ""});
+      svc.pos.push_back({p["g"] | "", p["p"] | "", p["n"] | "", p["c"] | ""});
     roster.push_back(svc);
   }
   if (roster.empty()) { err = "No services in the next three weeks"; return false; }
@@ -2862,8 +2869,23 @@ static void arrow(LGFX_Sprite &s, const Btn &b, bool left, bool on) {
   s.fillTriangle(cx + 9 * d, cy, cx - 7 * d, cy - 14, cx - 7 * d, cy + 14, on ? C_TEXT : C_FAINT);
 }
 
+// A roster position's station glass as a palette entry: the slot already holding it (the checklist's), else a free
+// one; C_TEXT for clear glass (grey: the Director's) or when none is free; -1 for a position with no station.
+static int rosterSlot = 0;  // the next free slot, from clSlots, for this draw
+static int rosterGlass(const String &hex) {
+  if (hex.length() != 7 || hex[0] != '#') return -1;
+  long v = strtol(hex.c_str() + 1, nullptr, 16);
+  int r = (v >> 16) & 255, g = (v >> 8) & 255, b = v & 255;
+  if (max(r, max(g, b)) - min(r, min(g, b)) < 48) return C_TEXT;
+  for (int i = 0; i < 3; i++)
+    if (slotHex[i].equalsIgnoreCase(hex) && (i < clSlots || i < rosterSlot)) return C_ST0 + i;
+  if (rosterSlot < 3) return stationColour(rosterSlot++, hex);
+  return C_TEXT;
+}
+
 // One pass to measure (s == nullptr), another to draw.
 static int rosterLayout(LGFX_Sprite *s) {
+  rosterSlot = haveChecklist ? clSlots : 0;
   const auto *fName = &fonts::FreeSans12pt7b;
   const auto *fSmall = &fonts::FreeSans9pt7b;
   const int posX = TEXT_X, posW = 150, nameX = posX + posW + 14, nameW = W - nameX - 16;
@@ -2938,6 +2960,9 @@ static int rosterLayout(LGFX_Sprite *s) {
         s->setTextColor(C_TEXT);
         for (auto &l : nameLines) { s->drawString(l, nameX, ty); ty += 30; }
         s->drawFastHLine(16, y + h - 1, W - 32, C_RULE);
+        // The station's glass, as on its own screen and the web UI: a bar down the row's left edge.
+        int glass = rosterGlass(p.glass);
+        if (glass >= 0) s->fillRect(4, y + 8, 8, h - 16, glass);
       }
       y += h;
     }
@@ -3034,7 +3059,6 @@ struct Checklist {
   std::vector<ClCheck> check;
 };
 static Checklist cl;               // UI loop only
-static bool haveChecklist = false;  // this screen has a station (so it has tabs)
 static std::vector<ClAction> clShown;  // clQueue as of the last draw: what this screen has ticked but the server not yet shown
 static std::vector<String> clExpanded;  // station cards showing all their tasks
 static const long CL_SOON_S = 10 * 60, CL_BEFORE_S = 90 * 60;
@@ -3042,6 +3066,7 @@ static const long CL_SOON_S = 10 * 60, CL_BEFORE_S = 90 * 60;
 // Stations' colours (from the web UI) go in the palette's last three entries.
 static uint8_t stationColour(int slot, const String &hex) {
   if (slot > 2 || hex.length() != 7 || hex[0] != '#') return C_ACCENT;
+  slotHex[slot] = hex;
   long v = strtol(hex.c_str() + 1, nullptr, 16);
   uint16_t c = lgfx::color565((v >> 16) & 255, (v >> 8) & 255, v & 255);
   pal565[C_ST0 + slot] = (c >> 8) | (c << 8);
@@ -3086,6 +3111,7 @@ static void parseChecklist() {
     for (JsonObject x : o["tasks"].as<JsonArray>()) st.tasks.push_back(taskFromJson(x));
     cl.stations.push_back(st);
   }
+  clSlots = slot;
   for (JsonObject o : d["check"].as<JsonArray>())
     cl.check.push_back({PStr(o["id"].as<const char *>()), PStr(o["t"].as<const char *>()), PStr(o["station"].as<const char *>()),
                         PStr(o["by"].as<const char *>())});

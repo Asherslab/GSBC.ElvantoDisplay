@@ -66,7 +66,10 @@ a sideways swipe; tap the icon or Close to go back (it also closes itself after 
 Everyone Elvanto has on the service is listed whatever their reply, grouped by sub-department. The
 display fetches it from the server (`GET /roster`) in the background every 10 minutes and opens that copy
 at once (fetching first only if it is over an hour old); the server refreshes it with the run sheet every
-minute.
+minute. A position named like a station (Mixer, Presenter PC, Live Stream for the Livestream station, and their
+trainees) has a bar down its left edge in that station's glass.
+
+The web UI's **Roster** page plans the desk roster months ahead: see docs/desk.md, "Roster planner".
 
 ## Configuration
 
@@ -140,7 +143,10 @@ after 10 minutes. The page updates itself as reports and acknowledgements come i
 The server has an MCP endpoint, `https://production.baptist.com.au/mcp`, so Claude Code (or another MCP app) can
 see the fleet and act on it as you: list screens, identify, restart, update now, set the update channel, show
 firmware and hold the fleet on a version. It also reads and edits checklists and the wiki, and says who is
-rostered on a service and on each station (`roster`). Add it once:
+rostered on a service and on each station (`roster`). It reads the desk roster for a month, planned weeks included
+(`desk_roster_month`), records who is away (`record_away`), keeps the planners' rules about people (`roster_rules`, `save_roster_rule`,
+`remove_roster_rule`: say "Grace would rather not do nights" and it becomes one), and gives what is still to enter in
+Elvanto as steps (`roster_handoff`), for entering it there with Claude in Chrome. Add it once:
 
 ```sh
 claude mcp add --transport http --scope user desk https://production.baptist.com.au/mcp
