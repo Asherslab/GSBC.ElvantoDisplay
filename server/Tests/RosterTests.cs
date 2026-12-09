@@ -243,7 +243,8 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.Equal(["director"], plan.Does("cat"));
         Assert.Contains("nia", plan.Candidates(plan.Slots.First(s => s.Team == "Sunday PM" && s.Date.Month == month),
             plan.Slots.First(s => s.Team == "Sunday PM").Positions.First(p => p.Name == "Director")).Where(c => c.InTeam).Select(c => c.PersonId));
-        Assert.Contains("Mixer - Trainee", plan.Roles);
+        Assert.DoesNotContain("Mixer - Trainee", plan.Roles);   // training is to come
+        Assert.Equal(["Presenter PC", "Mixer", "Live Stream", "Director"], plan.Roles);
         RosterMonthView view = plan.Month(year, month, DateTimeOffset.UtcNow);
         RosterPersonView catView = view.People.Single(p => p.PersonId == "cat"), eveView = view.People.Single(p => p.PersonId == "eve");
         Assert.Equal(["Director"], catView.Positions);
@@ -546,10 +547,11 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
         HttpClient reader = await SignedInAsync();
         CancellationToken ct = TestContext.Current.CancellationToken;
         RosterPersonView gus = await (await planner.PostAsJsonAsync("/api/roster/person/positions",
-            new RosterPositionsRequest("gus", ["director", "Mixer - Trainee"]), ct)).JsonAsync<RosterPersonView>();
-        Assert.Equal(["Director", "Mixer - Trainee"], gus.Positions);
+            new RosterPositionsRequest("gus", ["director", "Mixer"]), ct)).JsonAsync<RosterPersonView>();
+        Assert.Equal(["Mixer", "Director"], gus.Positions);
         Assert.True(gus.PositionsSet);
         Assert.Equal(HttpStatusCode.BadRequest, (await planner.PostAsJsonAsync("/api/roster/person/positions", new RosterPositionsRequest("gus", ["Organ"]), ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await planner.PostAsJsonAsync("/api/roster/person/positions", new RosterPositionsRequest("gus", ["Mixer - Trainee"]), ct)).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await planner.PostAsJsonAsync("/api/roster/person/positions", new RosterPositionsRequest("hal", ["Mixer"]), ct)).StatusCode);
         Assert.Equal(HttpStatusCode.Forbidden, (await reader.PostAsJsonAsync("/api/roster/person/positions", new RosterPositionsRequest("gus", null), ct)).StatusCode);
         gus = await (await planner.PostAsJsonAsync("/api/roster/person/positions", new RosterPositionsRequest("gus", null), ct)).JsonAsync<RosterPersonView>();

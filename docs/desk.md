@@ -104,7 +104,9 @@ months Elvanto doesn't have yet. Decided 2026-12-09:
   Ministry). Everyone in it in Elvanto, with a position or not, is the team. Each service's team is the sub-department
   rostered on it (Sunday AM, Sunday PM), else the one its type usually has.
 - **Who does what is kept here** (decided 2026-12-09), not in Elvanto: each person's positions by name, whatever the
-  team ("Director", "Mixer - Trainee"), set on their row or with the MCP's `set_roster_positions`. Until a planner sets
+  team ("Director", "Mixer"), set in the Roster page's "Who does what" (each position a column; people dragged onto it
+  from the department below, or tapped and added) or with the MCP's `set_roster_positions`. Trainee positions are left
+  out until there's a training system. Until a planner sets
   them, they are the names of the person's positions in Elvanto. Elvanto's AM and PM teams were a way round its own
   auto-rosterer; rules (not a team, prefers a team) do that here. Where Elvanto lacks someone in the position they're
   planned for, the hand-off says so: Elvanto may not offer them until they're added to it there.

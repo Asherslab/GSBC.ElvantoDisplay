@@ -749,12 +749,13 @@ public sealed class RosterPlan
         .Concat(Slots.Select(s => s.Team)).Distinct().Order(StringComparer.OrdinalIgnoreCase)];
 
     /// <summary>
-    /// The positions people are given, by name whatever the team (a trainee position is its own): the department's in
-    /// Elvanto, the services', and any a planner has given someone. In the stations' order.
+    /// The positions people are given, by name whatever the team: the department's in Elvanto, the services', and any a
+    /// planner has given someone. In the stations' order. Trainee positions are left out for now: training is to come.
     /// </summary>
     public List<string> Roles => _roles ??= [.. _team.Values.SelectMany(p => p.Positions).Where(p => p.Department == Department).Select(p => p.Name)
         .Concat(Slots.SelectMany(s => s.Positions).Select(p => p.Name))
         .Concat(_rules.Values.SelectMany(r => r.Positions ?? []))
+        .Where(n => !Key(n).Contains("trainee"))
         .DistinctBy(Key)
         .OrderBy(n => _stationOrder.IndexOf(Key(Base(n))) is var i and >= 0 ? i : 99).ThenBy(n => n.Contains(" - ") ? 1 : 0)
         .ThenBy(n => n, StringComparer.OrdinalIgnoreCase)];
