@@ -37,6 +37,15 @@ public static class ChecklistEndpoints
             return Results.Ok(task);
         });
 
+        edit.MapPost("/tasks/copy", async (CopyTaskRequest request, DeskDbContext db, Changes changes) =>
+        {
+            (int copied, string? problem, int status) = await Checklists.CopyAsync(db, request);
+            if (problem is not null)
+                return Results.Json(new Problem(problem), statusCode: status);
+            changes.Signal();
+            return Results.Ok();
+        });
+
         edit.MapPost("/tasks/remove", async (TaskIdRequest request, DeskDbContext db, Changes changes) =>
         {
             // Ticks keep their copy of the title, so a service's history still reads right.

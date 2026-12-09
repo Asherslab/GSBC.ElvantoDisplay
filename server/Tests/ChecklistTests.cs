@@ -197,6 +197,36 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
     }
 
     [Fact]
+    public async Task A_template_task_is_copied_with_its_sub_tasks_to_the_end_of_another_types_template()
+    {
+        await ServicesAsync();
+        ServiceType evening = new("type-" + Guid.NewGuid().ToString("N")[..8], "Sunday Evenings");
+        using (IServiceScope scope = desk.Services.CreateScope())
+            await Checklists.RememberTypesAsync(scope.ServiceProvider.GetRequiredService<DeskDbContext>(), [evening], CancellationToken.None);
+        HttpClient editor = await desk.SignedInAsync(Permissions.Tasks);
+        TaskView sermon = await (await Post(editor, "/api/checklists/tasks", new TaskRequest(null, Sunday.Id, null, Presenter, TaskPhases.Before,
+            "Setup Sermon", "The notes.", null, -10, true))).JsonAsync<TaskView>();
+        foreach (string title in new[] { "Check email", "Print notes" })
+            (await Post(editor, "/api/checklists/tasks", new TaskRequest(null, null, null, Presenter, TaskPhases.Before, title, null, null, null, false, null, sermon.Id))).EnsureSuccessStatusCode();
+        (await Post(editor, "/api/checklists/tasks", new TaskRequest(null, evening.Id, null, Presenter, TaskPhases.Before, "Already there", null, null, null, false))).EnsureSuccessStatusCode();
+
+        Assert.Equal(HttpStatusCode.BadRequest, (await Post(editor, "/api/checklists/tasks/copy", new CopyTaskRequest(sermon.Id, [Sunday.Id]))).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Post(editor, "/api/checklists/tasks/copy", new CopyTaskRequest(sermon.Id, ["type-nope"]))).StatusCode);
+        (await Post(editor, "/api/checklists/tasks/copy", new CopyTaskRequest(sermon.Id, [evening.Id]))).EnsureSuccessStatusCode();
+
+        TemplatesView templates = await (await editor.GetAsync("/api/checklists/templates")).JsonAsync<TemplatesView>();
+        List<TaskView> there = [.. templates.Types.Single(t => t.Id == evening.Id).Tasks];
+        Assert.Equal(["Already there", "Setup Sermon"], there.Select(t => t.Title));
+        TaskView copy = there[1];
+        Assert.NotEqual(sermon.Id, copy.Id);
+        Assert.Equal((Presenter, TaskPhases.Before, "The notes.", -10, true), (copy.StationId, copy.Phase, copy.Hint, copy.DueMinutes, copy.NeedsCheck));
+        Assert.Equal(["Check email", "Print notes"], copy.Subtasks!.Select(x => x.Title));
+        // The original is untouched, and a sub-task can't be copied alone.
+        Assert.Equal(2, templates.Types.Single(t => t.Id == Sunday.Id).Tasks.Single(t => t.Id == sermon.Id).Subtasks!.Count);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Post(editor, "/api/checklists/tasks/copy", new CopyTaskRequest(copy.Subtasks![0].Id, [Sunday.Id]))).StatusCode);
+    }
+
+    [Fact]
     public async Task A_task_with_sub_tasks_is_done_when_its_last_one_is_and_reopens_when_one_is_undone()
     {
         (string today, _) = await ServicesAsync();

@@ -19,6 +19,10 @@
 
 <div class="page columns">
     <section aria-label="Tasks">
+        @if (_copied is not null)
+        {
+            <p class="notice" role="status">@_copied</p>
+        }
         @if (_problem is not null)
         {
             <p class="problem" role="alert">@_problem</p>
@@ -144,6 +148,9 @@
     (Guid Station, string Phase)? _adding;
     Guid? _editing, _removing;
     Guid? _parent;          // the task a sub-task is being added to, or the one being edited is under
+    Guid? _copying;         // the template task whose "Copy to" list is open
+    HashSet<string> _copyTo = [];
+    string? _copied;        // "Copied to …", after a copy
     string? _title, _hint, _guide;
     string _guideChoice = "";  // "": none; "url": the web address in _guide; else a wiki page's id
     List<WikiPageSummary>? _wiki;
@@ -244,6 +251,8 @@
     {
         _adding = null;
         _editing = _removing = _parent = null;
+        _copying = null;
+        _copied = null;
         _title = _hint = _guide = null;
         _guideChoice = "";
         _dueBefore = null;
@@ -269,6 +278,28 @@
         }
         Close();
         await LoadAsync();
+    }
+
+    void StartCopy(TaskView task)
+    {
+        Close();
+        _copying = task.Id;
+        _copyTo = [];
+        _copied = null;
+    }
+
+    async Task CopyAsync(TaskView task)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/checklists/tasks/copy", new CopyTaskRequest(task.Id, [.. _copyTo]));
+        _busy = false;
+        _problem = r.Problem;
+        if (r.Problem is null)
+        {
+            _copied = $"Copied “{task.Title}” to {string.Join(", ", _templates!.Types.Where(t => _copyTo.Contains(t.Id)).Select(t => t.Name))}.";
+            _copying = null;
+            await LoadAsync();
+        }
     }
 
     async Task RemoveAsync(TaskView task)
@@ -373,6 +404,11 @@
                         {
                             <button class="btn quiet" @onclick="() => AddSub(task)" title="A task of its own, ticked on its own; this one is done when they all are">Add a sub-task</button>
                         }
+                        @if (!sub && _service is null && _templates?.Types.Count > 1)
+                        {
+                            <button class="btn quiet" @onclick="() => StartCopy(task)" aria-expanded="@(_copying == task.Id ? "true" : "false")"
+                                    title="Add a copy, with its sub-tasks, to other service types' templates">Copy to…</button>
+                        }
                         <button class="btn quiet" @onclick="() => Edit(task)">Edit</button>
                         @if (_removing == task.Id)
                         {
@@ -386,6 +422,31 @@
                 </span>
             }
         </div>
+        @if (_copying == task.Id && _templates is not null)
+        {
+            <div class="row copy-to" role="group" aria-label="Copy @task.Title to">
+                <div class="detail">Copy “@task.Title”@(task.Subtasks is { Count: > 0 } s ? $" and its {s.Count} sub-tasks" : "") to the end of these templates, at the same station. Each copy is its own: changing one won't change the others.</div>
+                <div class="copy-types">
+                    @foreach (ServiceTypeView type in _templates.Types.Where(t => t.Id != _type?.Id))
+                    {
+                        bool has = type.Tasks.Any(t => string.Equals(t.Title, task.Title, StringComparison.OrdinalIgnoreCase));
+                        <label>
+                            <input type="checkbox" checked="@_copyTo.Contains(type.Id)"
+                                   @onchange="e => { if (e.Value is true) _copyTo.Add(type.Id); else _copyTo.Remove(type.Id); }" />
+                            @type.Name
+                            @if (has)
+                            {
+                                <span class="tag amber">Already has one</span>
+                            }
+                        </label>
+                    }
+                </div>
+                <span class="actions">
+                    <button class="btn" @onclick="() => CopyAsync(task)" disabled="@(_busy || _copyTo.Count == 0)">Copy</button>
+                    <button class="btn quiet" @onclick="() => _copying = null">Cancel</button>
+                </span>
+            </div>
+        }
     };
 
     RenderFragment Editor(Guid station) => __builder =>
