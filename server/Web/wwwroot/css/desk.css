@@ -705,12 +705,9 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
 .services-lead { margin: 0; max-width: 64ch; }
 .services-team { max-width: 280px; }
 
-/* A task's steps, in the template list. */
-.task-steps { margin: 6px 0 0; padding-left: 20px; color: var(--muted); font-size: var(--t-small); display: grid; gap: 2px; }
-
-/* A task's steps on Live: each ticked on its own. */
-.step-ticks { list-style: none; margin: 8px 0 2px; padding: 0; display: grid; gap: 6px; }
-.step-ticks li { display: flex; align-items: center; gap: 10px; font-size: var(--t-small); color: var(--bone); }
-.step-ticks li.on > span:not(.tick):first-of-type { color: var(--muted); }
-.step-ticks .muted { margin-left: auto; font-size: 0.75rem; }
-.tick.small { width: 20px; height: 20px; flex: none; }
+/* Sub-tasks: under their task, indented, with the lead line down their left. */
+.task-row.sub, .task-edit.sub { margin-left: 28px; border-left: 2px solid var(--rule); padding-left: 16px; }
+.task-row.sub .title { font-weight: 500; }
+.edit-note { margin: 0; color: var(--muted); font-size: var(--t-small); }
+.tick-row.sub { margin-left: 28px; border-left: 2px solid var(--rule); padding-left: 14px; }
+.tick-row.sub .title { font-weight: 500; }

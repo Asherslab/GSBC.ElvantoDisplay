@@ -171,13 +171,7 @@ public sealed record TaskView(
     Guid Id, Guid StationId, string Phase, int Order, string Title, string? Hint, string? Guide, int? DueMinutes, bool NeedsCheck,
     bool Extra = false, bool Skipped = false, string State = "open", DateTimeOffset? Due = null,
     DateTimeOffset? DoneAt = null, string? DoneBy = null, DateTimeOffset? CheckedAt = null, string? CheckedBy = null, string? ReopenedBy = null,
-    Guid? GuidePageId = null, IReadOnlyList<StepView>? Steps = null);
-
-/// <summary>A step of a task. For a service: when it was done and by whom (null: not yet).</summary>
-public sealed record StepView(Guid Id, string Title, DateTimeOffset? DoneAt = null, string? DoneBy = null);
-
-/// <summary>Ticks one step of a task at a service, or unticks it. The last step ticks the task; unticking one reopens it.</summary>
-public sealed record StepTickRequest(string ServiceId, Guid TaskId, Guid StepId, bool Done);
+    Guid? GuidePageId = null, IReadOnlyList<TaskView>? Subtasks = null, Guid? ParentId = null);
 
 public static class TaskStates
 {
@@ -202,11 +196,11 @@ public sealed record UpcomingServiceView(string Id, string Name, DateTimeOffset 
 
 /// <summary>
 /// A new task (no Id) or a change to one. A template's task names its ServiceTypeId; one service's extra its ServiceId.
-/// <c>Steps</c>: its steps' titles in order (a step keeps its ticks while its title stays); null leaves them as they are.
+/// A new sub-task names its ParentId instead: it takes the parent's template or service, station and phase.
 /// </summary>
 public sealed record TaskRequest(
     Guid? Id, string? ServiceTypeId, string? ServiceId, Guid StationId, string Phase, string Title, string? Hint, string? Guide,
-    int? DueMinutes, bool NeedsCheck, Guid? GuidePageId = null, IReadOnlyList<string>? Steps = null);
+    int? DueMinutes, bool NeedsCheck, Guid? GuidePageId = null, Guid? ParentId = null);
 
 public sealed record TaskIdRequest(Guid Id);
 

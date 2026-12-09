@@ -41,29 +41,6 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.ToTable("ChecklistSkips", (string)null);
                 });
 
-            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.ChecklistStep", b =>
-                {
-                    b.Property<Guid>("Id")
-                        .ValueGeneratedOnAdd()
-                        .HasColumnType("uuid");
-
-                    b.Property<int>("Order")
-                        .HasColumnType("integer");
-
-                    b.Property<Guid>("TaskId")
-                        .HasColumnType("uuid");
-
-                    b.Property<string>("Title")
-                        .IsRequired()
-                        .HasColumnType("text");
-
-                    b.HasKey("Id");
-
-                    b.HasIndex("TaskId");
-
-                    b.ToTable("ChecklistSteps", (string)null);
-                });
-
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.ChecklistTask", b =>
                 {
                     b.Property<Guid>("Id")
@@ -91,6 +68,9 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.Property<int>("Order")
                         .HasColumnType("integer");
 
+                    b.Property<Guid?>("ParentId")
+                        .HasColumnType("uuid");
+
                     b.Property<string>("Phase")
                         .IsRequired()
                         .HasColumnType("text");
@@ -111,6 +91,8 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.HasKey("Id");
 
                     b.HasIndex("GuidePageId");
+
+                    b.HasIndex("ParentId");
 
                     b.HasIndex("ServiceId");
 
@@ -1019,31 +1001,6 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                         });
                 });
 
-            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.StepTick", b =>
-                {
-                    b.Property<string>("ServiceId")
-                        .HasColumnType("text");
-
-                    b.Property<Guid>("StepId")
-                        .HasColumnType("uuid");
-
-                    b.Property<DateTimeOffset>("DoneAt")
-                        .HasColumnType("timestamp with time zone");
-
-                    b.Property<string>("DoneBy")
-                        .IsRequired()
-                        .HasColumnType("text");
-
-                    b.Property<Guid>("TaskId")
-                        .HasColumnType("uuid");
-
-                    b.HasKey("ServiceId", "StepId");
-
-                    b.HasIndex("ServiceId", "TaskId");
-
-                    b.ToTable("StepTicks", (string)null);
-                });
-
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.TaskTick", b =>
                 {
                     b.Property<string>("ServiceId")
@@ -1310,21 +1267,17 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                         .IsRequired();
                 });
 
-            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.ChecklistStep", b =>
-                {
-                    b.HasOne("GSBC.ElvantoDisplay.Server.Data.ChecklistTask", null)
-                        .WithMany()
-                        .HasForeignKey("TaskId")
-                        .OnDelete(DeleteBehavior.Cascade)
-                        .IsRequired();
-                });
-
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.ChecklistTask", b =>
                 {
                     b.HasOne("GSBC.ElvantoDisplay.Server.Data.WikiPage", null)
                         .WithMany()
                         .HasForeignKey("GuidePageId")
                         .OnDelete(DeleteBehavior.SetNull);
+
+                    b.HasOne("GSBC.ElvantoDisplay.Server.Data.ChecklistTask", null)
+                        .WithMany()
+                        .HasForeignKey("ParentId")
+                        .OnDelete(DeleteBehavior.Cascade);
 
                     b.HasOne("GSBC.ElvantoDisplay.Server.Data.Station", null)
                         .WithMany()

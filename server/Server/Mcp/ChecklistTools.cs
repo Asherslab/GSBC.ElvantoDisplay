@@ -65,10 +65,8 @@ internal sealed class ChecklistTools(DeskDbContext db, IHttpContextAccessor http
         List<KnownServiceType> types = await db.ServiceTypes.OrderBy(t => t.Name).ToListAsync();
         List<ChecklistTask> tasks = await db.ChecklistTasks.Where(t => t.ServiceTypeId != null)
             .OrderBy(t => t.Phase == TaskPhases.Before ? 0 : 1).ThenBy(t => t.Order).ThenBy(t => t.CreatedAt).ToListAsync();
-        List<Guid> ids = [.. tasks.Select(t => t.Id)];
-        ILookup<Guid, ChecklistStep> steps = (await db.ChecklistSteps.Where(x => ids.Contains(x.TaskId)).OrderBy(x => x.Order).ToListAsync()).ToLookup(x => x.TaskId);
         return new TemplatesView(
-            [.. types.Select(t => new ServiceTypeView(t.Id, t.Name, [.. tasks.Where(k => k.ServiceTypeId == t.Id).Select(k => Checklists.Checklists.View(k, steps: steps[k.Id]))]))],
+            [.. types.Select(t => new ServiceTypeView(t.Id, t.Name, Checklists.Checklists.Tree(tasks.Where(k => k.ServiceTypeId == t.Id))))],
             [.. (await db.Stations.OrderBy(s => s.Order).ToListAsync()).Select(s => new StationView(s.Id, s.Name, s.Kind, s.Order, s.Colour))]);
     }
 
@@ -78,11 +76,11 @@ internal sealed class ChecklistTools(DeskDbContext db, IHttpContextAccessor http
         Title: up to 40 plain ASCII characters, one row on the screen; hint: plain lines shown when it is tapped; guide: an https
         page shown as a QR code; guidePage: instead, a wiki page's address (slug), one marked "may be opened from the desk"
         (the screen shows a signed link to it); dueMinutes: minutes after the start (negative: before it, -30 is "by T-30"); phase: before or after.
-        steps: the task's steps in order, each up to 60 plain characters, ticked one by one (the last ticks the task); [] for
-        none; leave it out to keep the steps it has.
+        parentId: instead of serviceTypeId or serviceId, a task to add this to as a sub-task (one level only): it takes that
+        task's template or service, station and phase, and the task is done once every sub-task is.
         """)]
     public async Task<TaskView> SaveTask(Guid? id, string? serviceTypeId, string? serviceId, Guid stationId, string phase, string title,
-        string? hint = null, string? guide = null, int? dueMinutes = null, bool needsCheck = false, string? guidePage = null, string[]? steps = null)
+        string? hint = null, string? guide = null, int? dueMinutes = null, bool needsCheck = false, string? guidePage = null, Guid? parentId = null)
     {
         Need(Permissions.Tasks);
         Guid? pageId = null;
@@ -90,7 +88,7 @@ internal sealed class ChecklistTools(DeskDbContext db, IHttpContextAccessor http
             pageId = await db.WikiPages.Where(p => p.Slug == guidePage.Trim()).Select(p => (Guid?)p.Id).FirstOrDefaultAsync()
                 ?? throw new McpException("There's no wiki page at that address.");
         (TaskView? task, string? problem, _) = await Checklists.Checklists.SaveAsync(db,
-            new TaskRequest(id, serviceTypeId, serviceId, stationId, phase, title, hint, guide, dueMinutes, needsCheck, pageId, steps));
+            new TaskRequest(id, serviceTypeId, serviceId, stationId, phase, title, hint, guide, dueMinutes, needsCheck, pageId, parentId));
         if (task is null)
             throw new McpException(problem!);
         changes.Signal();
