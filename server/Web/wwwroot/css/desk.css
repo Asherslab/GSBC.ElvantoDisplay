@@ -588,8 +588,7 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
 
 /* Who does what: the positions as columns of lead-lined glass, people dragged onto them from the department below. */
 .who-page { display: grid; gap: 20px; align-content: start; }
-.who-head { display: flex; justify-content: space-between; align-items: start; gap: 24px; }
-.who-head .lede { margin: 0; max-width: 64ch; }
+.who-page > .lede { margin: 0; max-width: 64ch; }
 .who-positions { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 6px; padding: 6px; background: var(--lead); }
 .who-position {
   display: flex; flex-direction: column; gap: 6px; min-height: 180px; padding: 10px;
@@ -618,6 +617,18 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
 .who-name { font-weight: 700; }
 .who-does { font-size: var(--t-small); color: var(--muted); }
 @media (max-width: 720px) {
-  .who-head { flex-direction: column; }
   .who-position { min-height: 120px; }
+}
+
+/* A modal: the person editor over the Roster page. A native <dialog>: the browser traps focus and Escape closes it. */
+.modal {
+  width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); padding: 24px; overflow-y: auto;
+  background: var(--raised); color: var(--bone); border: 1px solid var(--rule);
+}
+.modal::backdrop { background: rgb(5 6 8 / 0.72); }
+.modal-head { display: flex; justify-content: space-between; align-items: start; gap: 16px; padding-bottom: 12px; border-bottom: 1px solid var(--rule); }
+.modal-title { margin: 0 0 4px; font-size: 1.25rem; font-weight: 800; }
+.modal .person-edit { display: grid; gap: 12px; padding: 4px 0 0; }
+@media (max-width: 720px) {
+  .modal { width: 100vw; max-width: 100vw; height: 100dvh; max-height: 100dvh; margin: 0; padding: 20px 16px; border: 0; }
 }
