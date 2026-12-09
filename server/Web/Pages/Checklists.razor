@@ -79,6 +79,15 @@
                                         {
                                             <div class="detail">@hint</div>
                                         }
+                                        @if (task.Steps is { Count: > 0 } steps)
+                                        {
+                                            <ol class="task-steps">
+                                                @foreach (StepView step in steps)
+                                                {
+                                                    <li>@step.Title</li>
+                                                }
+                                            </ol>
+                                        }
                                         @if (task.GuidePageId is { } pageId)
                                         {
                                             @if (_wiki?.FirstOrDefault(p => p.Id == pageId) is { } wp)
@@ -204,7 +213,7 @@
 
     (Guid Station, string Phase)? _adding;
     Guid? _editing, _removing;
-    string? _title, _hint, _guide;
+    string? _title, _hint, _guide, _steps;
     string _guideChoice = "";  // "": none; "url": the web address in _guide; else a wiki page's id
     List<WikiPageSummary>? _wiki;
     int? _dueBefore;
@@ -287,6 +296,7 @@
         _editing = task.Id;
         _adding = (task.StationId, task.Phase);
         (_station, _phase, _title, _hint, _guide, _needsCheck) = (task.StationId, task.Phase, task.Title, task.Hint, task.Guide, task.NeedsCheck);
+        _steps = task.Steps is { Count: > 0 } steps ? string.Join('\n', steps.Select(x => x.Title)) : null;
         _dueBefore = task.DueMinutes is { } m ? -m : null;
         _guideChoice = task.GuidePageId?.ToString() ?? (task.Guide is null ? "" : "url");
     }
@@ -295,7 +305,7 @@
     {
         _adding = null;
         _editing = _removing = null;
-        _title = _hint = _guide = null;
+        _title = _hint = _guide = _steps = null;
         _guideChoice = "";
         _dueBefore = null;
         _needsCheck = false;
@@ -309,7 +319,8 @@
             _editing is null && _service is null ? _type?.Id : null,
             _editing is null && _service is not null ? _service.ServiceId : null,
             _station, _phase, _title ?? "", _hint, _guideChoice == "url" ? _guide : null, _phase == TaskPhases.Before && _dueBefore is { } d ? -d : null, _needsCheck,
-            Guid.TryParse(_guideChoice, out Guid page) ? page : null);
+            Guid.TryParse(_guideChoice, out Guid page) ? page : null,
+            [.. (_steps ?? "").Split('\n').Select(x => x.Trim()).Where(x => x.Length > 0)]);
         Result<TaskView> r = await Api.PostAsync<TaskView>("api/checklists/tasks", request);
         _busy = false;
         if (!r.Ok)
@@ -379,6 +390,12 @@
             <div class="field span-all">
                 <label for="task-hint">Hint</label>
                 <textarea id="task-hint" rows="3" @bind="_hint" @bind:event="oninput" maxlength="600" placeholder="What to do, step by step. Shown when the task is tapped."></textarea>
+            </div>
+            <div class="field span-all">
+                <label for="task-steps">Steps <span class="muted">(optional, one per line)</span></label>
+                <textarea id="task-steps" rows="@Math.Clamp((_steps ?? "").Count(c => c == '\n') + 2, 3, 12)" @bind="_steps" @bind:event="oninput"
+                          placeholder="Check the sermon graphic&#10;Print the sermon notes from the email&#10;Enter the scripture verses"></textarea>
+                <span class="hint">Each is ticked on its own, on the screen and on Live; ticking the last one ticks the task. Up to 20, 60 characters each.</span>
             </div>
             <div class="field span-2">
                 <label for="task-guide">Guide</label>

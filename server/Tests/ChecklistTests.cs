@@ -197,6 +197,44 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
     }
 
     [Fact]
+    public async Task A_task_with_steps_is_done_when_its_last_step_is_and_reopens_when_one_is_undone()
+    {
+        (string today, _) = await ServicesAsync();
+        HttpClient editor = await desk.SignedInAsync(Permissions.Tasks, Permissions.Fleet, Permissions.Direct);
+        TaskView slides = await (await Post(editor, "/api/checklists/tasks", new TaskRequest(null, Sunday.Id, null, Mixer, TaskPhases.Before,
+            "Set up sermon slides", null, null, null, false, null, ["Check the sermon graphic", "  ", "Print the sermon notes"]))).JsonAsync<TaskView>();
+        Assert.Equal(["Check the sermon graphic", "Print the sermon notes"], slides.Steps!.Select(x => x.Title));
+        Guid graphic = slides.Steps![0].Id, notes = slides.Steps[1].Id;
+
+        // The screen gets the steps and ticks one: the task stays open.
+        string mixer = await EnrolAndApprove(editor, "aa:bb:cc:00:10:21", "Mixer screen s" + Sunday.Id, Mixer);
+        JsonElement task = (await (await Screen(mixer, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>()).GetProperty("tasks")[0];
+        Assert.Equal(2, task.GetProperty("s").GetArrayLength());
+        Assert.Equal(HttpStatusCode.NoContent, (await Screen(mixer, HttpMethod.Post, "/device/step", new { service = today, task = slides.Id, step = graphic, done = true })).StatusCode);
+        TaskView live = State(await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>(), slides.Id);
+        Assert.Equal((TaskStates.Open, "Mixer"), (live.State, live.Steps![0].DoneBy));
+        Assert.True((await (await Screen(mixer, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>()).GetProperty("tasks")[0].GetProperty("s")[0].GetProperty("d").GetBoolean());
+
+        // The last step, from Live: the task is done. Undoing a step reopens it.
+        (await Post(editor, "/api/checklists/step", new StepTickRequest(today, slides.Id, notes, true))).EnsureSuccessStatusCode();
+        Assert.Equal(TaskStates.Done, State(await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>(), slides.Id).State);
+        Assert.Equal(HttpStatusCode.NoContent, (await Screen(mixer, HttpMethod.Post, "/device/step", new { service = today, task = slides.Id, step = graphic, done = false })).StatusCode);
+        live = State(await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>(), slides.Id);
+        Assert.Equal(TaskStates.Open, live.State);
+        Assert.Equal([false, true], live.Steps!.Select(x => x.DoneAt is not null));
+
+        // Editing the steps keeps a kept step's tick; a step that isn't on the task any more can't be ticked.
+        TaskView edited = await (await Post(editor, "/api/checklists/tasks", new TaskRequest(slides.Id, null, null, Mixer, TaskPhases.Before,
+            "Set up sermon slides", null, null, null, false, null, ["Print the sermon notes", "Enter the scripture verses"]))).JsonAsync<TaskView>();
+        Assert.Equal(notes, edited.Steps![0].Id);
+        live = State(await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>(), slides.Id);
+        Assert.Equal([true, false], live.Steps!.Select(x => x.DoneAt is not null));
+        Assert.Equal(HttpStatusCode.NotFound, (await Screen(mixer, HttpMethod.Post, "/device/step", new { service = today, task = slides.Id, step = graphic, done = true })).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await Post(editor, "/api/checklists/tasks", new TaskRequest(slides.Id, null, null, Mixer, TaskPhases.Before,
+            "Set up sermon slides", null, null, null, false, null, [new string('x', 61)]))).StatusCode);
+    }
+
+    [Fact]
     public async Task A_trainee_on_the_service_gets_a_check_in_from_their_station_and_the_director()
     {
         (string today, _) = await ServicesAsync();
