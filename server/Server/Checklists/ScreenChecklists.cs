@@ -134,6 +134,8 @@ public static class ScreenChecklists
             bool director = station.Kind == StationKind.Overview;
             if (!director && task.StationId != station.Id)
                 return Results.Json(new { error = "That is another station's task." }, statusCode: StatusCodes.Status403Forbidden);
+            if (tick.Done && await Checklists.OpenSubtasksAsync(db, service.Id, task) > 0)
+                return Results.Json(new { error = Checklists.TickSubtasksFirst }, statusCode: StatusCodes.Status409Conflict);
             await Checklists.TickAsync(db, service.Id, task, tick.Done, director ? "Director" : station.Name, director,
                 tick.At is > 0 and var at ? DateTimeOffset.FromUnixTimeSeconds(at) : null);
             log.LogInformation("{Station} {Ticked} {Task}", station.Name, tick.Done ? "ticked" : "unticked", task.Title);

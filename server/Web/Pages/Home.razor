@@ -164,8 +164,12 @@
                                 <div class="row tick-row @tone">
                                     @if (Session.Can(Permissions.Direct))
                                     {
-                                        <button class="tick" role="checkbox" aria-checked="@(t.State != TaskStates.Open ? "true" : "false")"
-                                                aria-label="@t.Title" @onclick="() => TickAsync(t)" disabled="@_busy"></button>
+                                        // A task with sub-tasks is ticked by them: its own box waits until they're all done.
+                                        int open = t.Subtasks?.Count(x => x.State == TaskStates.Open) ?? 0;
+                                        bool waits = open > 0 && t.State == TaskStates.Open;
+                                        <button class="tick @(waits ? "waits" : "")" role="checkbox" aria-checked="@(t.State != TaskStates.Open ? "true" : "false")"
+                                                aria-label="@t.Title" @onclick="() => TickAsync(t)" disabled="@(_busy || waits)"
+                                                title="@(open > 0 && t.State == TaskStates.Open ? $"Tick its sub-tasks first ({open} to go)" : null)"></button>
                                     }
                                     else
                                     {

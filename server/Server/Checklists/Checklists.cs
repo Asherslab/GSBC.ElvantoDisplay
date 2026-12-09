@@ -79,6 +79,21 @@ public static class Checklists
         ParentId: t.ParentId);
 
     /// <summary>
+    /// A task's sub-tasks on the service not done yet (those turned off don't count). A task with any can't be ticked:
+    /// its last sub-task ticks it.
+    /// </summary>
+    public static async Task<int> OpenSubtasksAsync(DeskDbContext db, string serviceId, ChecklistTask task)
+    {
+        List<Guid> subs = await db.ChecklistTasks.Where(t => t.ParentId == task.Id).Select(t => t.Id).ToListAsync();
+        if (subs.Count == 0) return 0;
+        HashSet<Guid> off = [.. await db.ChecklistSkips.Where(k => k.ServiceId == serviceId && subs.Contains(k.TaskId)).Select(k => k.TaskId).ToListAsync()];
+        HashSet<Guid> done = [.. await db.TaskTicks.Where(t => t.ServiceId == serviceId && subs.Contains(t.TaskId) && t.DoneAt != null).Select(t => t.TaskId).ToListAsync()];
+        return subs.Count(id => !off.Contains(id) && !done.Contains(id));
+    }
+
+    public const string TickSubtasksFirst = "Tick its sub-tasks first: the task is done when they all are.";
+
+    /// <summary>
     /// After a sub-task is ticked (<paramref name="ticked"/>) its task is done once every sub-task on the service is; after
     /// one is unticked or reopened, its task is open again. Ticking one never reopens a task ticked as a whole.
     /// </summary>

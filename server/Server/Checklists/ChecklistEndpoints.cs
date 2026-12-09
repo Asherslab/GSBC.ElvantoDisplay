@@ -101,6 +101,8 @@ public static class ChecklistEndpoints
         {
             if (Checklists.Find(cache, request.ServiceId) is not { } service || await Checklists.TaskOnAsync(db, service, request.TaskId) is not { } task)
                 return Results.Json(new Problem("That task isn't on this service's checklist any more."), statusCode: StatusCodes.Status404NotFound);
+            if (request.Done && await Checklists.OpenSubtasksAsync(db, service.Id, task) > 0)
+                return Results.Json(new Problem(Checklists.TickSubtasksFirst), statusCode: StatusCodes.Status409Conflict);
             await Checklists.TickAsync(db, service.Id, task, request.Done, Checklists.Who(http.User), director: true);
             changes.Signal();
             return Results.Ok();

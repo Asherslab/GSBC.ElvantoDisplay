@@ -215,6 +215,9 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
         TaskView top = Assert.Single(template.Tasks);
         Assert.Equal([graphic.Id, notes.Id], top.Subtasks!.Select(x => x.Id));
 
+        // The task itself can't be ticked while a sub-task is open, from the web or a screen.
+        Assert.Equal(HttpStatusCode.Conflict, (await Post(editor, "/api/checklists/tick", new TickRequest(today, slides.Id, true))).StatusCode);
+
         // The screen gets them inside the task, ticks one: the task stays open.
         string mixer = await EnrolAndApprove(editor, "aa:bb:cc:00:10:21", "Mixer screen s" + Sunday.Id, Mixer);
         JsonElement task = Assert.Single((await (await Screen(mixer, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>()).GetProperty("tasks").EnumerateArray());
@@ -223,6 +226,7 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
         Assert.Equal(HttpStatusCode.NoContent, (await Screen(mixer, HttpMethod.Post, "/device/tick", new { service = today, task = graphic.Id, done = true })).StatusCode);
         TaskView live = State(await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>(), slides.Id);
         Assert.Equal((TaskStates.Open, TaskStates.Done, "Mixer"), (live.State, live.Subtasks![0].State, live.Subtasks[0].DoneBy));
+        Assert.Equal(HttpStatusCode.Conflict, (await Screen(mixer, HttpMethod.Post, "/device/tick", new { service = today, task = slides.Id, done = true })).StatusCode);
         // Done and flagged: the Director's to check, like any task.
         Assert.Contains((await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>()).ToCheck, t => t.Id == graphic.Id);
 
@@ -233,10 +237,10 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
         live = State(await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>(), slides.Id);
         Assert.Equal((TaskStates.Open, TaskStates.Open), (live.State, live.Subtasks![0].State));
 
-        // The task ticked as a whole stays done when a sub-task is ticked after.
-        (await Post(editor, "/api/checklists/tick", new TickRequest(today, slides.Id, true))).EnsureSuccessStatusCode();
+        // Ticked again, the last open sub-task ticks the task; unticking the task is allowed.
         Assert.Equal(HttpStatusCode.NoContent, (await Screen(mixer, HttpMethod.Post, "/device/tick", new { service = today, task = graphic.Id, done = true })).StatusCode);
         Assert.Equal(TaskStates.Done, State(await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>(), slides.Id).State);
+        (await Post(editor, "/api/checklists/tick", new TickRequest(today, slides.Id, false))).EnsureSuccessStatusCode();
 
         // Turned off for the service, the task takes its sub-tasks with it; removed, so does the template.
         (await Post(editor, "/api/checklists/services/skip", new SkipRequest(today, slides.Id, true))).EnsureSuccessStatusCode();
