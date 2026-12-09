@@ -199,8 +199,9 @@ tools/screen drag 240 600 240 200   # swipe
 tools/screen log -n 50              # the firmware's serial output
 ```
 
-The board takes `tap X Y`, `drag X1 Y1 X2 Y2 MS` and `pattern MS` on USB serial (`pollSerial()`), and nothing
-else reads serial. Opening the port resets the board, so the tool keeps it open in a background server (`stop` lets
+The board takes `tap X Y`, `drag X1 Y1 X2 Y2 MS`, `pattern MS` and `train N` (N pretend trainees, to see "How did
+they go?" before a service; their answers stay on the screen) on USB serial (`pollSerial()`), and nothing else reads
+serial. Opening the port resets the board, so the tool keeps it open in a background server (`stop` lets
 go of it, for a serial monitor) and logs everything to `.screen/serial.log`.
 
 When the camera has been moved, `tools/screen calibrate` finds the screen again: it shows `pattern` (white, with a
