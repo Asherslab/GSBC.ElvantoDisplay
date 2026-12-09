@@ -550,6 +550,12 @@ public sealed class RosterPerson
 
     /// <summary>Not rostered at all for now (a break, a new baby), without leaving the team in Elvanto.</summary>
     public bool OnHold { get; set; }
+
+    /// <summary>
+    /// The positions they do, by name and whatever the team ("Mixer", "Mixer - Trainee"): the planners', not Elvanto's.
+    /// Null until a planner sets them, and until then the names of their positions in Elvanto.
+    /// </summary>
+    public List<string>? Positions { get; set; }
 }
 
 public enum DeviceCodeStatus { Pending, Approved, Denied, Collected }

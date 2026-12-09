@@ -44,7 +44,8 @@ internal sealed class RosterTools(DeskDbContext db, IHttpContextAccessor http, I
                     c.Planned,
                 }),
             }),
-            Team = v.People.Select(p => new { p.Name, p.ThisMonth, p.Days, p.Next, p.MaxPerMonth, p.OnHold, p.Positions,
+            v.Roles,
+            Team = v.People.Select(p => new { p.Name, p.ThisMonth, p.Days, p.Next, p.MaxPerMonth, p.OnHold, p.Positions, PositionsFromElvanto = !p.PositionsSet,
                 Away = p.Away.Select(a => new { a.From, a.To, a.Note }), Rules = (p.Rules ?? []).Select(r => r.Text) }),
             ToEnterInElvanto = v.ToEnter,
         };
@@ -139,6 +140,22 @@ internal sealed class RosterTools(DeskDbContext db, IHttpContextAccessor http, I
     {
         Need(Permissions.Roster);
         return await db.RosterRules.Where(r => r.Id == id).ExecuteDeleteAsync() > 0 ? "Removed." : throw new McpException("There's no rule with that id.");
+    }
+
+    [McpServerTool(Name = "set_roster_positions", Title = "Set the positions someone does on the desk", Idempotent = true)]
+    [Description("""
+        Sets which desk positions someone does, by name and whatever the team ("Director", "Mixer", "Mixer - Trainee"):
+        auto-fill and the Roster page's candidates go by this list, not by Elvanto's teams (rules cover AM or PM). The list
+        given replaces theirs; positions null goes back to what Elvanto has them in. desk_roster_month gives the team's
+        current positions; a name that isn't a position is refused with the list of them.
+        """)]
+    public async Task<RosterPersonView> SetPositions(string name, string[]? positions)
+    {
+        Need(Permissions.Roster);
+        ElvantoPerson person = One(await source.GetAsync(false), name);
+        (RosterPersonView? view, string? problem) = await RosterEndpoints.SetPositionsAsync(new RosterPositionsRequest(person.Id, positions),
+            source, db, CancellationToken.None);
+        return view ?? throw new McpException(problem ?? "Not saved.");
     }
 
     static ElvantoPerson One(RosterData data, string name)

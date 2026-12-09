@@ -125,7 +125,7 @@ public static class RosterEndpoints
                 await db.SaveChangesAsync(ct);
                 return Results.Ok();
             }
-            ElvantoPerson? person = data.People.FirstOrDefault(p => p.Id == r.PersonId && p.Positions.Any(x => x.Department == roster.Department));
+            ElvantoPerson? person = data.People.FirstOrDefault(p => p.Id == r.PersonId && p.In(roster.Department));
             if (r.PersonId.Length > 0 && person is null)
                 return Results.Json(new Problem($"They aren't in {roster.Department} in Elvanto."), statusCode: StatusCodes.Status400BadRequest);
             string name = person?.Name ?? "";
@@ -236,6 +236,13 @@ public static class RosterEndpoints
         plan.MapPost("/lesson/remove", async (RosterLessonIdRequest r, DeskDbContext db, CancellationToken ct) =>
             await db.RosterLessons.Where(x => x.Id == r.Id).ExecuteDeleteAsync(ct) > 0 ? Results.Ok() : Results.NotFound());
 
+        // Who does what: the planners' list, which auto-fill and the candidates go by, not Elvanto's teams.
+        plan.MapPost("/person/positions", async (RosterPositionsRequest r, IRosterSource source, DeskDbContext db, CancellationToken ct) =>
+        {
+            (RosterPersonView? view, string? problem) = await SetPositionsAsync(r, source, db, ct);
+            return view is not null ? Results.Ok(view) : Results.Json(new Problem(problem ?? "Not saved."), statusCode: StatusCodes.Status400BadRequest);
+        });
+
         plan.MapPost("/person", async (RosterPersonRequest r, IRosterSource source, DeskDbContext db, CancellationToken ct) =>
         {
             if (r.MaxPerMonth is < 1 or > 31)
@@ -253,12 +260,43 @@ public static class RosterEndpoints
         });
     }
 
+    /// <summary>
+    /// Sets the positions someone does (null: back to Elvanto's), checked against the department's; the person's row,
+    /// or a problem.
+    /// </summary>
+    internal static async Task<(RosterPersonView? Person, string? Problem)> SetPositionsAsync(RosterPositionsRequest r, IRosterSource source,
+        DeskDbContext db, CancellationToken ct)
+    {
+        (RosterPlan plan, RosterData data) = await LoadAsync(source, db, false, ct);
+        if (data.People.FirstOrDefault(p => p.Id == r.PersonId && p.In(plan.Department)) is not { } person)
+            return (null, $"They aren't in {plan.Department} in Elvanto.");
+        List<string>? names = null;
+        if (r.Positions is not null)
+        {
+            names = [];
+            foreach (string asked in r.Positions.Where(n => !string.IsNullOrWhiteSpace(n)))
+            {
+                if (plan.Roles.FirstOrDefault(n => RosterPlan.Key(n) == RosterPlan.Key(asked)) is not { } name)
+                    return (null, $"The positions are {string.Join(", ", plan.Roles)}.");
+                if (!names.Contains(name)) names.Add(name);
+            }
+        }
+        RosterPerson? row = await db.RosterPeople.FindAsync([person.Id], ct);
+        if (row is null) db.RosterPeople.Add(row = new RosterPerson { PersonId = person.Id });
+        row.PersonName = person.Name;
+        row.Positions = names;
+        await db.SaveChangesAsync(ct);
+        (RosterPlan after, _) = await LoadAsync(source, db, false, ct);
+        DateOnly today = RosterPlan.Day(DateTimeOffset.UtcNow);
+        return (after.Month(today.Year, today.Month, data.Fetched).People.FirstOrDefault(p => p.PersonId == person.Id), null);
+    }
+
     /// <summary>A rule as asked, checked against the department; null and a problem if it isn't one.</summary>
     internal static (RosterRule? Rule, string? Problem) MakeRule(RosterRuleRequest r, RosterPlan plan, RosterData data, string by, string source)
     {
         if (!RosterRuleKinds.All.Contains(r.Kind))
             return (null, $"A rule is one of: {string.Join(", ", RosterRuleKinds.All)}.");
-        if (data.People.FirstOrDefault(p => p.Id == r.PersonId && p.Positions.Any(x => x.Department == plan.Department)) is not { } person)
+        if (data.People.FirstOrDefault(p => p.Id == r.PersonId && p.In(plan.Department)) is not { } person)
             return (null, $"They aren't in {plan.Department} in Elvanto.");
         string arg = (r.Arg ?? "").Trim();
         string? argName = null;

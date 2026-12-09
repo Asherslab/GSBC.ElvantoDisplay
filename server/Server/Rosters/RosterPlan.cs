@@ -16,7 +16,7 @@ namespace GSBC.ElvantoDisplay.Server.Rosters;
 /// <para>A service type with a service on the same weekday in at least half the weeks of the last six months is weekly:
 /// past Elvanto's last service of the type, the plan expects one each week at its usual time, a year ahead.</para>
 /// <para>Auto-fill takes the coming services in date order and, within each, the position with the fewest people who
-/// could do it first. Of the people in Elvanto's team for the position who aren't away, on hold, at their monthly most,
+/// could do it first. Of the people who do the position (<see cref="Does(string)"/>) who aren't away, on hold, at their monthly most,
 /// or already on that service, it picks the one with the lowest cost: how many turns they have in the eight weeks either
 /// side, how close the nearest other day is, how many turns they have that month, and a little for doing the same position
 /// as last time. A stable per-service tiebreak stops the alphabet deciding.</para>
@@ -107,7 +107,7 @@ public sealed class RosterPlan
             .OrderByDescending(d => d.Score).ThenBy(d => d.Key, StringComparer.Ordinal)
             .Select(d => d.Key).FirstOrDefault() ?? "";
         string department = Department;
-        _team = data.People.Where(p => p.Positions.Any(x => x.Department == department)).ToDictionary(p => p.Id);
+        _team = data.People.Where(p => p.In(department)).ToDictionary(p => p.Id);
 
         // Each service's team: the sub-department rostered on it, else its type's usual one.
         var desk = data.Services
@@ -277,20 +277,20 @@ public sealed class RosterPlan
         {
             List<On> on = _byPerson.GetValueOrDefault(n.Key, []);
             RosterPerson? rule = _rules.GetValueOrDefault(n.Key);
-            List<string> roles = [.. (_team.GetValueOrDefault(n.Key)?.Positions ?? []).Where(p => p.Department == Department)
-                .GroupBy(p => p.Name).OrderBy(g => _stationOrder.IndexOf(Key(Base(g.Key))) is var i and >= 0 ? i : 99).ThenBy(g => g.Key)
-                .Select(g => $"{g.Key} ({string.Join(", ", g.Select(p => p.Team).Distinct())})")];
+            HashSet<string> does = Does(n.Key);
+            List<string> roles = [.. Roles.Where(r => does.Contains(Key(r)))];
             List<On> month = [.. on.Where(o => o.Slot.Date >= first && o.Slot.Date <= last)];
             return new RosterPersonView(n.Key, n.Value, month.Count, month.Select(o => o.Slot.Date).Distinct().Count(),
                 on.Where(o => o.Slot.Date < _today).Select(o => (DateOnly?)o.Slot.Date).Max(),
                 on.Where(o => o.Slot.Date >= _today).Select(o => (DateOnly?)o.Slot.Date).Min(),
                 roles, rule?.MaxPerMonth, rule?.OnHold ?? false,
                 [.. _away.Where(a => a.PersonId == n.Key && a.To >= _today).OrderBy(a => a.From).Select(View)],
-                [.. _ruleRows.Where(r => r.PersonId == n.Key).OrderBy(r => r.Hard ? 0 : 1).ThenBy(r => r.CreatedAt).Select(View)]);
+                [.. _ruleRows.Where(r => r.PersonId == n.Key).OrderBy(r => r.Hard ? 0 : 1).ThenBy(r => r.CreatedAt).Select(View)],
+                rule?.Positions is not null);
         })];
 
         return new RosterMonthView($"{year:0000}-{month:00}", Department, fetched, null, columns, rows, people, ToEnter(), gaps,
-            ElvantoUntil, $"{From.Year:0000}-{From.Month:00}", SameDayCrews, Teams, PositionNames);
+            ElvantoUntil, $"{From.Year:0000}-{From.Month:00}", SameDayCrews, Teams, PositionNames, Roles);
     }
 
     /// <summary>Every coming service Elvanto has, with the planned people not yet on it there.</summary>
@@ -301,7 +301,8 @@ public sealed class RosterPlan
                 .Select(p => (p, Pick: _picks.GetValueOrDefault((s.Key, p.Id))))
                 .Where(x => x.Pick is { PersonId.Length: > 0 })
                 .Select(x => new RosterEntryLine($"{s.Team} {x.p.Name}", x.Pick!.PersonName, x.p.Department, x.p.Team, x.p.Name,
-                    x.Pick.PersonId, Warn(x.Pick.PersonId, s, x.p)))]))
+                    x.Pick.PersonId, Warn(x.Pick.PersonId, s, x.p),
+                    _team.GetValueOrDefault(x.Pick.PersonId)?.Positions.Any(e => e.Id == x.p.Id) != true))]))
             .Where(g => g.Lines.Count > 0)];
 
     // --- Handing the plan to Elvanto ----------------------------------------------------------------------------------------
@@ -354,7 +355,8 @@ public sealed class RosterPlan
                 b.AppendLine();
                 b.AppendLine($"{++n}. {g.Name}: {When(g.Start)} (Elvanto service id {g.ServiceId})");
                 foreach (RosterEntryLine l in g.Lines)
-                    b.AppendLine($"   - {l.Department} > {l.Team} > {l.PositionName}: {l.Person}");
+                    b.AppendLine($"   - {l.Department} > {l.Team} > {l.PositionName}: {l.Person}" +
+                        (l.NotInElvanto ? $" (Elvanto doesn't have them in {l.Team} > {l.PositionName}: if it won't offer them, add them to that position on their Elvanto profile first)" : ""));
             }
         }
         if (held.Count > 0 || conflicts.Count > 0)
@@ -397,11 +399,11 @@ public sealed class RosterPlan
     /// <summary>Everyone in the department for one cell, best first: the team for the position, then the rest; blocked last.</summary>
     public List<RosterCandidate> Candidates(Slot slot, DeskPosition pos) =>
         [.. _team.Values
-            .Select(p => (Person: p, InTeam: p.Positions.Any(x => x.Id == pos.Id), Cost: Cost(p.Id, slot, pos)))
+            .Select(p => (Person: p, InTeam: Does(p.Id, pos), Cost: Cost(p.Id, slot, pos)))
             .OrderBy(c => c.Cost.Blocked is null ? 0 : 1).ThenBy(c => c.InTeam ? 0 : 1).ThenBy(c => c.Cost.Score)
             .ThenBy(c => c.Person.Name, StringComparer.OrdinalIgnoreCase)
             .Select(c => new RosterCandidate(c.Person.Id, c.Person.Name, c.Cost.Blocked,
-                c.InTeam ? c.Cost.Notes : [$"Not in Elvanto's {slot.Team} {pos.Name} team", .. c.Cost.Notes], c.InTeam))];
+                c.InTeam ? c.Cost.Notes : [$"Doesn't do {pos.Name} (set on their row)", .. c.Cost.Notes], c.InTeam))];
 
     /// <summary>Why someone can't be on a cell, else what counts against them (lower is better) and the facts behind it.</summary>
     (string? Blocked, List<string> Notes, double Score) Cost(string personId, Slot slot, DeskPosition pos) =>
@@ -599,7 +601,7 @@ public sealed class RosterPlan
         if (targets.Count == 0) return ([], [], 0);
 
         string?[] who = new string?[targets.Count];
-        List<ElvantoPerson>[] can = [.. targets.Select(t => _team.Values.Where(p => p.Positions.Any(x => x.Id == t.Pos.Id))
+        List<ElvantoPerson>[] can = [.. targets.Select(t => _team.Values.Where(p => Does(p.Id, t.Pos))
             .OrderBy(p => p.Id, StringComparer.Ordinal).ToList())];
         string Name(string id) => _team.GetValueOrDefault(id)?.Name ?? id;
         HashSet<string>[] canIds = [.. can.Select(c => c.Select(p => p.Id).ToHashSet())];
@@ -745,6 +747,33 @@ public sealed class RosterPlan
     /// <summary>The desk's teams (Elvanto's sub-departments) and its positions' names (trainees as their position), for rules.</summary>
     public List<string> Teams => [.. _team.Values.SelectMany(p => p.Positions).Where(p => p.Department == Department).Select(p => p.Team)
         .Concat(Slots.Select(s => s.Team)).Distinct().Order(StringComparer.OrdinalIgnoreCase)];
+
+    /// <summary>
+    /// The positions people are given, by name whatever the team (a trainee position is its own): the department's in
+    /// Elvanto, the services', and any a planner has given someone. In the stations' order.
+    /// </summary>
+    public List<string> Roles => _roles ??= [.. _team.Values.SelectMany(p => p.Positions).Where(p => p.Department == Department).Select(p => p.Name)
+        .Concat(Slots.SelectMany(s => s.Positions).Select(p => p.Name))
+        .Concat(_rules.Values.SelectMany(r => r.Positions ?? []))
+        .DistinctBy(Key)
+        .OrderBy(n => _stationOrder.IndexOf(Key(Base(n))) is var i and >= 0 ? i : 99).ThenBy(n => n.Contains(" - ") ? 1 : 0)
+        .ThenBy(n => n, StringComparer.OrdinalIgnoreCase)];
+    List<string>? _roles;
+
+    /// <summary>
+    /// The positions someone does, as keys: the planners' list where they've set one, else their positions in Elvanto's
+    /// department, whatever the team. Being in Elvanto's team for a service doesn't matter: rules cover that.
+    /// </summary>
+    public HashSet<string> Does(string personId)
+    {
+        if (_does.TryGetValue(personId, out var set)) return set;
+        IEnumerable<string> names = _rules.GetValueOrDefault(personId)?.Positions
+            ?? _team.GetValueOrDefault(personId)?.Positions.Where(p => p.Department == Department).Select(p => p.Name) ?? [];
+        return _does[personId] = [.. names.Select(Key)];
+    }
+    readonly Dictionary<string, HashSet<string>> _does = [];
+
+    bool Does(string personId, DeskPosition pos) => Does(personId).Contains(Key(pos.Name));
 
     public List<string> PositionNames => [.. _team.Values.SelectMany(p => p.Positions).Where(p => p.Department == Department)
         .Select(p => Base(p.Name)).DistinctBy(Key)

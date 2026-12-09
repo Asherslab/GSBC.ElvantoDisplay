@@ -275,9 +275,14 @@ public sealed record RosterAwayView(Guid Id, string PersonId, string Name, DateO
 /// Someone on the team: their services and days on the desk this month, the nearest before and after, their positions in
 /// Elvanto, and the planner's limits (<c>MaxPerMonth</c>: days).
 /// </summary>
+/// <remarks><see cref="Positions"/> are the ones they do, by name; <see cref="PositionsSet"/> is false while those are
+/// still Elvanto's, before a planner has set them.</remarks>
 public sealed record RosterPersonView(string PersonId, string Name, int ThisMonth, int Days, DateOnly? Last, DateOnly? Next,
     IReadOnlyList<string> Positions, int? MaxPerMonth, bool OnHold, IReadOnlyList<RosterAwayView> Away,
-    IReadOnlyList<RosterRuleView>? Rules = null);
+    IReadOnlyList<RosterRuleView>? Rules = null, bool PositionsSet = false);
+
+/// <summary>The positions someone does, by name (<see cref="RosterMonthView.Roles"/>); null goes back to Elvanto's.</summary>
+public sealed record RosterPositionsRequest(string PersonId, IReadOnlyList<string>? Positions);
 
 /// <summary>
 /// The kinds of a planner's rule about someone. Arg, by kind: a position's name ("Mixer"), a team's ("Sunday PM"),
@@ -362,7 +367,7 @@ public sealed record RosterLessonIdRequest(Guid Id);
 /// (they're away that day, or on hold).
 /// </summary>
 public sealed record RosterEntryLine(string Position, string Person, string Department = "", string Team = "", string PositionName = "",
-    string PersonId = "", string? Warn = null);
+    string PersonId = "", string? Warn = null, bool NotInElvanto = false);
 
 /// <summary>A service Elvanto has, with the planned people still to be entered on it there.</summary>
 public sealed record RosterEnterGroup(string ServiceId, string Name, DateTimeOffset Start, IReadOnlyList<RosterEntryLine> Lines);
@@ -389,7 +394,7 @@ public sealed record RosterHandoff(string Text, IReadOnlyList<RosterEnterGroup> 
 public sealed record RosterMonthView(string Month, string Department, DateTimeOffset? Fetched, string? Problem,
     IReadOnlyList<RosterColumn> Columns, IReadOnlyList<RosterRow> Rows, IReadOnlyList<RosterPersonView> People,
     IReadOnlyList<RosterEnterGroup> ToEnter, int Gaps, DateOnly? ElvantoUntil, string? EarliestMonth = null, bool SameDayCrews = false,
-    IReadOnlyList<string>? Teams = null, IReadOnlyList<string>? PositionNames = null);
+    IReadOnlyList<string>? Teams = null, IReadOnlyList<string>? PositionNames = null, IReadOnlyList<string>? Roles = null);
 
 /// <summary>Who could fill a cell, best first. <c>Blocked</c>: why they can't (away, on hold, already on this service).</summary>
 public sealed record RosterCandidate(string PersonId, string Name, string? Blocked, IReadOnlyList<string> Notes, bool InTeam);

@@ -15,7 +15,12 @@ public sealed record ElvantoService(string Id, string Name, DateTimeOffset Start
     IReadOnlyList<DeskPosition> Positions, IReadOnlyList<DeskAssignment> People);
 
 /// <summary>Someone in a department in Elvanto, with the positions they're in: who Elvanto lets be rostered on each.</summary>
-public sealed record ElvantoPerson(string Id, string Name, IReadOnlyList<DeskPosition> Positions);
+/// <summary>Someone in a department in Elvanto: the positions they hold there, and every department they're in (with
+/// a position or not).</summary>
+public sealed record ElvantoPerson(string Id, string Name, IReadOnlyList<DeskPosition> Positions, IReadOnlyList<string>? Departments = null)
+{
+    public bool In(string department) => Departments?.Contains(department) == true || Positions.Any(p => p.Department == department);
+}
 
 /// <summary>One fetch of what the planner needs from Elvanto: services from <see cref="From"/> on, and the department members.</summary>
 public sealed record RosterData(IReadOnlyList<ElvantoService> Services, IReadOnlyList<ElvantoPerson> People, DateTimeOffset From, DateTimeOffset Fetched);
@@ -119,12 +124,16 @@ public sealed class RosterSource(IHttpClientFactory clients, IConfiguration conf
     internal static ElvantoPerson? Person(JsonElement p)
     {
         List<DeskPosition> positions = [];
+        List<string> departments = [];
         foreach (JsonElement d in Wrapped(p, "departments", "department"))
+        {
+            if (Str(d, "name") is { Length: > 0 } dept) departments.Add(dept);
             foreach (JsonElement sub in Wrapped(d, "sub_departments", "sub_department"))
                 foreach (JsonElement pos in Wrapped(sub, "positions", "position"))
                     if (Str(pos, "id") is { Length: > 0 } id)
                         positions.Add(new DeskPosition(id, Str(d, "name"), Str(sub, "name"), Str(pos, "name")));
-        return positions.Count == 0 || Str(p, "id") is not { Length: > 0 } pid ? null : new ElvantoPerson(pid, Name(p), positions);
+        }
+        return departments.Count == 0 || Str(p, "id") is not { Length: > 0 } pid ? null : new ElvantoPerson(pid, Name(p), positions, departments);
     }
 
     static bool More(JsonElement list, int page) =>

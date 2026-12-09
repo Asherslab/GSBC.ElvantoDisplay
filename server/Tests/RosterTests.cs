@@ -137,7 +137,8 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.All(save, p => Assert.True(p.Auto && !p.PositionId.EndsWith("Trainee")));
         // Everyone on a position they're in Elvanto's team for, once per service, never while away, Fay once at most.
         foreach (RosterPick p in save)
-            Assert.Contains(p.PositionId, data.People.Single(e => e.Id == p.PersonId).Positions.Select(x => x.Id));
+            // A position they do, in either team: who does what goes by name (until a planner sets it, Elvanto's names).
+            Assert.Contains(p.PositionId.Split('/')[1], data.People.Single(e => e.Id == p.PersonId).Positions.Select(x => x.Name));
         Assert.All(save.GroupBy(p => p.Slot), g => Assert.True(g.Select(p => p.PersonId).Distinct().Count() == 4));
         Assert.All(save.Where(p => p.PersonId == "ann"), p => Assert.True(p.Date > away.To));
         Assert.True(save.Where(p => p.PersonId == "fay").Select(p => p.Date).Distinct().Count() <= 1);
@@ -225,6 +226,44 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
         RosterPlan.Slot slot = plan.Find(save.First(p => p.Date != away).Slot)!;
         Assert.Contains("Director every time they're free",
             plan.Candidates(slot, slot.Positions.First(p => p.Name == "Director")).First(c => c.PersonId == "gus").Notes);
+    }
+
+    [Fact]
+    public void Who_does_what_is_the_planners_list_whatever_the_team_and_starts_as_Elvantos()
+    {
+        RosterData elvanto = Data(crews: false);
+        // Zed is in the department in Elvanto with no position at all.
+        RosterData data = elvanto with { People = [.. elvanto.People, new ElvantoPerson("zed", "Zed Zane", [], ["Production Ministry"])] };
+        (int year, int month) = NextMonth();
+        RosterPlan plan = Plan(data, rules:
+        [
+            new RosterPerson { PersonId = "cat", PersonName = "Cat Clark", Positions = ["Director"] },   // was Presenter PC
+            new RosterPerson { PersonId = "zed", PersonName = "Zed Zane", Positions = ["Live Stream"] },
+        ]);
+        Assert.Equal(["director"], plan.Does("cat"));
+        Assert.Contains("nia", plan.Candidates(plan.Slots.First(s => s.Team == "Sunday PM" && s.Date.Month == month),
+            plan.Slots.First(s => s.Team == "Sunday PM").Positions.First(p => p.Name == "Director")).Where(c => c.InTeam).Select(c => c.PersonId));
+        Assert.Contains("Mixer - Trainee", plan.Roles);
+        RosterMonthView view = plan.Month(year, month, DateTimeOffset.UtcNow);
+        RosterPersonView catView = view.People.Single(p => p.PersonId == "cat"), eveView = view.People.Single(p => p.PersonId == "eve");
+        Assert.Equal(["Director"], catView.Positions);
+        Assert.True(catView.PositionsSet);
+        Assert.Equal(["Mixer"], eveView.Positions);
+        Assert.False(eveView.PositionsSet);
+
+        (List<RosterPick> save, _, _) = plan.Fill(year, month, redo: false, "Tester");
+        Assert.DoesNotContain(save, p => p.PersonId == "cat" && !p.PositionId.EndsWith("/Director"));
+        Assert.DoesNotContain(save, p => p.PersonId == "zed" && !p.PositionId.EndsWith("/Live Stream"));
+        // Nia was only in Elvanto's Sunday AM Director team: now Director in any team.
+        Assert.DoesNotContain(save, p => p.PersonId == "nia" && !p.PositionId.EndsWith("/Director"));
+
+        // In the hand-off, a name Elvanto lacks in that position says so.
+        RosterPlan.Slot slot = plan.Slots.First(s => s.Service is not null && s.Date >= Today && s.Start > DateTimeOffset.UtcNow);
+        DeskPosition pos = slot.Positions.First(p => p.Name == "Director");
+        RosterPick cat = new() { Slot = slot.Key, PositionId = pos.Id, Date = slot.Date, PersonId = "cat", PersonName = "Cat Clark", UpdatedAt = DateTimeOffset.UtcNow, UpdatedBy = "t" };
+        RosterPlan handed = Plan(data, picks: [cat], rules: [new RosterPerson { PersonId = "cat", PersonName = "Cat Clark", Positions = ["Director"] }]);
+        Assert.Contains(handed.ToEnter().SelectMany(g => g.Lines), l => l.PersonId == "cat" && l.NotInElvanto);
+        Assert.Contains("Elvanto doesn't have them in", handed.Handoff(DateTimeOffset.UtcNow).Text);
     }
 
     [Fact]
@@ -497,6 +536,25 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
         learning = await (await reader.GetAsync("/api/roster/learning", ct)).JsonAsync<RosterLearningView>();
         Assert.Single(learning.Lessons);
         Assert.Equal(2, learning.Rules);
+    }
+
+    [Fact]
+    public async Task A_planner_sets_who_does_what_and_can_go_back_to_Elvantos()
+    {
+        desk.Roster.Data = Data(crews: false, weeksAhead: 0);
+        HttpClient planner = await SignedInAsync(Permissions.Roster);
+        HttpClient reader = await SignedInAsync();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        RosterPersonView gus = await (await planner.PostAsJsonAsync("/api/roster/person/positions",
+            new RosterPositionsRequest("gus", ["director", "Mixer - Trainee"]), ct)).JsonAsync<RosterPersonView>();
+        Assert.Equal(["Director", "Mixer - Trainee"], gus.Positions);
+        Assert.True(gus.PositionsSet);
+        Assert.Equal(HttpStatusCode.BadRequest, (await planner.PostAsJsonAsync("/api/roster/person/positions", new RosterPositionsRequest("gus", ["Organ"]), ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, (await planner.PostAsJsonAsync("/api/roster/person/positions", new RosterPositionsRequest("hal", ["Mixer"]), ct)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await reader.PostAsJsonAsync("/api/roster/person/positions", new RosterPositionsRequest("gus", null), ct)).StatusCode);
+        gus = await (await planner.PostAsJsonAsync("/api/roster/person/positions", new RosterPositionsRequest("gus", null), ct)).JsonAsync<RosterPersonView>();
+        Assert.Equal(["Live Stream", "Director"], gus.Positions);
+        Assert.False(gus.PositionsSet);
     }
 
     [Fact]

@@ -649,6 +649,9 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                         .IsRequired()
                         .HasColumnType("text");
 
+                    b.PrimitiveCollection<List<string>>("Positions")
+                        .HasColumnType("text[]");
+
                     b.HasKey("PersonId");
 
                     b.ToTable("RosterPeople", (string)null);

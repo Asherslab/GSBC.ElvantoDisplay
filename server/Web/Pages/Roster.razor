@@ -317,7 +317,7 @@
 
     string TeamDetail(RosterPersonView p)
     {
-        List<string> bits = [];
+        List<string> bits = [p.Positions.Count > 0 ? string.Join(", ", p.Positions) : "No positions"];
         if (p.OnHold) bits.Add("On hold");
         if (p.MaxPerMonth is { } most) bits.Add($"At most {most} {(most == 1 ? "day" : "days")} a month");
         if (p.Next is { } next) bits.Add($"Next {next.ToString("d MMM", Au)}");
@@ -634,7 +634,26 @@
     RenderFragment PersonEditor(RosterPersonView p) => __builder =>
     {
         <div class="row person-edit">
-            <div class="detail">@(p.Positions.Count > 0 ? string.Join(" · ", p.Positions) : "In no position in Elvanto")</div>
+            <h3 class="h3">Positions</h3>
+            <div class="role-toggles" role="group" aria-label="Positions @p.Name does">
+                @foreach (string role in _view?.Roles ?? [])
+                {
+                    bool does = p.Positions.Contains(role);
+                    <button type="button" class="toggle" aria-pressed="@(does ? "true" : "false")" disabled="@_busy"
+                            @onclick="() => SetPositionsAsync(p, does ? p.Positions.Where(x => x != role).ToList() : [.. p.Positions, role])">@role</button>
+                }
+            </div>
+            <p class="hint muted">
+                @if (p.PositionsSet)
+                {
+                    <span>Set here: auto-fill only puts them on these, in any team.</span>
+                    <button class="btn quiet small" @onclick="() => SetPositionsAsync(p, null)" disabled="@_busy">Back to Elvanto's</button>
+                }
+                else
+                {
+                    <span>@(p.Positions.Count > 0 ? "As in Elvanto, in any team, until you change them." : "In no desk position in Elvanto: choose theirs.")</span>
+                }
+            </p>
             <div class="person-limits">
                 <div class="field">
                     <label for="max-@p.PersonId">Most days a month</label>
@@ -807,6 +826,15 @@
         RosterWhy.Fit => "a better fit",
         _ => "just this once",
     };
+
+    async Task SetPositionsAsync(RosterPersonView p, List<string>? positions)
+    {
+        _busy = true;
+        Result<RosterPersonView> r = await Api.PostAsync<RosterPersonView>("api/roster/person/positions", new RosterPositionsRequest(p.PersonId, positions));
+        _busy = false;
+        _problem = r.Problem;
+        await LoadAsync();
+    }
 
     async Task SavePersonAsync(RosterPersonView p)
     {

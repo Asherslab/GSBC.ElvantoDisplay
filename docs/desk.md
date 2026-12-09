@@ -101,8 +101,13 @@ months Elvanto doesn't have yet. Decided 2026-12-09:
   doesn't have yet, and says not to create them unless asked. The steps say to change nothing else and to stop and ask
   when Elvanto offers something unexpected. Checking is Refresh (or `roster_handoff` with fresh): entered lines go.
 - **The desk's department** is the Elvanto department with the most positions named like the stations (Production
-  Ministry). Its members, by position, are who may be chosen: teams are kept in Elvanto. Each service's team is the
-  sub-department rostered on it (Sunday AM, Sunday PM), else the one its type usually has.
+  Ministry). Everyone in it in Elvanto, with a position or not, is the team. Each service's team is the sub-department
+  rostered on it (Sunday AM, Sunday PM), else the one its type usually has.
+- **Who does what is kept here** (decided 2026-12-09), not in Elvanto: each person's positions by name, whatever the
+  team ("Director", "Mixer - Trainee"), set on their row or with the MCP's `set_roster_positions`. Until a planner sets
+  them, they are the names of the person's positions in Elvanto. Elvanto's AM and PM teams were a way round its own
+  auto-rosterer; rules (not a team, prefers a team) do that here. Where Elvanto lacks someone in the position they're
+  planned for, the hand-off says so: Elvanto may not offer them until they're added to it there.
 - **Weeks Elvanto doesn't have yet** are expected from each weekly type's usual day and time (a service on the same
   weekday in half the weeks of the last six months), a year past Elvanto's last desk service. A week with no service
   is marked so. Only past every desk service Elvanto has: a missing week before then means no service (Carols Night
@@ -137,7 +142,7 @@ months Elvanto doesn't have yet. Decided 2026-12-09:
   default. "How it learns" shows each weight, where it started and the lessons, any of which can be forgotten. Not a
   trained model: the desk has about ten services a month and fifteen people, too little for one, and this way every
   choice can say why.
-- **Choosing by hand:** a planner taps a cell for the people in Elvanto's team for that position, best first, each
+- **Choosing by hand:** a planner taps a cell for the people who do that position, best first, each
   with why (on that day's other service, a week after their last, 2 other days this month) or why not (away, on hold,
   already on that service, at their most). Others in the department are listed apart. "Nobody" leaves a cell empty on
   purpose. Elvanto's own names can't be changed here.

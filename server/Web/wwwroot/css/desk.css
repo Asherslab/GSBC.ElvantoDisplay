@@ -310,6 +310,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .toggle:hover { color: var(--bone); border-color: #3a3d46; }
 .toggle[aria-pressed="true"] { background: transparent; color: var(--bone); border-color: var(--bone); }
 .toggle:disabled { opacity: 0.45; cursor: not-allowed; }
+.role-toggles { display: flex; flex-wrap: wrap; gap: 6px; }
 
 .fleet-line { display: flex; align-items: baseline; gap: 12px; padding: 14px 0; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
 .fleet-line b { font-size: var(--t-big); font-weight: 800; }
