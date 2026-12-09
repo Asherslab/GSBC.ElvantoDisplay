@@ -712,3 +712,6 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
 .tick-row.sub { margin-left: 28px; border-left: 2px solid var(--rule); padding-left: 14px; }
 .tick-row.sub .title { font-weight: 500; }
 .tick.waits { border-style: dashed; cursor: not-allowed; opacity: 0.6; }
+.copy-to { display: grid; gap: 12px; margin-left: 28px; border-left: 2px solid var(--rule); padding-left: 16px; }
+.copy-types { display: flex; flex-wrap: wrap; gap: 8px 24px; }
+.copy-types label { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; }

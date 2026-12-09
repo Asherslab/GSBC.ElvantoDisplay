@@ -204,6 +204,9 @@ public sealed record TaskRequest(
 
 public sealed record TaskIdRequest(Guid Id);
 
+/// <summary>A template's task, with its sub-tasks, copied to the end of other service types' templates.</summary>
+public sealed record CopyTaskRequest(Guid Id, IReadOnlyList<string> ServiceTypeIds);
+
 /// <summary>Tasks in their new order (one station's, one phase's).</summary>
 public sealed record ReorderRequest(IReadOnlyList<Guid> Ids);
 

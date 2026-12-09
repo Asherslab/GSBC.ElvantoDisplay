@@ -91,6 +91,45 @@ public static class Checklists
         return subs.Count(id => !off.Contains(id) && !done.Contains(id));
     }
 
+    /// <summary>
+    /// Copies a template's task, with its sub-tasks, to the end of each other type's template at the same station and
+    /// phase. The copies are tasks of their own: changing one later changes only it.
+    /// </summary>
+    public static async Task<(int Copied, string? Problem, int Status)> CopyAsync(DeskDbContext db, CopyTaskRequest request)
+    {
+        if (await db.ChecklistTasks.FindAsync(request.Id) is not { } task)
+            return (0, "That task no longer exists.", StatusCodes.Status404NotFound);
+        if (task.ServiceTypeId is null || task.ParentId is not null)
+            return (0, "Only a template's task can be copied (sub-tasks go with their task).", StatusCodes.Status400BadRequest);
+        List<string> types = [.. request.ServiceTypeIds.Distinct().Where(t => t != task.ServiceTypeId)];
+        if (types.Count == 0)
+            return (0, "Choose a service type to copy it to.", StatusCodes.Status400BadRequest);
+        if (await db.ServiceTypes.CountAsync(t => types.Contains(t.Id)) != types.Count)
+            return (0, "That service type isn't known here.", StatusCodes.Status400BadRequest);
+        List<ChecklistTask> subs = await db.ChecklistTasks.Where(t => t.ParentId == task.Id).OrderBy(t => t.Order).ThenBy(t => t.CreatedAt).ToListAsync();
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        foreach (string type in types)
+        {
+            int order = 1 + (await db.ChecklistTasks
+                .Where(t => t.ServiceTypeId == type && t.ServiceId == null && t.ParentId == null && t.StationId == task.StationId && t.Phase == task.Phase)
+                .MaxAsync(t => (int?)t.Order) ?? 0);
+            ChecklistTask copy = Copy(task, type, null, order, now);
+            db.ChecklistTasks.Add(copy);
+            int i = 0;
+            foreach (ChecklistTask sub in subs)
+                db.ChecklistTasks.Add(Copy(sub, type, copy.Id, ++i, now));
+        }
+        await db.SaveChangesAsync();
+        return (types.Count, null, StatusCodes.Status200OK);
+
+        static ChecklistTask Copy(ChecklistTask t, string type, Guid? parent, int order, DateTimeOffset at) => new()
+        {
+            Id = Guid.CreateVersion7(), ServiceTypeId = type, ParentId = parent, CreatedAt = at, Order = order,
+            StationId = t.StationId, Phase = t.Phase, Title = t.Title, Hint = t.Hint, Guide = t.Guide, GuidePageId = t.GuidePageId,
+            DueMinutes = t.DueMinutes, NeedsCheck = t.NeedsCheck,
+        };
+    }
+
     public const string TickSubtasksFirst = "Tick its sub-tasks first: the task is done when they all are.";
 
     /// <summary>

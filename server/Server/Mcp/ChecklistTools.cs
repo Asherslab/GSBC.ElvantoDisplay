@@ -95,6 +95,21 @@ internal sealed class ChecklistTools(DeskDbContext db, IHttpContextAccessor http
         return task;
     }
 
+    [McpServerTool(Name = "copy_checklist_task", Title = "Copy a checklist task to other templates", Idempotent = false)]
+    [Description("""
+        Copies a template's task (id), with its sub-tasks, to the end of other service types' templates (serviceTypeIds, from
+        checklist_templates), at the same station and phase. Each copy is a task of its own: later changes to one don't touch the others.
+        """)]
+    public async Task<string> CopyTask(Guid id, string[] serviceTypeIds)
+    {
+        Need(Permissions.Tasks);
+        (int copied, string? problem, _) = await Checklists.Checklists.CopyAsync(db, new CopyTaskRequest(id, serviceTypeIds));
+        if (problem is not null)
+            throw new McpException(problem);
+        changes.Signal();
+        return $"Copied to {copied} template{(copied == 1 ? "" : "s")}.";
+    }
+
     [McpServerTool(Name = "remove_checklist_task", Title = "Remove a checklist task", Destructive = true)]
     [Description("Removes a task from its template (every service of that type) or from its one service. Ticks keep their copy of its title.")]
     public async Task<string> RemoveTask(Guid id)
