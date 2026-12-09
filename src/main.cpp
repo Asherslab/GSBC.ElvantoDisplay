@@ -3031,8 +3031,8 @@ static void pageRoster(int d) {
 // Director's, the tasks to check, a card per station (its outstanding tasks; tap its name for all of them) and its
 // own tasks. Tap a box to tick (again to undo); tap a task for its detail sheet (an arrow: it has a hint or guide).
 //
-// Left alone for RETURN_IDLE_MS, the screen goes to the checklist tab from CL_BEFORE_S before the start while
-// before-tasks are open, and once the last item is swiped done while after-tasks are; else to the schedule.
+// A screen stays on whichever tab it's on, Schedule or Checklist, until someone taps the other (decided 2026-12-09:
+// switching by itself while someone was setting up got in the way).
 
 // The checklist's text stays in its parsed JSON, in PSRAM (clDoc), and tasks point into it: copied into Strings, a
 // full checklist's titles, hints and guides would take tens of KB of internal RAM, which TLS needs in 16 KB pieces.
@@ -3071,7 +3071,7 @@ struct Checklist {
 static Checklist cl;               // UI loop only
 static std::vector<ClAction> clShown;  // clQueue as of the last draw: what this screen has ticked but the server not yet shown
 static std::vector<String> clExpanded;  // station cards showing all their tasks
-static const long CL_SOON_S = 10 * 60, CL_BEFORE_S = 90 * 60;
+static const long CL_SOON_S = 10 * 60;
 
 // Stations' colours (from the web UI) go in the palette's last three entries.
 static uint8_t stationColour(int slot, const String &hex) {
@@ -3225,24 +3225,6 @@ static bool serviceOver() {
   return cl.service.length() && cl.service == plan.service && doneIdx >= 0 && liveIndex(doneIdx) < 0;
 }
 
-// Where this screen goes when left alone: the checklist from CL_BEFORE_S before the start until the start while
-// it has before-tasks open, and once the service is over while it has after-tasks open; else the schedule.
-static bool clWantsScreen(time_t now) {
-  if (!haveChecklist || !cl.service.length() || time(nullptr) < 1700000000) return false;
-  snapshotQueue();
-  bool before = now >= cl.start - CL_BEFORE_S && now < cl.start, after = serviceOver();
-  if (!before && !after) return false;
-  if (after)
-    for (auto &t : cl.train) if (!clVerdict(t).length()) return true;  // how did they go?
-  for (auto &t : cl.tasks)
-    if (t.before == before && !clDone(t)) return true;
-  if (!cl.overview) return false;
-  for (auto &c : cl.check) if (!clHandled(c.id)) return true;
-  for (auto &st : cl.stations)
-    for (auto &t : st.tasks) if (t.before == before && !clDone(t)) return true;
-  return false;
-}
-
 static void clQueueAction(char kind, const String &task, bool done) {
   time_t now = time(nullptr);
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -3286,7 +3268,6 @@ enum ClHitKind : uint8_t { CH_TICK, CH_DETAIL, CH_CHECK, CH_REOPEN, CH_BACK, CH_
 struct ClHit { int x0, y0, x1, y1; ClHitKind kind; String task; bool done; String station = String(), verdict = String(); };
 static std::vector<ClHit> clHits;
 static String clDetail;  // the task whose detail sheet is up ("" for the cards)
-static uint32_t clIdleMs = 0;
 static float savedClScroll = 0;  // the cards' scroll while a detail sheet is up
 
 // Cards: inset from the edges, a strip of the station's colour down the left, a header with the name, a count and
@@ -3695,7 +3676,6 @@ static void drawChecklist() {
 
 static void openChecklist() {
   checklistMode = true;
-  clIdleMs = millis();
   clDetail = "";
   savedScroll = scrollY;
   scrollY = 0;
@@ -4708,7 +4688,6 @@ void loop() {
       if (rosterMode) { rosterMode = false; roster.clear(); scrollY = savedScroll; }
       if (!checklistMode) openChecklist();
       else if (clDetail.length()) { clDetail = ""; scrollY = savedClScroll; drawChecklist(); }
-      clIdleMs = ms;
     }
   }
 
@@ -4748,16 +4727,15 @@ void loop() {
     else if (tap && ty >= topH() && B_NEXT.hit(tx, cy)) pageRoster(1);
     else if (swiped >= 0) pageRoster(swipeDx < 0 ? 1 : -1);
   } else if (checklistMode) {
-    // Taps in content coordinates (it scrolls). Left alone, it goes back to the run sheet unless this is the
-    // checklist's time (clWantsScreen); a change from the server, and each minute (due times), redraw it.
+    // Taps in content coordinates (it scrolls). It stays until the Schedule tab is tapped; a change from the server,
+    // and each minute (due times), redraw it.
     int cy = ty - topH() + (int)scrollY;
     updateScroll(dt);
-    if (touchDown || tapped) clIdleMs = ms;
     bool close = !haveChecklist || enrolNow.active;
     if (!close && tap && ty >= topH()) checklistTap(tx, cy);
     else if (!close && !touchDown && velocity == 0 && (clRedraw || ms - clDrawnMs > 60000)) drawChecklist();
     clRedraw = false;
-    if (close || (ms - clIdleMs > RETURN_IDLE_MS && !clWantsScreen(now))) {
+    if (close) {
       closeChecklist(now);
       rebuildLater = false;
     }
@@ -4772,8 +4750,7 @@ void loop() {
     }
   } else {
     int hy = ty - tabsH;
-    if (ms - lastTouchMs >= RETURN_IDLE_MS && !touchDown && velocity == 0 && clWantsScreen(now)) openChecklist();
-    else if (tap && hy >= 0 && hy < HEADER_H && tx >= W - 74) openPrint();
+    if (tap && hy >= 0 && hy < HEADER_H && tx >= W - 74) openPrint();
     else if (tap && hy >= 0 && hy < HEADER_H && tx >= W - 134) openRoster();
     else swipeItem(updateScroll(dt), now);
   }

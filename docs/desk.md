@@ -19,12 +19,11 @@ Stations are data, not code: another ministry can become a checklist station lat
 
 ### What the screen shows when
 
-The screen's existing "back to the current item after 30 s untouched" target depends on where the service is:
-
-- **Before** (from 90 min out until the start, or until the checklist is done): station screens go to their
-  pre-service checklist; the Director to the overview.
-- **During:** the run sheet.
-- **After** (last item swiped done): the after-service tasks.
+A screen with a station has two tabs, Schedule and Checklist, and stays on whichever is showing until someone taps
+the other (decided 2026-12-09: it used to switch by itself, 90 minutes before the start and after the service, which
+got in the way of setting up). On the schedule, the list still goes back to the current item after 30 s untouched.
+The Checklist tab shows the pre-service tasks before the service and the after-service ones once the last item is
+swiped done.
 
 A header button with a "3 left" badge opens the checklist at any time; amber when a task is near its due
 time, red when overdue.
@@ -159,8 +158,8 @@ months Elvanto doesn't have yet. Decided 2026-12-09:
   position itself, only with a director on (no stricter: a director is enough); then *trained*, which makes the
   position theirs. A planner moves people on. Auto-fill gives a trainee their turns a month (2 unless set; 1 to 8) on
   the trainee seat, spread out, beside someone trained and at services not marked advanced. Check-ins (more time,
-  getting there, ready) come from the station's screen and the Director's (from the service's start; the screen
-  comes back after the service until each trainee is answered), from the web, or from Claude, each as mentor,
+  getting there, ready) come from the station's screen and the Director's (from the service's start, on the
+  Checklist tab), from the web, or from Claude, each as mentor,
   director or planner. Two "ready" since the last move, or a director's latest "ready", marks someone ready to move
   on; a "more time" after them doesn't. People Elvanto has had on a trainee seat who aren't tracked are suggested.
 - **Advanced** (decided 2026-12-09): a planner marks people advanced on a position (Who does what, "Adv") and marks a
