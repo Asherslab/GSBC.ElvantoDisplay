@@ -107,19 +107,37 @@ months Elvanto doesn't have yet. Decided 2026-12-09:
   weekday in half the weeks of the last six months), a year past Elvanto's last desk service. A week with no service
   is marked so. Only past every desk service Elvanto has: a missing week before then means no service (Carols Night
   instead of the Sunday night).
-- **Auto-fill** fills a month's core positions (filled at half or more of the team's services in the last six months:
-  not trainees, nor a team no one has been rostered on lately, such as Wednesdays since April) that have no one in
-  Elvanto and no choice made by a person. "Redo the auto-fill" chooses again only for what auto-fill chose. It spreads
-  turns over the eight weeks either side, keeps turns apart, and keeps to away dates, someone's most days a month and
-  on hold. It learns from Elvanto's history whether the team does every service of a day: the desk does (two in three
-  of a Sunday night's people did that morning too), so a Sunday is one turn and its two services get the same people,
-  on the same positions where they can. Elvanto's own auto-roster has none of this.
+- **Auto-fill** fills the core positions (filled at half or more of the team's services in the last six months: not
+  trainees, nor a team no one has been rostered on lately, such as Wednesdays since April) that have no one in Elvanto
+  and no choice made by a person, a month or three at a time. It solves each month as a whole: a first fill, hardest
+  position first, then a search that moves one person, or swaps two, wherever that lowers the month's total cost, until
+  nothing does. "Redo the auto-fill" chooses again only for what auto-fill chose; filling again also replaces its own
+  picks that a new away date or "Always" rule now breaks. Elvanto's own auto-roster has none of this.
+- **What it weighs** (`Rosters/RosterWeights.cs`): turns in the eight weeks either side, a turn within three weeks,
+  turns already that month, the day's other service, positions and teams someone seldom does (from Elvanto's history),
+  and the rules below. It learns from Elvanto's history whether the team does every service of a day: the desk does
+  (two in three of a Sunday night's people did that morning too), so a Sunday is one turn, and being on the morning
+  makes someone likelier for the night, on the same position where they can. That pull is kept moderate, so people
+  who only do nights still get turns (on the real roster, about four in five do both, near the history's).
+- **Rules** are a planner's, about one person, each "Always" (never broken: auto-fill keeps to it, and a name that
+  breaks it is flagged and held back from the hand-off) or weighed: not or prefers a position or a team, not the same
+  day as someone or serves with someone (a family, a lift), not a week of the month, about this many a month, at least
+  this many weeks apart. Set on the person's row, by telling Claude (MCP `save_roster_rule`), or by answering why.
+- **Why, on every swap** (decided 2026-12-09): replacing an auto-fill pick asks why. "Away that day" records it; "doesn't
+  do the position", "would rather not do the team", "likes the position", "shouldn't be on with" and "serves with"
+  become rules; "spread the turns out" and "a better fit" are lessons; "just this once" is kept but teaches nothing.
+  A lesson keeps what was weighed for both people, and the weights are learned by replaying the lessons from their
+  defaults: each takes a small step (at most 15% of a weight) toward the chosen person costing less, so one answer
+  nudges and the same answer often moves it a long way; a weight never changes sign nor passes three times its
+  default. "How it learns" shows each weight, where it started and the lessons, any of which can be forgotten. Not a
+  trained model: the desk has about ten services a month and fifteen people, too little for one, and this way every
+  choice can say why.
 - **Choosing by hand:** a planner taps a cell for the people in Elvanto's team for that position, best first, each
   with why (on that day's other service, a week after their last, 2 other days this month) or why not (away, on hold,
   already on that service, at their most). Others in the department are listed apart. "Nobody" leaves a cell empty on
   purpose. Elvanto's own names can't be changed here.
 - **Away dates and limits** are kept here, by Elvanto person id (MCP: `record_away`). A planned or Elvanto name on a
-  day its person is away is flagged.
+  day its person is away, or that breaks an "Always" rule, is flagged.
 - Reading needs a signed-in person; planning needs `roster.plan` (Admin has it). Elvanto is read once every 10
   minutes for the page, or on Refresh.
 
