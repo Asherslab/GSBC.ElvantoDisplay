@@ -54,6 +54,9 @@ station's task; it is recorded as ticked by the Director.
 - **Changes for one service** (keyed by Elvanto's service id): extra tasks (Carols), or template tasks
   turned off. Set from a list of upcoming services in the web UI, with a preview per station.
 - **Resolved live**, template plus that service's changes, so editing a template on Sunday morning just works.
+- **Copying a task** (decided 2026-12-09): a template's task, with its sub-tasks, can be copied to other service types'
+  templates ("Copy to…", or `copy_checklist_task`). Each copy goes to the end of that template at the same station and phase,
+  and is a task of its own afterwards (no link back, so changing one doesn't change the others).
 - **Sub-tasks** (decided 2026-12-09): a task can have sub-tasks, one level deep ("Set up sermon slides": check the
   graphic, print the notes, enter the verses). Each is a task of its own (title, hint, guide, due time, Director's
   check), always at its task's station and before or after with it, and ticked on its own: on the screen, on Live, or
