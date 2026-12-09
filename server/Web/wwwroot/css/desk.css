@@ -624,7 +624,7 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
 
 /* A modal: the person editor over the Roster page. A native <dialog>: the browser traps focus and Escape closes it. */
 .modal {
-  /* Centred in the viewport: the reset's margin: 0 would pin a dialog to the top left. */
+  /* Centred in the viewport: MudBlazor's CSS zeroes every margin and pins a dialog 32px from the top left. */
   position: fixed; inset: 0; margin: auto; height: fit-content;
   width: min(560px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); padding: 24px; overflow-y: auto;
   background: var(--raised); color: var(--bone); border: 1px solid var(--rule);
