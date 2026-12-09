@@ -3312,8 +3312,13 @@ static float savedClScroll = 0;  // the cards' scroll while a detail sheet is up
 // a progress bar.
 static const int CX = 12, CW = W - 24, CR = 14, CARD_GAP = 14;
 
-static void tickBox(LGFX_Sprite &s, int x, int y, bool done) {
-  if (done) {
+// waits: a task whose sub-tasks aren't all done, which they tick: a faint box with a dot, not one to tap.
+static void tickBox(LGFX_Sprite &s, int x, int y, bool done, bool waits = false) {
+  if (waits && !done) {
+    s.fillRoundRect(x, y, 40, 40, 8, C_FAINT);
+    s.fillRoundRect(x + 3, y + 3, 34, 34, 6, C_BG);
+    s.fillCircle(x + 20, y + 20, 4, C_FAINT);
+  } else if (done) {
     s.fillRoundRect(x, y, 40, 40, 8, C_OK);
     for (int k = -2; k <= 2; k++) {
       s.drawLine(x + 9, y + 21 + k, x + 17, y + 29 + k, C_BG);
@@ -3334,6 +3339,7 @@ static uint8_t dueColour(time_t due, bool done, time_t now) {
 static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uint8_t noteColor, bool rule, time_t now) {
   const auto *fTitle = &fonts::FreeSans12pt7b, *fSmall = &fonts::FreeSans9pt7b;
   bool done = clDone(t), more = t.hint.length() || t.guide.length() || !t.subs.empty();
+  bool waits = !done && clSubsDone(t) < (int)t.subs.size();  // ticked by its sub-tasks: tapping the box opens them
   const int bx = CX + 16, tx = CX + 72, right = CX + CW - (more ? 44 : 16);
   auto lines = wrap(t.title, fTitle, right - tx);
   // A task without its own time shows the start once it's close (or past) and it isn't done.
@@ -3348,7 +3354,7 @@ static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uin
   bool notes = when.length() || noteText.length();
   int h = max(66, 14 + (int)lines.size() * 30 + (notes ? 24 : 0) + 10);
   if (s) {
-    tickBox(*s, bx, y + (h - 40) / 2, done);
+    tickBox(*s, bx, y + (h - 40) / 2, done, waits);
     int ty = y + 15;
     s->setFont(fTitle);
     s->setTextColor(done ? C_FAINT : C_TEXT);
@@ -3364,7 +3370,7 @@ static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uin
     if (noteText.length()) { s->setTextColor(noteText == note ? noteColor : C_DIM); s->drawString(noteText, nx, ty + 2); }
     if (more) s->fillTriangle(CX + CW - 30, y + h / 2 - 9, CX + CW - 30, y + h / 2 + 9, CX + CW - 20, y + h / 2, C_DIM);
     if (rule) s->drawFastHLine(tx, y + h - 1, CX + CW - 16 - tx, C_RULE);
-    clHits.push_back({0, y, tx - 4, y + h, CH_TICK, t.id, done});
+    clHits.push_back({0, y, tx - 4, y + h, waits ? CH_DETAIL : CH_TICK, t.id, done});
     clHits.push_back({tx - 4, y, W, y + h, CH_DETAIL, t.id, done});  // every task has a sheet; the arrow means more to read
   }
   return h;
@@ -3718,12 +3724,14 @@ static int detailLayout(LGFX_Sprite *s, time_t now) {
     }
   }
   Btn back{20, y + 24, 210, 62}, tick{250, y + 24, 210, 62};
+  bool waits = !done && clSubsDone(*t) < (int)t->subs.size();  // done by ticking its sub-tasks, above
   if (s) {
     button(*s, back, "Back", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
-    button(*s, tick, done ? "Not done" : "Done", done ? C_HEADING : C_OK, done ? C_TEXT : C_BG, &fonts::FreeSansBold12pt7b);
+    if (waits) button(*s, tick, "Tick sub-tasks", C_RULE, C_DIM, &fonts::FreeSansBold9pt7b);
+    else button(*s, tick, done ? "Not done" : "Done", done ? C_HEADING : C_OK, done ? C_TEXT : C_BG, &fonts::FreeSansBold12pt7b);
     s->setTextDatum(textdatum_t::top_left);
     clHits.push_back({back.x, back.y, back.x + back.w, back.y + back.h, CH_BACK, "", false});
-    clHits.push_back({tick.x, tick.y, tick.x + tick.w, tick.y + tick.h, CH_TICK, t->id, done});
+    if (!waits) clHits.push_back({tick.x, tick.y, tick.x + tick.w, tick.y + tick.h, CH_TICK, t->id, done});
   }
   return back.y + back.h + 24;
 }
