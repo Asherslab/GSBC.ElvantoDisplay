@@ -23,7 +23,8 @@ namespace GSBC.ElvantoDisplay.Server.Checklists;
 ///  "tasks": [task],                                          its own
 ///  "stations": [{"name", "colour", "who", "tasks": [task]}], overview: every other station with tasks
 ///  "check": [{"id", "t", "station", "by"}]}           overview: done, waiting for the Director's check
-/// task: {"id", "ph": "b"|"a", "t", "h", "g", "due", "chk", "st": "o"|"d"|"c", "by", "at", "re"}   at: when it was done (0: open)
+/// task: {"id", "ph": "b"|"a", "t", "h", "g", "due", "chk", "st": "o"|"d"|"c", "by", "at", "re", "s"}   at: when it was done (0: open)
+/// "s": its steps, if it has any, [{"id", "t", "d": done}]; ticked with POST /device/step. The last ticks the task.
 /// "g": the guide's address for a QR code; a wiki page's is a signed link (Wiki/WikiLinks.cs), new every 6 hours.
 /// </code>
 /// A station's screen never sees "c" on its own tasks: the station never sees the Director's check.
@@ -67,6 +68,7 @@ public static class ScreenChecklists
                 chk = t.NeedsCheck,
                 st = t.State == TaskStates.Open ? "o" : seesCheck && t.State == TaskStates.Checked ? "c" : "d",
                 by = Html.Ascii(t.DoneBy ?? ""), at = Unix(t.DoneAt), re = Html.Ascii(t.ReopenedBy ?? ""),
+                s = t.Steps?.Select(x => new { id = x.Id, t = x.Title, d = x.DoneAt is not null }).ToList(),
             };
             List<RosterPosition> roster = cache.Roster.FirstOrDefault(r => r.Id == service.Id)?.Positions ?? [];
             body["who"] = Who(roster, station.Name);
@@ -138,6 +140,22 @@ public static class ScreenChecklists
             return Results.NoContent();
         });
 
+        screen.MapPost("/step", async (ScreenStep step, HttpContext http, DeskDbContext db, RunSheetCache cache, Changes changes) =>
+        {
+            if (await StationAsync(http, db) is not { } station)
+                return Results.Json(new { error = "This screen has no station." }, statusCode: StatusCodes.Status403Forbidden);
+            if (Checklists.Find(cache, step.Service) is not { } service || await Checklists.TaskOnAsync(db, service, step.Task) is not { } task)
+                return Results.Json(new { error = "That task isn't on the checklist any more." }, statusCode: StatusCodes.Status404NotFound);
+            bool director = station.Kind == StationKind.Overview;
+            if (!director && task.StationId != station.Id)
+                return Results.Json(new { error = "That is another station's task." }, statusCode: StatusCodes.Status403Forbidden);
+            if (await Checklists.TickStepAsync(db, service.Id, task, step.Step, step.Done, director ? "Director" : station.Name, director,
+                    step.At is > 0 and var at ? DateTimeOffset.FromUnixTimeSeconds(at) : null) is { } problem)
+                return Results.Json(new { error = problem }, statusCode: StatusCodes.Status404NotFound);
+            changes.Signal();
+            return Results.NoContent();
+        });
+
         screen.MapPost("/checkin", CheckInAsync);
 
         screen.MapPost("/check", async (ScreenCheck check, HttpContext http, DeskDbContext db, RunSheetCache cache, Changes changes) =>
@@ -194,6 +212,9 @@ public static class ScreenChecklists
     public sealed record ScreenTick(string Service, Guid Task, bool Done, long At = 0);
 
     public sealed record ScreenCheck(string Service, Guid Task, bool Reopen);
+
+    /// <summary>A screen's tick of one step of a task. At: as a tick's.</summary>
+    public sealed record ScreenStep(string Service, Guid Task, Guid Step, bool Done, long At = 0);
 
     /// <summary>A screen's check-in on a trainee: the service, the person, their station, a verdict (RosterVerdicts).</summary>
     public sealed record ScreenCheckIn(string Service, string Person, string Station, string Verdict, long At = 0);

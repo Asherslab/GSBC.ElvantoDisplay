@@ -15,6 +15,8 @@ public static class Checklists
 {
     public const int TitleMax = 40;
     public const int HintMax = 600;
+    public const int StepMax = 60;
+    public const int StepsMax = 20;
 
     /// <summary>A service the server knows from Elvanto: the one on show, or one in the next three weeks.</summary>
     public sealed record ServiceRef(string Id, string Name, DateTimeOffset Start, ServiceType? Type);
@@ -41,17 +43,21 @@ public static class Checklists
         List<ChecklistTask> tasks = await db.ChecklistTasks.Where(t => (type != null && t.ServiceTypeId == type) || t.ServiceId == service.Id).ToListAsync();
         HashSet<Guid> skipped = [.. await db.ChecklistSkips.Where(k => k.ServiceId == service.Id).Select(k => k.TaskId).ToListAsync()];
         Dictionary<Guid, TaskTick> ticks = await db.TaskTicks.Where(t => t.ServiceId == service.Id).ToDictionaryAsync(t => t.TaskId);
+        List<Guid> ids = [.. tasks.Select(t => t.Id)];
+        ILookup<Guid, ChecklistStep> steps = (await db.ChecklistSteps.Where(s => ids.Contains(s.TaskId)).OrderBy(s => s.Order).ToListAsync()).ToLookup(s => s.TaskId);
+        Dictionary<Guid, StepTick> stepTicks = await db.StepTicks.Where(t => t.ServiceId == service.Id).ToDictionaryAsync(t => t.StepId);
 
         List<TaskView> views = [.. tasks
             .Where(t => withSkipped || !skipped.Contains(t.Id))
             .OrderBy(t => t.Phase == TaskPhases.Before ? 0 : 1).ThenBy(t => t.Order).ThenBy(t => t.ServiceId is null ? 0 : 1).ThenBy(t => t.CreatedAt)
-            .Select(t => View(t, service, skipped.Contains(t.Id), ticks.GetValueOrDefault(t.Id)))];
+            .Select(t => View(t, service, skipped.Contains(t.Id), ticks.GetValueOrDefault(t.Id), steps[t.Id], stepTicks))];
         return new ChecklistView(service.Id, service.Name, service.Start, service.Type?.Id, service.Type?.Name,
             [.. stations.Select(s => new StationChecklist(s.Id, s.Name, s.Colour, s.Kind, [.. views.Where(v => v.StationId == s.Id)], ScreenChecklists.Who(roster, s.Name)))],
             [.. views.Where(v => v.NeedsCheck && v.State == TaskStates.Done && !v.Skipped)]);
     }
 
-    public static TaskView View(ChecklistTask t, ServiceRef? service = null, bool skipped = false, TaskTick? tick = null) => new(
+    public static TaskView View(ChecklistTask t, ServiceRef? service = null, bool skipped = false, TaskTick? tick = null,
+        IEnumerable<ChecklistStep>? steps = null, IReadOnlyDictionary<Guid, StepTick>? stepTicks = null) => new(
         t.Id, t.StationId, t.Phase, t.Order, t.Title, t.Hint, t.Guide, t.DueMinutes, t.NeedsCheck,
         Extra: t.ServiceId is not null, Skipped: skipped,
         State: tick?.DoneAt is null ? TaskStates.Open : tick.CheckedAt is null ? TaskStates.Done : TaskStates.Checked,
@@ -59,7 +65,36 @@ public static class Checklists
         DoneAt: tick?.DoneAt, DoneBy: tick?.DoneAt is null ? null : tick.DoneBy,
         CheckedAt: tick?.CheckedAt, CheckedBy: tick?.CheckedBy,
         ReopenedBy: tick?.DoneAt is null ? tick?.ReopenedBy : null,
-        GuidePageId: t.GuidePageId);
+        GuidePageId: t.GuidePageId,
+        Steps: steps?.Select(s => stepTicks?.GetValueOrDefault(s.Id) is { } st ? new StepView(s.Id, s.Title, st.DoneAt, st.DoneBy) : new StepView(s.Id, s.Title)).ToList() is { Count: > 0 } l ? l : null);
+
+    /// <summary>
+    /// Ticks a step at a service, or unticks it. Ticking the last open step ticks the task (as <paramref name="who"/>);
+    /// unticking a step of a done task reopens the task. The problem, or null.
+    /// </summary>
+    public static async Task<string?> TickStepAsync(DeskDbContext db, string serviceId, ChecklistTask task, Guid stepId, bool done, string who,
+        bool director, DateTimeOffset? at = null)
+    {
+        List<ChecklistStep> steps = await db.ChecklistSteps.Where(s => s.TaskId == task.Id).ToListAsync();
+        if (steps.All(s => s.Id != stepId))
+            return "That step isn't on the task any more.";
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        if (at is { } when && when < now && now - when < TimeSpan.FromHours(12))
+            now = when;
+        StepTick? tick = await db.StepTicks.FindAsync(serviceId, stepId);
+        if (done && tick is null)
+            db.StepTicks.Add(new StepTick { ServiceId = serviceId, StepId = stepId, TaskId = task.Id, DoneAt = now, DoneBy = who });
+        else if (!done && tick is not null)
+            db.StepTicks.Remove(tick);
+        await db.SaveChangesAsync();
+        HashSet<Guid> ticked = [.. await db.StepTicks.Where(t => t.ServiceId == serviceId && t.TaskId == task.Id).Select(t => t.StepId).ToListAsync()];
+        bool taskDone = await db.TaskTicks.AnyAsync(t => t.ServiceId == serviceId && t.TaskId == task.Id && t.DoneAt != null);
+        if (done && !taskDone && steps.All(s => ticked.Contains(s.Id)))
+            await TickAsync(db, serviceId, task, true, who, director, at);
+        else if (!done && taskDone)
+            await TickAsync(db, serviceId, task, false, who, director);
+        return null;
+    }
 
     /// <summary>
     /// Ticks a task done, or un-ticks it (which clears a check too). The Director ticking a flagged task themselves makes it
@@ -147,6 +182,22 @@ public static class Checklists
         return bad is { } b && b != '\0' ? (t, $"The {what} has \"{b}\", which the screens can't show. Use plain letters.") : (t, null);
     }
 
+    /// <summary>The steps cleaned up (plain, one line each, blanks dropped), or the problem.</summary>
+    public static (List<string> Steps, string? Problem) Steps(IEnumerable<string> steps)
+    {
+        List<string> clean = [];
+        foreach (string raw in steps)
+        {
+            (string text, string? problem) = Plain(raw, "step");
+            text = string.Join(' ', text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
+            if (problem is not null) return ([], problem);
+            if (text.Length == 0) continue;
+            if (text.Length > StepMax) return ([], $"Keep each step to {StepMax} characters: \"{text[..20]}...\" is longer.");
+            clean.Add(text);
+        }
+        return clean.Count > StepsMax ? ([], $"At most {StepsMax} steps: make it two tasks.") : (clean, null);
+    }
+
     /// <summary>Why a task can't be saved as asked, or null; and the cleaned-up title and hint.</summary>
     public static async Task<(string Title, string? Hint, string? Guide, string? Problem)> ValidateAsync(DeskDbContext db, TaskRequest r)
     {
@@ -184,6 +235,8 @@ public static class Checklists
         if (request.Id is { } id && (task = await db.ChecklistTasks.FindAsync(id)) is null)
             return (null, "That task no longer exists.", StatusCodes.Status404NotFound);
         (string title, string? hint, string? guide, string? problem) = await ValidateAsync(db, request);
+        (List<string> stepTitles, string? stepProblem) = Steps(request.Steps ?? []);
+        problem ??= stepProblem;
         if (problem is not null)
             return (null, problem, StatusCodes.Status400BadRequest);
         task ??= db.ChecklistTasks.Add(new ChecklistTask
@@ -204,8 +257,23 @@ public static class Checklists
         task.GuidePageId = request.GuidePageId;
         task.DueMinutes = request.DueMinutes;
         task.NeedsCheck = request.NeedsCheck;
+        List<ChecklistStep> steps = await db.ChecklistSteps.Where(s => s.TaskId == task.Id).OrderBy(s => s.Order).ToListAsync();
+        if (request.Steps is not null)
+        {
+            // A step whose title stays keeps its id, and so its ticks; the rest are new, and the old ones go.
+            List<ChecklistStep> kept = [];
+            for (int i = 0; i < stepTitles.Count; i++)
+            {
+                ChecklistStep step = steps.FirstOrDefault(s => s.Title == stepTitles[i] && !kept.Contains(s))
+                    ?? db.ChecklistSteps.Add(new ChecklistStep { Id = Guid.CreateVersion7(), TaskId = task.Id, Title = stepTitles[i] }).Entity;
+                step.Order = i + 1;
+                kept.Add(step);
+            }
+            db.ChecklistSteps.RemoveRange(steps.Except(kept));
+            steps = kept;
+        }
         await db.SaveChangesAsync();
-        return (View(task), null, StatusCodes.Status200OK);
+        return (View(task, steps: steps), null, StatusCodes.Status200OK);
     }
 
     /// <summary>Remembers the service types Elvanto has shown, so templates can be made for them.</summary>
