@@ -634,6 +634,28 @@ public sealed class RosterPerson
     public List<string>? Advanced { get; set; }
 }
 
+/// <summary>
+/// One of Elvanto's service types, or one service, that the desk is rostered on though Elvanto's services don't have the
+/// desk's positions (Wednesday nights, when they start): rostered on <see cref="Team"/>'s positions.
+/// </summary>
+public sealed class RosterAdded
+{
+    /// <summary>"type:{Elvanto type id}" or "service:{Elvanto service id}".</summary>
+    public string Id { get; set; } = "";
+
+    public string Kind { get; set; } = "";
+
+    public string ElvantoId { get; set; } = "";
+
+    public string Name { get; set; } = "";
+
+    public string Team { get; set; } = "";
+
+    public DateTimeOffset AddedAt { get; set; }
+
+    public string AddedBy { get; set; } = "";
+}
+
 /// <summary>A service marked as needing advanced operators (a high-stress event): by its slot, as skips are.</summary>
 public sealed class RosterAdvanced
 {
@@ -714,6 +736,7 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
     public DbSet<RosterLesson> RosterLessons => Set<RosterLesson>();
     public DbSet<RosterTraining> RosterTrainings => Set<RosterTraining>();
     public DbSet<RosterAdvanced> RosterAdvanced => Set<RosterAdvanced>();
+    public DbSet<RosterAdded> RosterAdded => Set<RosterAdded>();
     public DbSet<RosterCheckIn> RosterCheckIns => Set<RosterCheckIn>();
     public DbSet<DataProtectionKey> DataProtectionKeys => Set<DataProtectionKey>();
 
@@ -860,6 +883,11 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
         {
             e.ToTable("RosterLessons");
             e.HasIndex(l => l.CreatedAt);
+        });
+        builder.Entity<RosterAdded>(e =>
+        {
+            e.ToTable("RosterAdded");
+            e.HasKey(a => a.Id);
         });
         builder.Entity<RosterAdvanced>(e =>
         {

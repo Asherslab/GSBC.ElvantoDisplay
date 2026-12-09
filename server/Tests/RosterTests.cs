@@ -93,8 +93,9 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
 
     static RosterPlan Plan(RosterData data, IEnumerable<RosterPick>? picks = null, IEnumerable<RosterAway>? away = null, IEnumerable<RosterPerson>? rules = null,
         IEnumerable<RosterSkip>? skips = null, IEnumerable<RosterRule>? personRules = null, IEnumerable<RosterLesson>? lessons = null,
-        IEnumerable<RosterTraining>? training = null, IEnumerable<RosterCheckIn>? checkIns = null, IEnumerable<RosterAdvanced>? advanced = null) =>
-        new(data, Stations, picks ?? [], skips ?? [], away ?? [], rules ?? [], DateTimeOffset.UtcNow, personRules, lessons, training, checkIns, advanced);
+        IEnumerable<RosterTraining>? training = null, IEnumerable<RosterCheckIn>? checkIns = null, IEnumerable<RosterAdvanced>? advanced = null,
+        IEnumerable<RosterAdded>? added = null) =>
+        new(data, Stations, picks ?? [], skips ?? [], away ?? [], rules ?? [], DateTimeOffset.UtcNow, personRules, lessons, training, checkIns, advanced, added);
 
     static RosterRule R(string person, string kind, string arg, bool hard = false, string? argName = null) => new()
     {
@@ -350,6 +351,45 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
         RosterTrainingSuggestion ivy = Assert.Single(one.Suggestions, s => s.PersonId == "ivy");
         Assert.Equal("Mixer", ivy.Position);
         Assert.True(ivy.Turns > 0);
+    }
+
+    [Fact]
+    public void An_added_type_is_rostered_whenever_Elvanto_has_one_and_a_one_off_just_once()
+    {
+        // Elvanto has Wednesday nights and a working bee, none with the desk's positions: not on the roster.
+        RosterData sundays = Data(crews: false, weeksAhead: 6);
+        ServiceType wednesday = new("type-wed", "Wednesday Night Service");
+        DateOnly sunday = Today.AddDays(-(int)Today.DayOfWeek);
+        List<ElvantoService> more = [.. Enumerable.Range(-26, 33).Select(w => sunday.AddDays(7 * w + 3))
+            .Select(d => new ElvantoService($"wed-{d:yyyyMMdd}", "Wednesday Night Service", At(d, 19).ToUniversalTime(), wednesday, [], []))];
+        DateOnly bee = sunday.AddDays(13);
+        more.Add(new ElvantoService("bee", "Working Bee", At(bee, 9).ToUniversalTime(), new ServiceType("type-bee", "Working Bee"), [], []));
+        RosterData data = sundays with { Services = [.. sundays.Services, .. more] };
+
+        RosterPlan before = Plan(data);
+        Assert.DoesNotContain(before.Slots, s => s.Name is "Wednesday Night Service" or "Working Bee");
+        RosterServicesView choices = before.Services();
+        Assert.Contains(choices.Types, t => t.TypeId == "type-wed" && t.Usual == "Wednesdays, 7:30 pm" && t.Coming > 0);
+        Assert.Contains(choices.Services, s => s.ServiceId == "bee");
+
+        RosterAdded Add(string kind, string id, string name) => new()
+            { Id = $"{kind}:{id}", Kind = kind, ElvantoId = id, Name = name, Team = "Sunday PM", AddedAt = DateTimeOffset.UtcNow, AddedBy = "t" };
+        RosterPlan after = Plan(data, added: [Add(RosterAddKinds.Type, "type-wed", "Wednesday Night Service"), Add(RosterAddKinds.Service, "bee", "Working Bee")]);
+        List<RosterPlan.Slot> weds = [.. after.Slots.Where(s => s.Name == "Wednesday Night Service" && s.Date >= Today)];
+        Assert.NotEmpty(weds);
+        Assert.All(weds, s => Assert.Equal("Sunday PM", s.Team));
+        Assert.Equal(before.Slots.First(s => s.Team == "Sunday PM" && s.Date >= Today).Core, weds[0].Core);   // Sunday nights' core, unchanged
+        Assert.Single(after.Slots, s => s.Name == "Working Bee");
+        Assert.DoesNotContain(after.Services().Types, t => t.TypeId == "type-wed");
+
+        // Auto-fill fills them, and the hand-off says Elvanto's service needs the positions first.
+        (List<RosterPick> save, _, _) = after.Fill(Today.Year, Today.Month, redo: false, "Tester");
+        (List<RosterPick> next, _, _) = after.Fill(Today.AddMonths(1).Year, Today.AddMonths(1).Month, redo: false, "Tester");
+        List<RosterPick> all = [.. save, .. next];
+        Assert.Contains(all, p => weds.Any(w => w.Key == p.Slot));
+        RosterHandoff handoff = Plan(data, picks: all, added: [Add(RosterAddKinds.Type, "type-wed", "Wednesday Night Service")]).Handoff(DateTimeOffset.UtcNow);
+        Assert.Contains(handoff.ToEnter, g => g.Name == "Wednesday Night Service" && g.NoPositions);
+        Assert.Contains("no desk positions yet", handoff.Text);
     }
 
     [Fact]

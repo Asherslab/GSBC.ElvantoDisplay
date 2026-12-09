@@ -374,7 +374,30 @@ public sealed record RosterEntryLine(string Position, string Person, string Depa
     string PersonId = "", string? Warn = null, bool NotInElvanto = false);
 
 /// <summary>A service Elvanto has, with the planned people still to be entered on it there.</summary>
-public sealed record RosterEnterGroup(string ServiceId, string Name, DateTimeOffset Start, IReadOnlyList<RosterEntryLine> Lines);
+public sealed record RosterEnterGroup(string ServiceId, string Name, DateTimeOffset Start, IReadOnlyList<RosterEntryLine> Lines, bool NoPositions = false);
+
+// --- Services added to the roster (docs/desk.md, "Added services"): Elvanto's, which the desk isn't rostered on there.
+
+/// <summary>What's added: a service type (every service of it Elvanto has) or one service.</summary>
+public static class RosterAddKinds
+{
+    public const string Type = "type";
+    public const string Service = "service";
+}
+
+/// <summary>A type or service added to the roster, on <c>Team</c>'s positions. <c>Next</c>: its next service Elvanto has.</summary>
+public sealed record RosterAddedView(string Kind, string ElvantoId, string Name, string Team, DateTimeOffset? Next, string By);
+
+/// <summary>A service type Elvanto has that isn't on the roster: its usual day and time, and services coming.</summary>
+public sealed record RosterTypeChoice(string TypeId, string Name, string? Usual, int Coming, DateTimeOffset? Next);
+
+public sealed record RosterServiceChoice(string ServiceId, string Name, DateTimeOffset Start, string? Type);
+
+public sealed record RosterServicesView(string Department, IReadOnlyList<string> Teams, IReadOnlyList<RosterAddedView> Added,
+    IReadOnlyList<RosterTypeChoice> Types, IReadOnlyList<RosterServiceChoice> Services);
+
+/// <summary>Adds (on <c>Team</c>, which must be one of the desk's) or takes off a type or one service.</summary>
+public sealed record RosterAddRequest(string Kind, string ElvantoId, string? Team, bool Add);
 
 /// <summary>A planned position where Elvanto already has someone else: Elvanto's stands; changing it is a person's call.</summary>
 public sealed record RosterConflict(string ServiceId, string Name, DateTimeOffset Start, string Position, string InElvanto, string Planned);

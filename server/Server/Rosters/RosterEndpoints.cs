@@ -356,7 +356,8 @@ public static class RosterEndpoints
             await db.RosterLessons.AsNoTracking().ToListAsync(ct),
             await db.RosterTrainings.AsNoTracking().ToListAsync(ct),
             await db.RosterCheckIns.AsNoTracking().ToListAsync(ct),
-            await db.RosterAdvanced.AsNoTracking().Where(a => a.Date >= from).ToListAsync(ct));
+            await db.RosterAdvanced.AsNoTracking().Where(a => a.Date >= from).ToListAsync(ct),
+            await db.RosterAdded.AsNoTracking().ToListAsync(ct));
         return (plan, data);
     }
 

@@ -29,6 +29,14 @@ public static class RosterTrainingEndpoints
         plan.MapPost("/checkin/remove", async (RosterCheckInIdRequest r, DeskDbContext db, CancellationToken ct) =>
             await db.RosterCheckIns.Where(c => c.Id == r.Id).ExecuteDeleteAsync(ct) > 0 ? Results.Ok() : Results.NotFound());
 
+        read.MapGet("/services", async (IRosterSource source, DeskDbContext db, CancellationToken ct) =>
+            Results.Ok((await RosterEndpoints.LoadAsync(source, db, false, ct)).Plan.Services()));
+
+        plan.MapPost("/services", async (RosterAddRequest r, HttpContext http, IRosterSource source, DeskDbContext db, CancellationToken ct) =>
+            await AddAsync(r, Checklists.Checklists.Who(http.User), source, db, ct) is { } problem
+                ? Results.Json(new Problem(problem), statusCode: StatusCodes.Status400BadRequest)
+                : Results.Ok((await RosterEndpoints.LoadAsync(source, db, false, ct)).Plan.Services()));
+
         plan.MapPost("/advanced", async (RosterAdvancedRequest r, HttpContext http, IRosterSource source, DeskDbContext db, CancellationToken ct) =>
         {
             (RosterPlan roster, _) = await RosterEndpoints.LoadAsync(source, db, false, ct);
@@ -135,6 +143,36 @@ public static class RosterTrainingEndpoints
             Note = r.Note?.Trim() is { Length: > 0 } n ? n[..Math.Min(n.Length, 500)] : null,
             By = by, Role = r.Role, Source = source, At = DateTimeOffset.UtcNow,
         });
+        await db.SaveChangesAsync(ct);
+        return null;
+    }
+
+    /// <summary>Adds a type or one service of Elvanto's to the roster, on one of the desk's teams, or takes it off.</summary>
+    public static async Task<string?> AddAsync(RosterAddRequest r, string who, IRosterSource source, DeskDbContext db, CancellationToken ct)
+    {
+        if (r.Kind is not (RosterAddKinds.Type or RosterAddKinds.Service))
+            return "Add a type or a service.";
+        string id = $"{r.Kind}:{r.ElvantoId}";
+        RosterAdded? row = await db.RosterAdded.FindAsync([id], ct);
+        if (!r.Add)
+        {
+            if (row is not null) db.RosterAdded.Remove(row);
+            await db.SaveChangesAsync(ct);
+            return null;
+        }
+        (RosterPlan roster, RosterData data) = await RosterEndpoints.LoadAsync(source, db, false, ct);
+        if (roster.Teams.FirstOrDefault(t => string.Equals(t, r.Team?.Trim(), StringComparison.OrdinalIgnoreCase)) is not { } team)
+            return $"Which team's positions: {string.Join(", ", roster.Teams)}?";
+        string? name = r.Kind == RosterAddKinds.Type
+            ? data.Services.LastOrDefault(s => s.Type?.Id == r.ElvantoId)?.Type!.Name
+            : data.Services.FirstOrDefault(s => s.Id == r.ElvantoId) is { } s ? $"{s.Name}, {s.Start.ToOffset(ElvantoClient.Local):d MMM}" : null;
+        if (name is null)
+            return "Elvanto has no such service now.";
+        if (row is null) db.RosterAdded.Add(row = new RosterAdded { Id = id, Kind = r.Kind, ElvantoId = r.ElvantoId });
+        row.Name = name;
+        row.Team = team;
+        row.AddedAt = DateTimeOffset.UtcNow;
+        row.AddedBy = who;
         await db.SaveChangesAsync(ct);
         return null;
     }

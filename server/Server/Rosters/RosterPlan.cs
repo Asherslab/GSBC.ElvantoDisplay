@@ -80,8 +80,14 @@ public sealed partial class RosterPlan
     public RosterPlan(RosterData data, IReadOnlyList<(string Name, string Colour)> stations, IEnumerable<RosterPick> picks,
         IEnumerable<RosterSkip> skips, IEnumerable<RosterAway> away, IEnumerable<RosterPerson> rules, DateTimeOffset now,
         IEnumerable<RosterRule>? personRules = null, IEnumerable<RosterLesson>? lessons = null,
-        IEnumerable<RosterTraining>? training = null, IEnumerable<RosterCheckIn>? checkIns = null, IEnumerable<RosterAdvanced>? advanced = null)
+        IEnumerable<RosterTraining>? training = null, IEnumerable<RosterCheckIn>? checkIns = null, IEnumerable<RosterAdvanced>? advanced = null,
+        IEnumerable<RosterAdded>? added = null)
     {
+        _data = data;
+        _added = [.. added ?? []];
+        Dictionary<string, string> addedTeam = _added.ToDictionary(a => $"{a.Kind}:{a.ElvantoId}", a => a.Team);
+        string? AddedTeam(ElvantoService s) =>
+            addedTeam.GetValueOrDefault($"{RosterAddKinds.Service}:{s.Id}") ?? (s.Type is { } t ? addedTeam.GetValueOrDefault($"{RosterAddKinds.Type}:{t.Id}") : null);
         _advanced = [.. (advanced ?? []).Select(a => a.Slot)];
         _training = [.. training ?? []];
         _checkIns = [.. checkIns ?? []];
@@ -114,9 +120,10 @@ public sealed partial class RosterPlan
         _team = data.People.Where(p => p.In(department)).ToDictionary(p => p.Id);
 
         // Each service's team: the sub-department rostered on it, else its type's usual one.
+        // Added ones too, with or without the desk's positions in Elvanto.
         var desk = data.Services
             .Select(s => (Service: s, Positions: s.Positions.Where(p => p.Department == department).DistinctBy(p => p.Id).ToList()))
-            .Where(s => s.Positions.Count > 0)
+            .Where(s => s.Positions.Count > 0 || AddedTeam(s.Service) is not null)
             .Select(s => (s.Service, s.Positions, Filled: s.Service.People.Where(a => s.Positions.Any(p => p.Id == a.PositionId)).ToList()))
             .ToList();
         string? TeamOf(IEnumerable<DeskPosition> positions, IEnumerable<DeskAssignment> filled) =>
@@ -126,11 +133,16 @@ public sealed partial class RosterPlan
             .GroupBy(d => d.Service.Type!.Id)
             .ToDictionary(g => g.Key, g => g.Select(d => TeamOf(d.Positions, d.Filled)!).GroupBy(t => t)
                 .OrderByDescending(t => t.Count()).ThenBy(t => t.Key, StringComparer.Ordinal).First().Key);
+        // A team from Elvanto (who's on it, else its type's usual team) is the desk's own; one only from being added isn't,
+        // and doesn't count toward that team's core positions (Wednesdays nobody is on yet would make Sunday's look optional).
         var services = desk
             .Select(d => (d.Service, d.Positions, d.Filled,
-                Team: TeamOf(d.Positions, d.Filled) ?? (d.Service.Type is { } t ? typeTeam.GetValueOrDefault(t.Id) : null)))
+                Native: TeamOf(d.Positions, d.Filled) ?? (d.Service.Type is { } t ? typeTeam.GetValueOrDefault(t.Id) : null), Added: AddedTeam(d.Service)))
+            .Select(d => (d.Service, d.Positions, d.Filled, Team: d.Native ?? d.Added, Own: d.Native is not null))
             .Where(d => d.Team is not null)
             .ToList();
+        foreach (RosterAdded a in _added.Where(a => a.Kind == RosterAddKinds.Type))
+            typeTeam.TryAdd(a.ElvantoId, a.Team);
 
         // Each team's positions (in Elvanto's order), the ones ever filled, and the core ones.
         Dictionary<string, List<DeskPosition>> teamPositions = services.GroupBy(s => s.Team!)
@@ -140,7 +152,7 @@ public sealed partial class RosterPlan
         foreach (var g in services.GroupBy(s => s.Team!))
         {
             // Over all its recent services, empty ones too: a team no one has been rostered on lately has no core.
-            var recent = g.Where(s => s.Service.Start <= now && s.Service.Start > now - Recent).ToList();
+            var recent = g.Where(s => s.Own && s.Service.Start <= now && s.Service.Start > now - Recent).ToList();
             if (recent.Count == 0) recent = [.. g.Where(s => s.Filled.Count > 0)];
             if (recent.Count == 0) continue;
             core[g.Key] = [.. teamPositions[g.Key].Where(p => recent.Count(s => s.Filled.Any(a => a.PositionId == p.Id)) * 2 >= recent.Count).Select(p => p.Id)];
@@ -310,7 +322,8 @@ public sealed partial class RosterPlan
                 .Where(x => x.Pick is { PersonId.Length: > 0 })
                 .Select(x => new RosterEntryLine($"{s.Team} {x.p.Name}", x.Pick!.PersonName, x.p.Department, x.p.Team, x.p.Name,
                     x.Pick.PersonId, Warn(x.Pick.PersonId, s, x.p),
-                    _team.GetValueOrDefault(x.Pick.PersonId)?.Positions.Any(e => e.Id == x.p.Id) != true))]))
+                    _team.GetValueOrDefault(x.Pick.PersonId)?.Positions.Any(e => e.Id == x.p.Id) != true))],
+                !s.Service.Positions.Any(p => p.Department == Department)))
             .Where(g => g.Lines.Count > 0)];
 
     // --- Handing the plan to Elvanto ----------------------------------------------------------------------------------------
@@ -362,6 +375,8 @@ public sealed partial class RosterPlan
             {
                 b.AppendLine();
                 b.AppendLine($"{++n}. {g.Name}: {When(g.Start)} (Elvanto service id {g.ServiceId})");
+                if (g.NoPositions)
+                    b.AppendLine("   (Elvanto's service has no desk positions yet: add them to it there first, under its volunteers.)");
                 foreach (RosterEntryLine l in g.Lines)
                     b.AppendLine($"   - {l.Department} > {l.Team} > {l.PositionName}: {l.Person}" +
                         (l.NotInElvanto ? $" (Elvanto doesn't have them in {l.Team} > {l.PositionName}: if it won't offer them, add them to that position on their Elvanto profile first)" : ""));
@@ -792,6 +807,44 @@ public sealed partial class RosterPlan
     {
         try { return System.Text.Json.JsonSerializer.Deserialize<Dictionary<string, double>>(json) ?? []; }
         catch (System.Text.Json.JsonException) { return []; }
+    }
+
+    // --- Added services ------------------------------------------------------------------------------------------------------
+
+    readonly RosterData _data;
+    readonly List<RosterAdded> _added;
+
+    /// <summary>
+    /// What's added to the roster, and what could be: Elvanto's service types with services coming that aren't on it, and
+    /// its coming services that aren't (one-offs), within the roster's horizon.
+    /// </summary>
+    public RosterServicesView Services()
+    {
+        DateTimeOffset until = _now.AddDays(HorizonDays);
+        HashSet<string> onRoster = [.. Slots.Where(s => s.Service is not null).Select(s => s.Service!.Id)];
+        HashSet<string> typesOn = [.. Slots.Where(s => s.Service?.Type is not null).Select(s => s.Service!.Type!.Id)
+            .Concat(Slots.Where(s => s.Service is null).Select(s => s.Key.Split('|')[0]))];
+        List<ElvantoService> coming = [.. _data.Services.Where(s => s.Start >= _now && s.Start <= until).OrderBy(s => s.Start)];
+        DateTimeOffset? Next(RosterAdded a) => coming.FirstOrDefault(s => a.Kind == RosterAddKinds.Service ? s.Id == a.ElvantoId : s.Type?.Id == a.ElvantoId)?.Start;
+
+        List<RosterTypeChoice> types = [.. _data.Services.Where(s => s.Type is not null && !typesOn.Contains(s.Type.Id))
+            .GroupBy(s => s.Type!.Id)
+            .Select(g =>
+            {
+                List<ElvantoService> next = [.. g.Where(s => s.Start >= _now && s.Start <= until).OrderBy(s => s.Start)];
+                var usual = g.Select(s => s.Start.ToOffset(ElvantoClient.Local)).GroupBy(t => (t.DayOfWeek, t.TimeOfDay))
+                    .OrderByDescending(x => x.Count()).First();
+                string? said = usual.Count() * 2 >= g.Count() && g.Count() >= 3
+                    ? $"{usual.Key.DayOfWeek}s, {usual.First().ToString("h:mm tt", Au).ToLowerInvariant()}" : null;
+                return new RosterTypeChoice(g.Key, g.Last().Type!.Name, said, next.Count, next.FirstOrDefault()?.Start);
+            })
+            .Where(t => t.Coming > 0)
+            .OrderBy(t => t.Name, StringComparer.OrdinalIgnoreCase)];
+        List<RosterServiceChoice> one = [.. coming.Where(s => !onRoster.Contains(s.Id))
+            .Select(s => new RosterServiceChoice(s.Id, s.Name, s.Start, s.Type?.Name))];
+        return new RosterServicesView(Department, Teams,
+            [.. _added.OrderBy(a => a.Kind).ThenBy(a => a.Name).Select(a => new RosterAddedView(a.Kind, a.ElvantoId, a.Name, a.Team, Next(a), a.AddedBy))],
+            types, one);
     }
 
     /// <summary>The desk's teams (Elvanto's sub-departments) and its positions' names (trainees as their position), for rules.</summary>
