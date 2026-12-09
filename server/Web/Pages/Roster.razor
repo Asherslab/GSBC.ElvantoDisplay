@@ -70,11 +70,16 @@
                 </span>
                 @if (CanPlan)
                 {
-                    <a class="btn quiet" href="rosters/who" title="Which positions each person does: auto-fill goes by this">Who does what</a>
+                    <a class="btn quiet" href="rosters/who" title="Which positions each person does, and who's advanced: auto-fill goes by this">Who does what</a>
+                    <a class="btn quiet" href="rosters/training" title="Who's training on which station, how they're going, and their turns">Training</a>
                 }
                 <button class="btn quiet" @onclick="CopyAsync" title="The month as text, to paste in a message">Copy</button>
                 <button class="btn quiet" @onclick="RefreshAsync" disabled="@_busy" title="Read Elvanto again">Refresh</button>
             </div>
+            @if (_view.Rows.Where(r => !r.Past && r.Advanced).SelectMany(r => r.Cells).SelectMany(c => c.People).Count(p => p.Flag is not null) is var flagged and > 0)
+            {
+                <p class="notice roster-note" role="status">@flagged @(flagged == 1 ? "person on a service marked advanced isn't" : "people on services marked advanced aren't") marked advanced on their position, or are in training. Auto-fill couldn't find anyone better: change them by hand, or mark more people advanced on Who does what.</p>
+            }
             @if (_view.ElvantoUntil is { } until && _view.Rows.Any(r => r.Expected && !r.Past))
             {
                 <p class="lede roster-note">Elvanto has services up to @until.ToString("d MMMM", Au). After that, each week is expected from its usual day and time: plan it here, and enter it once Elvanto has the service.</p>
@@ -102,6 +107,15 @@
                                     <span class="time">@When.Time(row.Start)</span>
                                     <span class="svc">@row.Name@if (row.Expected && !row.Past)
                                         {<em title="Expected from its weekly pattern: Elvanto doesn't have it yet"> · expected</em>}</span>
+                                    @if (row.Advanced)
+                                    {
+                                        <span class="tag amber adv-tag" title="Needs advanced operators: no one in training">Advanced</span>
+                                    }
+                                    @if (CanPlan && !row.Past && !row.Skipped)
+                                    {
+                                        <button class="link" @onclick="() => AdvancedAsync(row, !row.Advanced)" disabled="@_busy"
+                                                title="@(row.Advanced ? "An ordinary service after all" : "A high-stress service: advanced operators where auto-fill can, no one in training")">@(row.Advanced ? "Not advanced" : "Advanced?")</button>
+                                    }
                                     @if (CanPlan && row.Expected && !row.Past)
                                     {
                                         <button class="link" @onclick="() => SkipAsync(row, !row.Skipped)" disabled="@_busy"
@@ -375,6 +389,10 @@
             @if (p.Warn is { } warn)
             {
                 <span class="warn-note">@warn</span>
+            }
+            else if (p.Flag is { } flag)
+            {
+                <span class="flag-note">@flag</span>
             }
         }
         if (cell.Planned is { } planned)
@@ -850,6 +868,16 @@
         _ => "just this once",
     };
 
+
+    async Task AdvancedAsync(RosterRow row, bool advanced)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/roster/advanced", new RosterAdvancedRequest(row.Key, advanced));
+        _busy = false;
+        _problem = r.Problem;
+        if (r.Ok && advanced) Snackbar.Add($"{row.Name}, {row.Date.ToString("d MMM", Au)}: marked advanced. Redo the auto-fill to put advanced operators on.", Severity.Normal);
+        await LoadAsync();
+    }
 
     async Task SavePersonAsync(RosterPersonView p)
     {

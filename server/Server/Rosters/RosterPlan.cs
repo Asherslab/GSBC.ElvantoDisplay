@@ -24,7 +24,7 @@ namespace GSBC.ElvantoDisplay.Server.Rosters;
 /// service of a day, as the desk does both Sundays, a day is one turn and being on that day's other service (best of all
 /// on the same position) makes someone more likely, not less. Elsewhere it costs most of all.</para>
 /// </remarks>
-public sealed class RosterPlan
+public sealed partial class RosterPlan
 {
     static readonly TimeSpan Recent = TimeSpan.FromDays(182);
     const int HorizonDays = 400;
@@ -79,8 +79,12 @@ public sealed class RosterPlan
 
     public RosterPlan(RosterData data, IReadOnlyList<(string Name, string Colour)> stations, IEnumerable<RosterPick> picks,
         IEnumerable<RosterSkip> skips, IEnumerable<RosterAway> away, IEnumerable<RosterPerson> rules, DateTimeOffset now,
-        IEnumerable<RosterRule>? personRules = null, IEnumerable<RosterLesson>? lessons = null)
+        IEnumerable<RosterRule>? personRules = null, IEnumerable<RosterLesson>? lessons = null,
+        IEnumerable<RosterTraining>? training = null, IEnumerable<RosterCheckIn>? checkIns = null, IEnumerable<RosterAdvanced>? advanced = null)
     {
+        _advanced = [.. (advanced ?? []).Select(a => a.Slot)];
+        _training = [.. training ?? []];
+        _checkIns = [.. checkIns ?? []];
         _ruleRows = [.. personRules ?? []];
         _lessons = [.. lessons ?? []];
         foreach (RosterRule r in _ruleRows)
@@ -255,17 +259,20 @@ public sealed class RosterPlan
                 bool isCore = slot.Core.Contains(pos.Id);
                 RosterCell cell;
                 if (elvanto.Count > 0)
-                    cell = new RosterCell(column.Name, pos.Id, isCore, [.. elvanto.Select(a => new RosterName(a.PersonId, a.Name, RosterStates.Elvanto, Warn: past ? null : Warn(a.PersonId, slot, pos)))],
+                    cell = new RosterCell(column.Name, pos.Id, isCore, [.. elvanto.Select(a => new RosterName(a.PersonId, a.Name, RosterStates.Elvanto, Warn: past ? null : Warn(a.PersonId, slot, pos),
+                        Flag: past ? null : AdvancedFlag(a.PersonId, slot, pos)))],
                         Planned: !past && pick is { PersonId.Length: > 0 } p && elvanto.All(a => a.PersonId != p.PersonId) ? p.PersonName : null);
                 else if (!past && !slot.Skipped && pick is { PersonId.Length: > 0 })
                     cell = new RosterCell(column.Name, pos.Id, isCore,
-                        [new RosterName(pick.PersonId, pick.PersonName, slot.Service is null ? RosterStates.Planned : RosterStates.ToEnter, pick.Auto, Warn(pick.PersonId, slot, pos))]);
+                        [new RosterName(pick.PersonId, pick.PersonName, slot.Service is null ? RosterStates.Planned : RosterStates.ToEnter, pick.Auto, Warn(pick.PersonId, slot, pos),
+                            AdvancedFlag(pick.PersonId, slot, pos))]);
                 else
                     cell = new RosterCell(column.Name, pos.Id, isCore, [], Nobody: !past && pick is { PersonId.Length: 0 });
                 if (!past && !slot.Skipped && isCore && cell.People.Count == 0 && !cell.Nobody) gaps++;
                 cells.Add(cell);
             }
-            rows.Add(new RosterRow(slot.Key, slot.Date, slot.Start, slot.Name, slot.Team, slot.Service?.Id, past, slot.Service is null, slot.Skipped, cells));
+            rows.Add(new RosterRow(slot.Key, slot.Date, slot.Start, slot.Name, slot.Team, slot.Service?.Id, past, slot.Service is null, slot.Skipped, cells,
+                AdvancedService(slot)));
         }
 
         // The team: everyone in the department in Elvanto, and anyone else rostered this month.
@@ -286,7 +293,8 @@ public sealed class RosterPlan
                 roles, rule?.MaxPerMonth, rule?.OnHold ?? false,
                 [.. _away.Where(a => a.PersonId == n.Key && a.To >= _today).OrderBy(a => a.From).Select(View)],
                 [.. _ruleRows.Where(r => r.PersonId == n.Key).OrderBy(r => r.Hard ? 0 : 1).ThenBy(r => r.CreatedAt).Select(View)],
-                rule?.Positions is not null);
+                rule?.Positions is not null,
+                [.. Roles.Where(r => IsAdvanced(n.Key, r))]);
         })];
 
         return new RosterMonthView($"{year:0000}-{month:00}", Department, fetched, null, columns, rows, people, ToEnter(), gaps,
@@ -388,7 +396,8 @@ public sealed class RosterPlan
         _away.FirstOrDefault(a => a.PersonId == personId && a.From <= slot.Date && slot.Date <= a.To) is { } away
             ? away.Note is { Length: > 0 } why ? $"Away: {why}" : "Away"
             : _rules.GetValueOrDefault(personId)?.OnHold == true ? "On hold"
-            : Breaks(personId, slot, pos, Others(personId, slot, pos), hard: true).FirstOrDefault();
+            : Breaks(personId, slot, pos, Others(personId, slot, pos), hard: true).FirstOrDefault()
+            ?? (NeedsDirector(personId, pos) && !HasDirector(slot, personId) ? "In training, and no director on" : null);
 
     public static RosterAwayView View(RosterAway a) => new(a.Id, a.PersonId, a.PersonName, a.From, a.To, a.Note);
 
@@ -459,6 +468,10 @@ public sealed class RosterPlan
             return No($"On {days} {(days == 1 ? "day" : "days")} this month, their most");
         if (Breaks(personId, slot, pos, on, hard: true).FirstOrDefault() is { } broken)
             return No(broken);
+        if (SoloTrainee(personId, pos) && AdvancedService(slot))
+            return No("In training, and this service is marked advanced");
+        if (NeedsDirector(personId, pos) && !HasDirector(slot, personId))
+            return No("In training: on their own only with a director on");
         int month = Turns(monthOn.Where(o => o.Slot.Date != slot.Date));
         List<Rule> mine = _personRules.GetValueOrDefault(personId, []);
 
@@ -545,6 +558,16 @@ public sealed class RosterPlan
             f.Remove("month");
         }
 
+        if (AdvancedService(slot))
+        {
+            if (IsAdvanced(personId, pos)) notes.Add($"Advanced on {Base(pos.Name)}");
+            else
+            {
+                notes.Add($"Not marked advanced on {Base(pos.Name)}, at an advanced service");
+                f["notAdvanced"] = 1;
+            }
+        }
+
         if (on.Count == 0) notes.Add("Nothing else near");
         // Stable, per service and person: ties don't always go the same way, nor by name.
         double score = Weights.Score(f) + Hash(personId + slot.Key) / 4.0;
@@ -589,7 +612,7 @@ public sealed class RosterPlan
         DateOnly last = first.AddMonths(1).AddDays(-1);
         List<(Slot Slot, DeskPosition Pos)> targets = [];
         foreach (Slot slot in Slots.Where(s => s.Date >= first && s.Date <= last && !s.Skipped && s.Start > _now))
-            foreach (DeskPosition pos in slot.Positions.Where(p => slot.Core.Contains(p.Id)))
+            foreach (DeskPosition pos in slot.Positions.Where(p => slot.Core.Contains(p.Id) && !IsTrainee(p)))
             {
                 if (slot.Service?.People.Any(a => a.PositionId == pos.Id) == true) continue;
                 RosterPick? pick = _picks.GetValueOrDefault((slot.Key, pos.Id));
@@ -598,7 +621,13 @@ public sealed class RosterPlan
                 if (pick is { PersonId.Length: > 0 }) Unassign(slot, pos, pick.PersonId);
                 targets.Add((slot, pos));
             }
-        if (targets.Count == 0) return ([], [], 0);
+        if (targets.Count == 0)
+        {
+            List<RosterPick> seats = [];
+            List<(string, string)> gone = [];
+            PlaceTrainees(first, last, redo, by, seats, gone);
+            return (seats, gone, 0);
+        }
 
         string?[] who = new string?[targets.Count];
         List<ElvantoPerson>[] can = [.. targets.Select(t => _team.Values.Where(p => Does(p.Id, t.Pos))
@@ -731,8 +760,29 @@ public sealed class RosterPlan
                 if (_picks.ContainsKey((slot.Key, pos.Id))) remove.Add((slot.Key, pos.Id));
             }
         }
+        PlaceTrainees(first, last, redo, by, save, remove);
         return (save, remove, left);
     }
+
+    // --- Advanced operators ----------------------------------------------------------------------------------------------------
+
+    readonly HashSet<string> _advanced;
+
+    /// <summary>Marked as needing advanced operators.</summary>
+    public bool AdvancedService(Slot slot) => _advanced.Contains(slot.Key);
+
+    /// <summary>An advanced operator on a position (its station: "Mixer - Trainee" never is).</summary>
+    bool IsAdvanced(string personId, DeskPosition pos) => !IsTrainee(pos) && IsAdvanced(personId, pos.Name);
+
+    bool IsAdvanced(string personId, string position) =>
+        _rules.GetValueOrDefault(personId)?.Advanced?.Any(a => Key(a) == Key(Base(position))) == true;
+
+    /// <summary>What to flag about someone on a service marked advanced: not advanced on it, or in training.</summary>
+    string? AdvancedFlag(string personId, Slot slot, DeskPosition pos) =>
+        !AdvancedService(slot) ? null
+        : IsTrainee(pos) || SoloTrainee(personId, pos) ? "In training, at a service marked advanced"
+        : !IsAdvanced(personId, pos) ? $"Not marked advanced on {Base(pos.Name)}"
+        : null;
 
     // --- Rules and learning ------------------------------------------------------------------------------------------------
 
@@ -770,6 +820,9 @@ public sealed class RosterPlan
         if (_does.TryGetValue(personId, out var set)) return set;
         IEnumerable<string> names = _rules.GetValueOrDefault(personId)?.Positions
             ?? _team.GetValueOrDefault(personId)?.Positions.Where(p => p.Department == Department).Select(p => p.Name) ?? [];
+        // On their own in training: on the position itself, where there's a director (Evaluate).
+        names = names.Where(n => !Key(n).Contains("trainee"))
+            .Concat(_training.Where(t => t.PersonId == personId && t.Stage == RosterStages.Solo).Select(t => t.Position));
         return _does[personId] = [.. names.Select(Key)];
     }
     readonly Dictionary<string, HashSet<string>> _does = [];

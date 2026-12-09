@@ -105,8 +105,8 @@ months Elvanto doesn't have yet. Decided 2026-12-09:
   rostered on it (Sunday AM, Sunday PM), else the one its type usually has.
 - **Who does what is kept here** (decided 2026-12-09), not in Elvanto: each person's positions by name, whatever the
   team ("Director", "Mixer"), set on the "Who does what" page (/rosters/who; each position a column, people dragged onto it
-  from the department below, or tapped and added) or with the MCP's `set_roster_positions`. Trainee positions are left
-  out until there's a training system. Until a planner sets
+  from the department below, or tapped and added) or with the MCP's `set_roster_positions`. Trainee positions ("Mixer -
+  Trainee") are never someone's positions: training has its own page. Until a planner sets
   them, they are the names of the person's positions in Elvanto. Elvanto's AM and PM teams were a way round its own
   auto-rosterer; rules (not a team, prefers a team) do that here. Where Elvanto lacks someone in the position they're
   planned for, the hand-off says so: Elvanto may not offer them until they're added to it there.
@@ -144,6 +144,20 @@ months Elvanto doesn't have yet. Decided 2026-12-09:
   default. "How it learns" shows each weight, where it started and the lessons, any of which can be forgotten. Not a
   trained model: the desk has about ten services a month and fifteen people, too little for one, and this way every
   choice can say why.
+- **Training** (decided 2026-12-09; /rosters/training; MCP `roster_training`, `set_training`,
+  `record_training_check_in`): kept here per person and station, in stages. *Watching*, then *running it* while someone
+  trained oversees, both on Elvanto's "- Trainee" seat beside whoever is on the station; then *on their own*, on the
+  position itself, only with a director on (no stricter: a director is enough); then *trained*, which makes the
+  position theirs. A planner moves people on. Auto-fill gives a trainee their turns a month (2 unless set; 1 to 8) on
+  the trainee seat, spread out, beside someone trained and at services not marked advanced. Check-ins (more time,
+  getting there, ready) come from the station's screen and the Director's (from the service's start; the screen
+  comes back after the service until each trainee is answered), from the web, or from Claude, each as mentor,
+  director or planner. Two "ready" since the last move, or a director's latest "ready", marks someone ready to move
+  on; a "more time" after them doesn't. People Elvanto has had on a trainee seat who aren't tracked are suggested.
+- **Advanced** (decided 2026-12-09): a planner marks people advanced on a position (Who does what, "Adv") and marks a
+  service advanced (a high-stress one: the row's "Advanced?"). Auto-fill then weighs anyone not advanced on their
+  position there heavily (`notAdvanced`), keeps trainees off it entirely, and the Roster page flags (amber, not held
+  back) anyone it couldn't do better than. Never shown to the team.
 - **Choosing by hand:** a planner taps a cell for the people who do that position, best first, each
   with why (on that day's other service, a week after their last, 2 other days this month) or why not (away, on hold,
   already on that service, at their most). Others in the department are listed apart. "Nobody" leaves a cell empty on

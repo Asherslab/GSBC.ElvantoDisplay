@@ -538,6 +538,26 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.ToTable("Roles", (string)null);
                 });
 
+            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.RosterAdvanced", b =>
+                {
+                    b.Property<string>("Slot")
+                        .HasColumnType("text");
+
+                    b.Property<DateOnly>("Date")
+                        .HasColumnType("date");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("UpdatedBy")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("Slot");
+
+                    b.ToTable("RosterAdvanced", (string)null);
+                });
+
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.RosterAway", b =>
                 {
                     b.Property<Guid>("Id")
@@ -573,6 +593,68 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.HasIndex("PersonId");
 
                     b.ToTable("RosterAways", (string)null);
+                });
+
+            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.RosterCheckIn", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("At")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("By")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateOnly>("Date")
+                        .HasColumnType("date");
+
+                    b.Property<string>("Note")
+                        .HasColumnType("text");
+
+                    b.Property<string>("PersonId")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("PersonName")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Position")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Role")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("ServiceId")
+                        .HasColumnType("text");
+
+                    b.Property<string>("Source")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Stage")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Station")
+                        .HasColumnType("text");
+
+                    b.Property<string>("Verdict")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("ServiceId");
+
+                    b.HasIndex("PersonId", "Position");
+
+                    b.ToTable("RosterCheckIns", (string)null);
                 });
 
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.RosterLesson", b =>
@@ -638,6 +720,9 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                 {
                     b.Property<string>("PersonId")
                         .HasColumnType("text");
+
+                    b.PrimitiveCollection<List<string>>("Advanced")
+                        .HasColumnType("text[]");
 
                     b.Property<int?>("MaxPerMonth")
                         .HasColumnType("integer");
@@ -753,6 +838,55 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.HasKey("Slot");
 
                     b.ToTable("RosterSkips", (string)null);
+                });
+
+            modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.RosterTraining", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Note")
+                        .HasColumnType("text");
+
+                    b.Property<int?>("PerMonth")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("PersonId")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("PersonName")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Position")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("Stage")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<DateTimeOffset>("StageAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("StartedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("UpdatedBy")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("PersonId", "Position")
+                        .IsUnique();
+
+                    b.ToTable("RosterTrainings", (string)null);
                 });
 
             modelBuilder.Entity("GSBC.ElvantoDisplay.Server.Data.SigningKey", b =>

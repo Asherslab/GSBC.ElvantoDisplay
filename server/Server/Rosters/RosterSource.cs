@@ -30,6 +30,12 @@ public interface IRosterSource
 {
     /// <summary>The last fetch if it is recent, else a new one. <paramref name="fresh"/>: fetch now, whatever the age.</summary>
     Task<RosterData> GetAsync(bool fresh = false, CancellationToken ct = default);
+
+    /// <summary>
+    /// The last fetch, however old, without waiting for one: for the screens, which ask every few seconds. Past its ten
+    /// minutes, it starts a new fetch in the background. Null until there has been one.
+    /// </summary>
+    RosterData? Cached { get; }
 }
 
 /// <summary>
@@ -43,6 +49,20 @@ public sealed class RosterSource(IHttpClientFactory clients, IConfiguration conf
     static readonly TimeSpan Soonest = TimeSpan.FromSeconds(20);
     readonly SemaphoreSlim _one = new(1, 1);
     RosterData? _last;
+
+    public RosterData? Cached
+    {
+        get
+        {
+            if ((_last is null || DateTimeOffset.UtcNow - _last.Fetched > Keep) && _one.CurrentCount > 0)
+                _ = Task.Run(async () =>
+                {
+                    try { await GetAsync(); }
+                    catch (Exception e) { log.LogWarning(e, "roster: background fetch failed"); }
+                });
+            return _last;
+        }
+    }
 
     public async Task<RosterData> GetAsync(bool fresh = false, CancellationToken ct = default)
     {

@@ -139,4 +139,6 @@ public sealed class FakeRoster : GSBC.ElvantoDisplay.Server.Rosters.IRosterSourc
 
     public Task<GSBC.ElvantoDisplay.Server.Rosters.RosterData> GetAsync(bool fresh = false, CancellationToken ct = default) =>
         Fail is { } e ? Task.FromException<GSBC.ElvantoDisplay.Server.Rosters.RosterData>(e) : Task.FromResult(Data);
+
+    public GSBC.ElvantoDisplay.Server.Rosters.RosterData? Cached => Fail is null ? Data : null;
 }

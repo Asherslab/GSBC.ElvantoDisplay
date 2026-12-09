@@ -42,6 +42,7 @@ else
 
 @code {
     RosterMonthView? _view;
+    RosterTrainingOverview? _training;
     string? _problem;
     bool _busy, _wired;
     string? _drag, _picked, _over;
@@ -54,6 +55,7 @@ else
             return;
         Result<RosterMonthView> r = await Api.GetAsync<RosterMonthView>("api/roster/month");
         _view = r.Value;
+        _training = (await Api.GetAsync<RosterTrainingOverview>("api/roster/training")).Value;
         _problem = r.Problem;
     }
 
@@ -86,6 +88,20 @@ else
     {
         if (_view?.People.FirstOrDefault(p => p.PersonId == personId) is not { } p || p.Positions.Contains(role)) return;
         await SetPositionsAsync(p, [.. p.Positions, role]);
+    }
+
+    async Task AdvancedAsync(RosterPersonView p, string role, bool advanced)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/roster/person/advanced", new RosterPersonAdvancedRequest(p.PersonId, role, advanced));
+        _busy = false;
+        _problem = r.Problem;
+        if (r.Ok && _view is not null)
+        {
+            List<string> list = [.. (p.Advanced ?? []).Where(x => x != role)];
+            if (advanced) list.Add(role);
+            _view = _view with { People = [.. _view.People.Select(x => x.PersonId == p.PersonId ? x with { Advanced = list } : x)] };
+        }
     }
 
     /// <summary>Saves who does what for one person, and changes only their line: the month needn't be read again.</summary>
@@ -121,9 +137,17 @@ else
                     {
                         <div class="who-person @(p.OnHold ? "dim" : "")" draggable="true" @ondragstart="() => _drag = p.PersonId" @ondragend="() => _drag = _over = null">
                             <span>@p.Name</span>
+                            @{ bool adv = p.Advanced?.Contains(role) == true; }
+                            <button class="who-adv" aria-pressed="@(adv ? "true" : "false")" @onclick="() => AdvancedAsync(p, role, !adv)" disabled="@_busy"
+                                    title="@(adv ? $"An advanced operator on {role}: put on services marked advanced" : $"Mark as an advanced operator on {role}")"
+                                    aria-label="@p.Name, advanced on @role">Adv</button>
                             <button class="who-remove" @onclick="() => SetPositionsAsync(p, [.. p.Positions.Where(x => x != role)])" disabled="@_busy"
                                     aria-label="@p.Name doesn't do @role" title="Doesn't do @role">×</button>
                         </div>
+                    }
+                    @foreach (RosterTraineeView t in _training?.Trainees.Where(t => t.Position == role) ?? [])
+                    {
+                        <a class="who-trainee" href="rosters/training" title="@t.Name is training on @role">@t.Name <span>@RosterStages.Label(t.Stage)</span></a>
                     }
                     @if (canAdd)
                     {
@@ -153,7 +177,7 @@ else
         {
             <p class="hint muted gap-top">@picked.Name's positions are set here. <button class="link" @onclick="() => SetPositionsAsync(picked, null)" disabled="@_busy">Go back to Elvanto's</button></p>
         }
-        <p class="hint muted gap-top">Until a person is changed here, they do the positions Elvanto has them in, at any service. Trainee positions are left out for now.</p>
+        <p class="hint muted gap-top">Until a person is changed here, they do the positions Elvanto has them in, at any service. "Adv" marks an advanced operator on that position, for services marked advanced: only planners see it. People in training are listed under their station; they're managed on the Training page.</p>
     </div>
     };
 }

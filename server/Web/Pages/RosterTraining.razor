@@ -1,0 +1,306 @@
+@page "/rosters/training"
+@using System.Globalization
+@inject Session Session
+@inject Api Api
+@inject ISnackbar Snackbar
+
+<PageTitle>Training · Roster · Desk</PageTitle>
+
+@* Who's training on which station, how they're going and their turns (docs/desk.md, "Training"). A trainee watches, then
+   runs the station while someone trained oversees (both on Elvanto's "- Trainee" seat), then goes on alone with a
+   director on. Auto-fill gives them their turns; check-ins come from the screens, the web and Claude. A planner decides
+   when someone moves on. *@
+<header class="band">
+    <h1>Training</h1>
+    @if (_view is { Trainees.Count: > 0 } v)
+    {
+        <span class="sub">@v.Trainees.Count in training</span>
+    }
+    <span class="spacer"></span>
+    <a class="btn quiet" href="rosters">‹ The roster</a>
+</header>
+
+<div class="page training-page">
+    @if (_problem is not null)
+    {
+        <p class="problem" role="alert">@_problem</p>
+    }
+    @if (_view is null)
+    {
+        <div class="skeleton"></div><div class="skeleton"></div>
+    }
+    else
+    {
+        @if (CanPlan)
+        {
+            <section class="training-start" aria-labelledby="start">
+                <h2 class="h2" id="start"><span>Start someone training</span></h2>
+                <div class="training-form">
+                    <div class="field">
+                        <label for="t-person">Who</label>
+                        <select id="t-person" @bind="_startPerson"><option value="">Choose…</option>
+                            @foreach (RosterPersonRef p in _view.People) { <option value="@p.PersonId">@p.Name</option> }</select>
+                    </div>
+                    <div class="field">
+                        <label for="t-station">Station</label>
+                        <select id="t-station" @bind="_startStation"><option value="">Choose…</option>
+                            @foreach (string s in _view.Positions) { <option value="@s">@s</option> }</select>
+                    </div>
+                    <div class="field">
+                        <label for="t-pace">Turns a month</label>
+                        <select id="t-pace" @bind="_startPace">@for (int n = 1; n <= 4; n++) { int k = n; <option value="@k">@k</option> }</select>
+                    </div>
+                    <button class="btn primary" @onclick="StartAsync" disabled="@(_busy || _startPerson is not { Length: > 0 } || _startStation is not { Length: > 0 })">Start watching</button>
+                </div>
+                <p class="hint muted">They start by watching beside someone trained. Fill on the roster gives them their turns on the station's trainee seat.</p>
+            </section>
+        }
+
+        @if (_view.Trainees.Count == 0)
+        {
+            <div class="empty"><p>No one is training yet.</p></div>
+        }
+        <div class="trainees">
+            @foreach (RosterTraineeView t in _view.Trainees)
+            {
+                @Trainee(t)
+            }
+        </div>
+
+        @if (_view.Suggestions.Count > 0)
+        {
+            <section aria-labelledby="suggest" class="gap-top">
+                <h2 class="h2" id="suggest"><span>Elvanto has had them training</span><span>@_view.Suggestions.Count</span></h2>
+                <div class="rows">
+                    @foreach (RosterTrainingSuggestion s in _view.Suggestions)
+                    {
+                        <div class="row invite-row">
+                            <div>
+                                <div class="title">@s.Name · @s.Position</div>
+                                <div class="detail">On its trainee seat @s.Turns @(s.Turns == 1 ? "time" : "times"), last @s.Last.ToString("d MMM", Au)</div>
+                            </div>
+                            @if (CanPlan)
+                            {
+                                <button class="btn quiet small" @onclick="() => SetAsync(s.PersonId, s.Position, RosterStages.Watching)" disabled="@_busy">Track their training</button>
+                            }
+                        </div>
+                    }
+                </div>
+            </section>
+        }
+    }
+</div>
+
+@code {
+    static readonly CultureInfo Au = CultureInfo.GetCultureInfo("en-AU");
+
+    RosterTrainingOverview? _view;
+    string? _problem;
+    bool _busy;
+    string? _startPerson, _startStation;
+    int _startPace = 2;
+
+    // The check-in being written, for one trainee at a time.
+    Guid? _checking;
+    string _role = RosterCheckInRoles.Mentor;
+    string? _note;
+
+    bool CanPlan => Session.Can(Permissions.Roster);
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!await Session.RequireAsync())
+            return;
+        await LoadAsync();
+    }
+
+    async Task LoadAsync()
+    {
+        Result<RosterTrainingOverview> r = await Api.GetAsync<RosterTrainingOverview>("api/roster/training");
+        _view = r.Value ?? _view;
+        _problem = r.Problem;
+    }
+
+    async Task StartAsync()
+    {
+        if (await SetAsync(_startPerson!, _startStation!, RosterStages.Watching, _startPace))
+            _startPerson = _startStation = null;
+    }
+
+    async Task<bool> SetAsync(string personId, string position, string stage, int? perMonth = null)
+    {
+        _busy = true;
+        Result<RosterTrainingOverview> r = await Api.PostAsync<RosterTrainingOverview>("api/roster/training", new RosterTrainingRequest(personId, position, stage, perMonth));
+        _busy = false;
+        _problem = r.Problem;
+        if (r.Value is { } v)
+        {
+            _view = v;
+            if (stage == RosterStages.Trained) Snackbar.Add($"Trained on {position}: it's one of their positions now.", Severity.Normal);
+        }
+        return r.Value is not null;
+    }
+
+    async Task CheckInAsync(RosterTraineeView t, string verdict)
+    {
+        _busy = true;
+        Result<RosterTrainingOverview> r = await Api.PostAsync<RosterTrainingOverview>("api/roster/checkin",
+            new RosterCheckInRequest(t.PersonId, t.Position, verdict, _role, _note));
+        _busy = false;
+        _problem = r.Problem;
+        if (r.Value is { } v)
+        {
+            _view = v;
+            _checking = null;
+            _note = null;
+        }
+    }
+
+    async Task RemoveCheckInAsync(RosterCheckInView c)
+    {
+        _busy = true;
+        Result<bool> r = await Api.PostAsync("api/roster/checkin/remove", new RosterCheckInIdRequest(c.Id));
+        _busy = false;
+        _problem = r.Problem;
+        await LoadAsync();
+    }
+
+    static readonly string[] Steps = [RosterStages.Watching, RosterStages.Running, RosterStages.Solo, RosterStages.Trained];
+
+    static string StepName(string stage) => stage switch
+    {
+        RosterStages.Watching => "Watching", RosterStages.Running => "Running", RosterStages.Solo => "On their own", _ => "Trained",
+    };
+
+    static string VerdictClass(string v) => v switch { RosterVerdicts.Ready => "ok", RosterVerdicts.MoreTime => "ruby", _ => "" };
+
+    static string RoleName(string role) => role switch
+    {
+        RosterCheckInRoles.Director => "director", RosterCheckInRoles.Planner => "planner", _ => "mentor",
+    };
+
+    RenderFragment Trainee(RosterTraineeView t) => __builder =>
+    {
+        int at = Array.IndexOf(Steps, t.Stage);
+        string? next = at >= 0 && at + 1 < Steps.Length ? Steps[at + 1] : null, back = at > 0 ? Steps[at - 1] : null;
+        List<RosterTrainingTurn> past = [.. t.Turns.Where(x => !x.Upcoming).OrderByDescending(x => x.Date)];
+        List<RosterTrainingTurn> coming = [.. t.Turns.Where(x => x.Upcoming).OrderBy(x => x.Date)];
+        <article class="trainee @(t.ReadyToMove ? "ready" : "")" aria-labelledby="tr-@t.Id">
+            <div class="trainee-head">
+                <div>
+                    <h3 class="trainee-name" id="tr-@t.Id">@t.Name</h3>
+                    <div class="detail">@t.Position · started @t.Started.ToString("d MMM", Au) · @t.PerMonth a month</div>
+                </div>
+                @if (CanPlan)
+                {
+                    <select class="pace" aria-label="Turns a month for @t.Name" value="@t.PerMonth"
+                            @onchange="e => SetAsync(t.PersonId, t.Position, t.Stage, int.Parse((string)e.Value!))" disabled="@_busy">
+                        @for (int n = 1; n <= 4; n++) { int k = n; <option value="@k" selected="@(k == t.PerMonth)">@k a month</option> }
+                    </select>
+                }
+            </div>
+
+            <ol class="steps" aria-label="Stage">
+                @foreach (string step in Steps)
+                {
+                    int i = Array.IndexOf(Steps, step);
+                    <li class="@(i < at ? "done" : i == at ? "now" : "")" aria-current="@(i == at ? "step" : null)">@StepName(step)</li>
+                }
+            </ol>
+            <p class="detail">@RosterStages.Label(t.Stage), since @t.StageSince.ToString("d MMM", Au)</p>
+
+            @foreach (string flag in t.Flags)
+            {
+                <p class="trainee-flag">@flag</p>
+            }
+
+            @if (CanPlan)
+            {
+                <div class="trainee-actions">
+                    @if (next is not null)
+                    {
+                        <button class="btn @(t.ReadyToMove ? "primary" : "") small" @onclick="() => SetAsync(t.PersonId, t.Position, next)" disabled="@_busy">
+                            @(next == RosterStages.Trained ? "Mark trained" : $"Move on: {StepName(next)}")
+                        </button>
+                    }
+                    @if (back is not null)
+                    {
+                        <button class="btn quiet small" @onclick="() => SetAsync(t.PersonId, t.Position, back)" disabled="@_busy">Back to @StepName(back).ToLowerInvariant()</button>
+                    }
+                    <button class="btn quiet small" @onclick="() => _checking = _checking == t.Id ? null : t.Id" aria-expanded="@(_checking == t.Id ? "true" : "false")">Add a check-in</button>
+                    <button class="btn quiet small danger" @onclick="() => SetAsync(t.PersonId, t.Position, RosterStages.Stop)" disabled="@_busy">Stop</button>
+                </div>
+                @if (_checking == t.Id)
+                {
+                    <div class="checkin-form">
+                        <div class="field">
+                            <label for="role-@t.Id">As their</label>
+                            <select id="role-@t.Id" @bind="_role">
+                                <option value="@RosterCheckInRoles.Mentor">Mentor</option>
+                                <option value="@RosterCheckInRoles.Director">Director</option>
+                                <option value="@RosterCheckInRoles.Planner">Planner</option>
+                            </select>
+                        </div>
+                        <div class="field grow">
+                            <label for="note-@t.Id">Note (optional)</label>
+                            <input id="note-@t.Id" @bind="_note" placeholder="Nailed the mix; rushed the changeover" />
+                        </div>
+                        <div class="verdicts" role="group" aria-label="How they went, on their last turn">
+                            <button class="btn small" @onclick="() => CheckInAsync(t, RosterVerdicts.MoreTime)" disabled="@_busy">Needs more time</button>
+                            <button class="btn small" @onclick="() => CheckInAsync(t, RosterVerdicts.GettingThere)" disabled="@_busy">Getting there</button>
+                            <button class="btn small primary" @onclick="() => CheckInAsync(t, RosterVerdicts.Ready)" disabled="@_busy">Ready</button>
+                        </div>
+                    </div>
+                }
+            }
+
+            <div class="trainee-cols">
+                <div>
+                    <h4 class="h3">Turns <span class="muted">@past.Count so far</span></h4>
+                    @foreach (RosterTrainingTurn turn in coming.Take(4))
+                    {
+                        <div class="turn coming">
+                            <span>@turn.Date.ToString("ddd d MMM", Au)</span>
+                            <span class="muted">@(turn.Solo ? "on their own" : "trainee seat")@(turn.Mentor is { } m ? $", {m}" : "")@(turn.Planned ? ", planned" : "")</span>
+                        </div>
+                    }
+                    @foreach (RosterTrainingTurn turn in past.Take(6))
+                    {
+                        <div class="turn">
+                            <span>@turn.Date.ToString("ddd d MMM", Au)</span>
+                            <span class="muted">@(turn.Solo ? "on their own" : "trainee seat")@(turn.Mentor is { } m ? $", {m}" : "")</span>
+                        </div>
+                    }
+                    @if (t.Turns.Count == 0)
+                    {
+                        <p class="hint muted">None yet.</p>
+                    }
+                </div>
+                <div>
+                    <h4 class="h3">Check-ins <span class="muted">@t.CheckIns.Count</span></h4>
+                    @foreach (RosterCheckInView c in t.CheckIns.Take(6))
+                    {
+                        <div class="checkin">
+                            <div>
+                                <span class="tag @VerdictClass(c.Verdict)">@RosterVerdicts.Label(c.Verdict)</span>
+                                <span class="muted">@c.Date.ToString("d MMM", Au) · @c.By, @RoleName(c.Role)</span>
+                            </div>
+                            @if (c.Note is { } note)
+                            {
+                                <p class="checkin-note">@note</p>
+                            }
+                            @if (CanPlan)
+                            {
+                                <button class="who-remove" @onclick="() => RemoveCheckInAsync(c)" disabled="@_busy" aria-label="Remove this check-in" title="Remove">×</button>
+                            }
+                        </div>
+                    }
+                    @if (t.CheckIns.Count == 0)
+                    {
+                        <p class="hint muted">None yet. The mentor's and the director's screens ask after each turn.</p>
+                    }
+                </div>
+            </div>
+        </article>
+    };
+}
