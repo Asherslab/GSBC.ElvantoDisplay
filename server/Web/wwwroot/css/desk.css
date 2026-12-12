@@ -699,6 +699,11 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
   background: var(--raised); border: 1px solid #464a54; box-shadow: 0 12px 28px rgb(0 0 0 / 0.5);
 }
 .share-items .btn { justify-content: flex-start; text-align: left; white-space: nowrap; }
+/* On a phone the toolbar wraps and Share lands near the left edge: open the menu rightwards from the button, and keep it on screen. */
+@media (max-width: 900px) {
+  .share-items { left: 0; right: auto; min-width: 0; width: max-content; max-width: calc(100vw - 32px); }
+  .share-items .btn { white-space: normal; }
+}
 
 /* Services: what's added to the roster, and Elvanto's types and services that could be. */
 .services-page { display: grid; gap: 28px; align-content: start; max-width: 880px; }
