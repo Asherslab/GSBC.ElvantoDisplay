@@ -20,6 +20,7 @@
 #include <HTTPUpdate.h>
 #include <esp_ota_ops.h>
 #include <mbedtls/sha256.h>
+#include <mbedtls/platform.h>
 #include <lgfx/utility/lgfx_qrcode.h>
 #if __has_include("secrets.h")
 #include "secrets.h"  // local builds only: the config for a screen that has none (see loadConfig)
@@ -178,11 +179,34 @@ static String currentToken() {
 // a WiFi switch's check) ran out.
 static SemaphoreHandle_t tlsGate;  // made in setup()
 
+// mbedTLS's memory. The Arduino core builds it to allocate from internal RAM only, and each connection's record
+// buffers are two 16 KB blocks. The events stream holds one connection open for hours; once internal RAM fragments
+// below a 16 KB block (screens reported 31-33 KB largest, ~10 KB lowest free), every new connection fails while
+// the stream carries on: "Server unreachable" until a power cycle (2026-12-13, two screens on site). So large
+// blocks go to PSRAM (8 MB, mostly free); small ones stay internal. Either falls back to the other.
+static void *tlsCalloc(size_t n, size_t size) {
+  size_t bytes = n * size;
+  if (size && bytes / size != n) return nullptr;
+  bool big = bytes >= 2048;
+  void *p = heap_caps_calloc(n, size, big ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return p ? p : heap_caps_calloc(n, size, big ? MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT : MALLOC_CAP_SPIRAM);
+}
+static void tlsFree(void *p) { heap_caps_free(p); }
+
+// The safety net: WiFi up but no new connection to the server for CONN_DROP_MS drops the events stream (freeing
+// what it holds); still none at CONN_RESTART_MS restarts the screen, which comes back with its saved sheet.
+static const uint32_t CONN_DROP_MS = 3 * 60000UL, CONN_RESTART_MS = 10 * 60000UL;
+static volatile uint32_t connFailSinceMs = 0;  // 0: the last connection attempt worked
+static volatile bool dropStream = false;       // the events task closes its stream and reconnects
+static bool restartAllowed();                  // not in the developer menu or mid WiFi switch
+
 static bool connectServerNow(WiFiClientSecure &c);
 static bool connectServer(WiFiClientSecure &c) {
   xSemaphoreTake(tlsGate, portMAX_DELAY);
   bool ok = connectServerNow(c);
   xSemaphoreGive(tlsGate);
+  if (ok) connFailSinceMs = 0;
+  else if (!connFailSinceMs) connFailSinceMs = millis() | 1;
   if (!ok) Serial.printf("server: no connection (heap %u, largest %u)\n", ESP.getFreeHeap(), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   return ok;
 }
@@ -1322,6 +1346,22 @@ static void fetchTask(void *) {
       vTaskDelay(pdMS_TO_TICKS(5000));
       continue;
     }
+    // WiFi is up but nothing new reaches the server (see tlsCalloc): free the stream's memory, then restart.
+    if (uint32_t since = connFailSinceMs) {
+      static uint32_t droppedFor = 0;
+      uint32_t failing = millis() - since;
+      if (failing > CONN_DROP_MS && droppedFor != since) {
+        droppedFor = since;
+        dropStream = true;
+        Serial.printf("server: no new connection for %u s, dropping the stream (heap %u, largest %u)\n", failing / 1000,
+                      ESP.getFreeHeap(), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+      }
+      if (failing > CONN_RESTART_MS && restartAllowed()) {
+        Serial.printf("server: no new connection for %u s, restarting\n", failing / 1000);
+        Serial.flush();
+        esp_restart();
+      }
+    }
     // On every boot (so a reboot updates) and every OTA_CHECK_MS after. A local (USB) build has no
     // version, so any release replaces it. To test a local build without that, flash it with a high
     // version: FW_VERSION=999.0.0 pio run -t upload
@@ -1718,6 +1758,7 @@ static void eventsTask(void *) {
         stateAt = millis();
       }
       if (millis() - heard > STALE_MS) { Serial.println("events: nothing heard, reconnecting"); break; }
+      if (dropStream) { dropStream = false; Serial.println("events: closing the stream to free memory for new connections"); break; }
       ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));  // a swipe wakes it at once
     }
     c.stop();
@@ -3885,6 +3926,7 @@ void setup() {
   Serial.begin(115200);
   lock = xSemaphoreCreateMutex();
   tlsGate = xSemaphoreCreateMutex();
+  mbedtls_platform_set_calloc_free(tlsCalloc, tlsFree);  // before any TLS: see tlsCalloc
   Serial.printf("PSRAM %u free %u, heap free %u\n", ESP.getPsramSize(), ESP.getFreePsram(), ESP.getFreeHeap());
 
   buildLut();
@@ -4031,6 +4073,7 @@ static bool scanning = false;
 static String netSsid, netPass;  // the network being picked, and its password as typed
 static bool kbShift = false, kbSym = false;
 static bool switching = false, switchJoined = false, switchSawDown = false;
+static bool restartAllowed() { return !devMode && !switching; }
 static uint32_t switchStart = 0;
 static const uint32_t SWITCH_MS = 30000;
 static String prevSsid, prevPass;
