@@ -1,14 +1,22 @@
 @page "/songs"
+@page "/songs/{Id:guid}"
 @implements IDisposable
 @inject Session Session
 @inject Api Api
 @inject NavigationManager Nav
 
-<PageTitle>Songs · Desk</PageTitle>
+@if (Id is null)
+{
+    <PageTitle>Songs · Desk</PageTitle>
+}
 
 @* The songs copied from ProPresenter, mostly read on a phone: find one by its name or by any line someone remembers. The
    server searches (the words of every song are megabytes) and sends the matches; the search stays in the address, so the
-   back button comes back to it. *@
+   back button comes back to it.
+   One page for the list and a song: on a wide screen they sit side by side, so the next song is a click away with the search
+   kept; on a phone it's one or the other, the song with its own way back. *@
+<div class="songs-split @(Id is null ? "" : "open")">
+<div class="songs-list">
 <header class="band song-band">
     <h1>Songs</h1>
     <span class="sub" role="status" aria-live="polite">@Count()</span>
@@ -70,7 +78,7 @@
         <div class="rows song-rows">
             @foreach (SongSummary s in Shown())
             {
-                <a class="row song-row" href="@Link(s)">
+                <a class="row song-row" href="@Link(s)" aria-current="@(s.Id == Id ? "page" : null)">
                     <span class="song-text">
                         <span class="title">@s.Name</span>
                         @if (s.Preview is { } preview)
@@ -87,8 +95,22 @@
         </div>
     }
 </div>
+</div>
+<div class="songs-reading">
+    @if (Id is { } id)
+    {
+        <SongDetail Id="id" BackHref="@ListLink()" Searched="@(_query.Length > 0 || _library is not null)" />
+    }
+    else
+    {
+        <p class="songs-choose">Choose a song to read its words here.</p>
+    }
+</div>
+</div>
 
 @code {
+    [Parameter] public Guid? Id { get; set; }
+
     SongListView? _list;
     string? _problem, _library;
     string _query = "", _shownQuery = "";
@@ -146,12 +168,18 @@
         Remember();
     }
 
-    /// <summary>The search and library in the address, without a new history entry, so back from a song returns to them.</summary>
-    void Remember() => Nav.NavigateTo(Nav.GetUriWithQueryParameters(Nav.ToAbsoluteUri("songs").ToString(), new Dictionary<string, object?>
-    {
-        ["q"] = _query.Length == 0 ? null : _query,
-        ["library"] = _library,
-    }), replace: true);
+    /// <summary>The search and library in the address (the open song's, if any), without a new history entry, so back returns to them.</summary>
+    void Remember() => Nav.NavigateTo(WithSearch(Id is { } id ? $"songs/{id}" : "songs"), replace: true);
+
+    string WithSearch(string path) => _query.Length == 0 && _library is null
+        ? path
+        : Nav.GetUriWithQueryParameters(Nav.ToAbsoluteUri(path).ToString(), new Dictionary<string, object?>
+        {
+            ["q"] = _query.Length == 0 ? null : _query,
+            ["library"] = _library,
+        });
+
+    string ListLink() => WithSearch("songs");
 
     IEnumerable<SongSummary> Shown() => _list is null ? [] : _library is null ? _list.Songs : _list.Songs.Where(s => s.Library == _library);
 
@@ -163,9 +191,7 @@
         return shown == _list.Total ? $"{_list.Total} songs" : $"{shown} of {_list.Total}";
     }
 
-    string Link(SongSummary s) => _query.Length == 0 && _library is null
-        ? $"songs/{s.Id}"
-        : Nav.GetUriWithQueryParameters(Nav.ToAbsoluteUri($"songs/{s.Id}").ToString(), new Dictionary<string, object?> { ["q"] = _query.Length == 0 ? null : _query, ["library"] = _library });
+    string Link(SongSummary s) => WithSearch($"songs/{s.Id}");
 
     /// <summary>The preview with each word that starts with a searched word in bold.</summary>
     RenderFragment Highlight(string line) => builder =>

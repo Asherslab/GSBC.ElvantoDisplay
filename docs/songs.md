@@ -5,7 +5,7 @@ phone by its name or by any line they remember, and read it in the order it's su
 song library (its `docs/work/2026-10-songs-library.md`), built for the main ProPresenter and without an agent: this server
 sits on the same LAN as ProPresenter and reads its network API itself.
 
-Code: `server/Server/Songs/` (the copy, search and API), `server/Web/Pages/Songs.razor`, `Song.razor`, `SongLibraries.razor`.
+Code: `server/Server/Songs/` (the copy, search and API), `server/Web/Pages/Songs.razor` (the list and, at `/songs/{id}`, a song: side by side from 1100px wide, one or the other below), `SongDetail.razor` (a song's words), `SongLibraries.razor`.
 
 ## ProPresenter is only read
 

@@ -724,6 +724,30 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
 /* --- Songs: the library copied from ProPresenter, read mostly on phones ------------------------------------------------ */
 
 .songs-page, .song-page { max-width: 880px; }
+
+/* The list and a song. Narrow: one or the other (the song has its own way back). Wide: side by side, the list in a column of
+   its own that scrolls by itself, the song's words beside it. */
+.songs-split.open .songs-list, .songs-split:not(.open) .songs-reading { display: none; }
+@media (min-width: 1100px) {
+  .songs-split { display: grid; grid-template-columns: minmax(360px, 30rem) minmax(0, 1fr); }
+  .songs-split.open .songs-list, .songs-split:not(.open) .songs-reading { display: block; }
+  .songs-list {
+    position: sticky; top: 0; align-self: start; max-height: calc(100dvh - var(--nav-h)); overflow-y: auto;
+    border-right: 1px solid var(--rule); scrollbar-width: thin; scrollbar-color: var(--rule) transparent;
+  }
+  .songs-list .songs-page { max-width: none; }
+  .songs-reading { min-width: 0; }
+  .songs-reading .song-head .back { display: none; }
+  .songs-choose { margin: 0; padding: 34px var(--pad); color: var(--muted); font-size: var(--t-row); }
+  .song-row[aria-current="page"] { background: var(--raised); box-shadow: -12px 0 0 var(--raised), 12px 0 0 var(--raised); }
+}
+/* Room for two: the parts flow down one column and on into the next, in sung order, so most songs fit on one screen. */
+@media (min-width: 1500px) {
+  .songs-reading .song-page { max-width: none; }
+  .songs-reading .lyrics { display: block; columns: 2 22rem; column-gap: 64px; max-width: 64rem; }
+  .songs-reading .lyric-part { break-inside: avoid; margin-bottom: 32px; }
+  .songs-reading .song-source { max-width: 64rem; }
+}
 .gap-bottom { margin-bottom: 12px; }
 
 /* 16px and up, so a phone doesn't zoom into the field when it's tapped. */

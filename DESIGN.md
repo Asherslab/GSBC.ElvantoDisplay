@@ -310,6 +310,7 @@ The four stations as equal panes on 6px lead, labels in small tracked caps benea
 ### Songs
 - **Song rows:** name at 600 over a muted preview line, the matched words in bone 700; the library at right on wide screens and under the preview on phones. 56px minimum.
 - **Filters and arrangements:** toggles at 40px (touch), single choice, the chosen one with the bone edge. The library filter scrolls sideways on phones.
+- **List and song side by side** from 1100px: the list in its own scrolling column (about 30rem), the open song highlighted in it, the words beside; from 1500px the parts flow into two columns in sung order. Phones keep one or the other.
 - **Lyrics:** a plain column (max 40rem) of parts 32px apart, each a part label with its colour square and its slides 14px apart. Never boxed, barred or shrunk.
 - **Copy status:** the day at 800 and time, a 6px bone bar on raised while copying, problems in the ruby block under their own section's buttons. Removing most of a library's songs is a quiet "Copy anyway" before the danger button.
 
