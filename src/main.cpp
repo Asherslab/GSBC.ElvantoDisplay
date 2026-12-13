@@ -20,6 +20,7 @@
 #include <HTTPUpdate.h>
 #include <esp_ota_ops.h>
 #include <mbedtls/sha256.h>
+#include <mbedtls/platform.h>
 #include <lgfx/utility/lgfx_qrcode.h>
 #if __has_include("secrets.h")
 #include "secrets.h"  // local builds only: the config for a screen that has none (see loadConfig)
@@ -178,11 +179,35 @@ static String currentToken() {
 // a WiFi switch's check) ran out.
 static SemaphoreHandle_t tlsGate;  // made in setup()
 
+// mbedTLS's memory. The Arduino core builds it to allocate from internal RAM only, and each connection's record
+// buffers are two 16 KB blocks. The events stream holds one connection open for hours; once internal RAM fragments
+// below a 16 KB block (screens reported 31-33 KB largest, ~10 KB lowest free), every new connection fails while
+// the stream carries on: "Server unreachable" until a power cycle (2026-12-13, two screens on site). So large
+// blocks go to PSRAM (8 MB, mostly free); small ones stay internal. Either falls back to the other.
+static void *tlsCalloc(size_t n, size_t size) {
+  size_t bytes = n * size;
+  if (size && bytes / size != n) return nullptr;
+  bool big = bytes >= 2048;
+  void *p = heap_caps_calloc(n, size, big ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  return p ? p : heap_caps_calloc(n, size, big ? MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT : MALLOC_CAP_SPIRAM);
+}
+static void tlsFree(void *p) { heap_caps_free(p); }
+
+// The safety net: WiFi up but no new connection to the server for CONN_DROP_MS drops the events stream (freeing
+// what it holds); still none at CONN_RESTART_MS restarts the screen, which comes back with its saved sheet.
+static const uint32_t CONN_DROP_MS = 3 * 60000UL, CONN_RESTART_MS = 10 * 60000UL;
+static volatile uint32_t connFailSinceMs = 0;  // 0: the last connection attempt worked
+static volatile bool dropStream = false;       // the events task closes its stream and reconnects
+static bool restartAllowed();                  // not in the developer menu or mid WiFi switch
+static void connWatch();                       // the safety net, called from loop()
+
 static bool connectServerNow(WiFiClientSecure &c);
 static bool connectServer(WiFiClientSecure &c) {
   xSemaphoreTake(tlsGate, portMAX_DELAY);
   bool ok = connectServerNow(c);
   xSemaphoreGive(tlsGate);
+  if (ok) connFailSinceMs = 0;
+  else if (!connFailSinceMs) connFailSinceMs = millis() | 1;
   if (!ok) Serial.printf("server: no connection (heap %u, largest %u)\n", ESP.getFreeHeap(), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   return ok;
 }
@@ -1718,6 +1743,7 @@ static void eventsTask(void *) {
         stateAt = millis();
       }
       if (millis() - heard > STALE_MS) { Serial.println("events: nothing heard, reconnecting"); break; }
+      if (dropStream) { dropStream = false; Serial.println("events: closing the stream to free memory for new connections"); break; }
       ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));  // a swipe wakes it at once
     }
     c.stop();
@@ -3050,11 +3076,14 @@ struct PStr {
   bool operator!=(const String &o) const { return !(o == p); }
 };
 
-struct ClTask { PStr id, title, hint, guide, by, reopened; bool before = true, needsCheck = false; time_t due = 0, at = 0; char st = 'o'; };
+struct ClTask { PStr id, title, hint, guide, by, reopened; bool before = true, needsCheck = false; time_t due = 0, at = 0; char st = 'o';
+                std::vector<ClTask> subs; };  // subs: its sub-tasks, tasks of their own (one level)
 struct ClStation { PStr name, who; uint8_t colour = C_ACCENT; std::vector<ClTask> tasks; };
 struct ClCheck { PStr id, title, station, by; };
 // "train N" on USB serial: N pretend trainees, asked about at once, whose answers stay on the screen (test-* ids).
 static int testTrainees = 0;
+// "task 1" on USB serial: a pretend task with sub-tasks, first on the checklist, ticked on the screen only (test-* ids).
+static bool testTask = false;
 
 // A trainee on the service, for "How did they go?": their person id, name, station, stage, and this screen's check-in.
 struct ClTrainee { PStr person, name, station, stage, verdict; };
@@ -3093,6 +3122,7 @@ static ClTask taskFromJson(JsonObject o) {
   t.due = o["due"] | 0L;
   t.at = o["at"] | 0L;  // when it was done (servers before 2026-12-09 don't send it)
   t.st = (o["st"] | "o")[0];
+  for (JsonObject x : o["sub"].as<JsonArray>()) t.subs.push_back(taskFromJson(x));  // servers before 2026-12-09 send none
   return t;
 }
 
@@ -3113,6 +3143,22 @@ static void parseChecklist() {
   int slot = 0;
   cl.colour = cl.overview ? C_DIM : stationColour(slot++, d["colour"] | "");
   for (JsonObject o : d["tasks"].as<JsonArray>()) cl.tasks.push_back(taskFromJson(o));
+  if (testTask) {
+    static const char *const titles[5] = {"Check the sermon graphic", "Check email for sermon notes, print them",
+                                          "Check for a notes background", "Enter the sermon notes", "Enter the scripture verses"};
+    static const char *const ids[5] = {"test-s0", "test-s1", "test-s2", "test-s3", "test-s4"};
+    ClTask t;
+    t.id = PStr("test-task");
+    t.title = PStr("Set up sermon slides");
+    for (int i = 0; i < 5; i++) {
+      ClTask sub;
+      sub.id = PStr(ids[i]);
+      sub.title = PStr(titles[i]);
+      if (i == 1) sub.hint = PStr("Outlook: from Pastor Hernan or Pastor Phil, if they're preaching. Print the PDF.");
+      t.subs.push_back(sub);
+    }
+    cl.tasks.insert(cl.tasks.begin(), t);
+  }
   for (JsonObject o : d["stations"].as<JsonArray>()) {
     ClStation st;
     st.name = PStr(o["name"].as<const char *>());
@@ -3155,12 +3201,30 @@ static void snapshotQueue() {
 // A task as this screen shows it: the server's state, unless it has been ticked or reopened here since.
 static bool clDone(const ClTask &t) {
   bool done = t.st != 'o';
-  for (auto &a : clShown)
-    if (a.task == t.id && a.service == cl.service) {
+  for (auto &a : clShown) {
+    if (a.service != cl.service) continue;
+    if (a.task == t.id) {
       if (a.kind == 't') done = a.done;
       else if (a.kind == 'r') done = false;
+      continue;
     }
+    // A sub-task ticked here: the task is done once they all are (as the server will make it); unticked, it's open.
+    for (auto &sub : t.subs)
+      if (a.task == sub.id && (a.kind == 't' || a.kind == 'r')) {
+        if (a.kind == 't' && a.done) {
+          bool all = true;
+          for (auto &x : t.subs) all = all && clDone(x);
+          if (all) done = true;
+        } else done = false;
+      }
+  }
   return done;
+}
+
+static int clSubsDone(const ClTask &t) {
+  int n = 0;
+  for (auto &x : t.subs) n += clDone(x);
+  return n;
 }
 
 // Whether a task to check has been checked or reopened here already.
@@ -3274,8 +3338,13 @@ static float savedClScroll = 0;  // the cards' scroll while a detail sheet is up
 // a progress bar.
 static const int CX = 12, CW = W - 24, CR = 14, CARD_GAP = 14;
 
-static void tickBox(LGFX_Sprite &s, int x, int y, bool done) {
-  if (done) {
+// waits: a task whose sub-tasks aren't all done, which they tick: a faint box with a dot, not one to tap.
+static void tickBox(LGFX_Sprite &s, int x, int y, bool done, bool waits = false) {
+  if (waits && !done) {
+    s.fillRoundRect(x, y, 40, 40, 8, C_FAINT);
+    s.fillRoundRect(x + 3, y + 3, 34, 34, 6, C_BG);
+    s.fillCircle(x + 20, y + 20, 4, C_FAINT);
+  } else if (done) {
     s.fillRoundRect(x, y, 40, 40, 8, C_OK);
     for (int k = -2; k <= 2; k++) {
       s.drawLine(x + 9, y + 21 + k, x + 17, y + 29 + k, C_BG);
@@ -3295,16 +3364,23 @@ static uint8_t dueColour(time_t due, bool done, time_t now) {
 // One task in a card: its box, title and a line of notes. Returns the row's height.
 static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uint8_t noteColor, bool rule, time_t now) {
   const auto *fTitle = &fonts::FreeSans12pt7b, *fSmall = &fonts::FreeSans9pt7b;
-  bool done = clDone(t), more = t.hint.length() || t.guide.length();
+  bool done = clDone(t), more = t.hint.length() || t.guide.length() || !t.subs.empty();
+  bool waits = !done && clSubsDone(t) < (int)t.subs.size();  // ticked by its sub-tasks: tapping the box opens them
   const int bx = CX + 16, tx = CX + 72, right = CX + CW - (more ? 44 : 16);
   auto lines = wrap(t.title, fTitle, right - tx);
   // A task without its own time shows the start once it's close (or past) and it isn't done.
   time_t due = dueBy(t);
   String when = t.due || (due && !done && now > due - CL_SOON_S) ? dueText(due) : String();
-  bool notes = when.length() || note.length();
+  // Sub-tasks: how many are done, before any other note.
+  String noteText = note;
+  if (!t.subs.empty() && !done) {
+    String subs = String(clSubsDone(t)) + " of " + String((int)t.subs.size()) + " sub-tasks";
+    noteText = noteText.length() ? subs + "  " + noteText : subs;
+  }
+  bool notes = when.length() || noteText.length();
   int h = max(66, 14 + (int)lines.size() * 30 + (notes ? 24 : 0) + 10);
   if (s) {
-    tickBox(*s, bx, y + (h - 40) / 2, done);
+    tickBox(*s, bx, y + (h - 40) / 2, done, waits);
     int ty = y + 15;
     s->setFont(fTitle);
     s->setTextColor(done ? C_FAINT : C_TEXT);
@@ -3317,10 +3393,10 @@ static int clRow(LGFX_Sprite *s, int y, const ClTask &t, const String &note, uin
       meas.setFont(fSmall);
       nx += meas.textWidth(when) + 14;
     }
-    if (note.length()) { s->setTextColor(noteColor); s->drawString(note, nx, ty + 2); }
+    if (noteText.length()) { s->setTextColor(noteText == note ? noteColor : C_DIM); s->drawString(noteText, nx, ty + 2); }
     if (more) s->fillTriangle(CX + CW - 30, y + h / 2 - 9, CX + CW - 30, y + h / 2 + 9, CX + CW - 20, y + h / 2, C_DIM);
     if (rule) s->drawFastHLine(tx, y + h - 1, CX + CW - 16 - tx, C_RULE);
-    clHits.push_back({0, y, tx - 4, y + h, CH_TICK, t.id, done});
+    clHits.push_back({0, y, tx - 4, y + h, waits ? CH_DETAIL : CH_TICK, t.id, done});
     clHits.push_back({tx - 4, y, W, y + h, CH_DETAIL, t.id, done});  // every task has a sheet; the arrow means more to read
   }
   return h;
@@ -3564,12 +3640,21 @@ static int checklistLayout(LGFX_Sprite *s, time_t now) {
 }
 
 // A task by id, and the station it's from on the Director's screen (null: this screen's own).
-static const ClTask *findTask(const String &id, const ClStation **from = nullptr) {
+// A sub-task is found too; parent says whose it is (null: a task).
+static const ClTask *findTask(const String &id, const ClStation **from = nullptr, const ClTask **parent = nullptr) {
   if (from) *from = nullptr;
-  for (auto &t : cl.tasks) if (t.id == id) return &t;
+  if (parent) *parent = nullptr;
+  auto in = [&](const std::vector<ClTask> &tasks) -> const ClTask * {
+    for (auto &t : tasks) {
+      if (t.id == id) return &t;
+      for (auto &x : t.subs)
+        if (x.id == id) { if (parent) *parent = &t; return &x; }
+    }
+    return nullptr;
+  };
+  if (const ClTask *t = in(cl.tasks)) return t;
   for (auto &st : cl.stations)
-    for (auto &t : st.tasks)
-      if (t.id == id) { if (from) *from = &st; return &t; }
+    if (const ClTask *t = in(st.tasks)) { if (from) *from = &st; return t; }
   return nullptr;
 }
 
@@ -3577,7 +3662,8 @@ static const ClTask *findTask(const String &id, const ClStation **from = nullptr
 static int detailLayout(LGFX_Sprite *s, time_t now) {
   clHits.clear();
   const ClStation *from;
-  const ClTask *t = findTask(clDetail, &from);
+  const ClTask *parentTask;
+  const ClTask *t = findTask(clDetail, &from, &parentTask);
   if (!t) return 0;
   bool done = clDone(*t);
   int y = 20;
@@ -3589,6 +3675,13 @@ static int detailLayout(LGFX_Sprite *s, time_t now) {
       s->drawString(from->name, 36, y + 2);
     }
     y += 32;
+  }
+  if (parentTask) {  // a sub-task: whose
+    for (auto &l : wrap("Part of: " + String(parentTask->title), &fonts::FreeSans9pt7b, W - 40)) {
+      if (s) { s->setFont(&fonts::FreeSans9pt7b); s->setTextColor(C_DIM); s->drawString(l, 20, y); }
+      y += 24;
+    }
+    y += 6;
   }
   for (auto &l : wrap(t->title, &fonts::FreeSansBold18pt7b, W - 40)) {
     if (s) { s->setFont(&fonts::FreeSansBold18pt7b); s->setTextColor(C_TEXT); s->drawString(l, 20, y); }
@@ -3620,6 +3713,13 @@ static int detailLayout(LGFX_Sprite *s, time_t now) {
     y += 10;
   }
   y += 10;
+  // Its sub-tasks, as on the list: a box to tick each, and its own sheet.
+  for (size_t i = 0; i < t->subs.size(); i++) {
+    uint8_t c;
+    String note = taskNote(t->subs[i], clDone(t->subs[i]), c);
+    y += clRow(s, y, t->subs[i], note, c, i + 1 < t->subs.size(), now);
+  }
+  if (!t->subs.empty()) y += 20;
   if (t->hint.length())
     for (auto &l : wrap(t->hint, &fonts::FreeSans12pt7b, W - 40)) {
       if (s) { s->setFont(&fonts::FreeSans12pt7b); s->setTextColor(C_TEXT); s->drawString(l, 20, y); }
@@ -3650,12 +3750,14 @@ static int detailLayout(LGFX_Sprite *s, time_t now) {
     }
   }
   Btn back{20, y + 24, 210, 62}, tick{250, y + 24, 210, 62};
+  bool waits = !done && clSubsDone(*t) < (int)t->subs.size();  // done by ticking its sub-tasks, above
   if (s) {
     button(*s, back, "Back", C_HEADING, C_TEXT, &fonts::FreeSansBold12pt7b);
-    button(*s, tick, done ? "Not done" : "Done", done ? C_HEADING : C_OK, done ? C_TEXT : C_BG, &fonts::FreeSansBold12pt7b);
+    if (waits) button(*s, tick, "Tick sub-tasks", C_RULE, C_DIM, &fonts::FreeSansBold9pt7b);
+    else button(*s, tick, done ? "Not done" : "Done", done ? C_HEADING : C_OK, done ? C_TEXT : C_BG, &fonts::FreeSansBold12pt7b);
     s->setTextDatum(textdatum_t::top_left);
     clHits.push_back({back.x, back.y, back.x + back.w, back.y + back.h, CH_BACK, "", false});
-    clHits.push_back({tick.x, tick.y, tick.x + tick.w, tick.y + tick.h, CH_TICK, t->id, done});
+    if (!waits) clHits.push_back({tick.x, tick.y, tick.x + tick.w, tick.y + tick.h, CH_TICK, t->id, done});
   }
   return back.y + back.h + 24;
 }
@@ -3748,11 +3850,37 @@ static void checklistTap(int x, int cy) {
   for (auto &hit : clHits) {
     if (x < hit.x0 || x >= hit.x1 || cy < hit.y0 || cy >= hit.y1) continue;
     switch (hit.kind) {
-      case CH_BACK: clDetail = ""; scrollY = savedClScroll; break;
-      case CH_DETAIL: clDetail = hit.task; savedClScroll = scrollY; scrollY = 0; break;
+      case CH_BACK: {
+        const ClTask *parent = nullptr;
+        findTask(clDetail, nullptr, &parent);
+        if (parent) { clDetail = parent->id; scrollY = 0; }  // a sub-task's sheet: back to its task's
+        else { clDetail = ""; scrollY = savedClScroll; }
+        break;
+      }
+      case CH_DETAIL:
+        if (!clDetail.length()) savedClScroll = scrollY;  // from the list, not from a task's sheet to a sub-task's
+        clDetail = hit.task;
+        scrollY = 0;
+        break;
       case CH_TICK:
-        clQueueAction('t', hit.task, !hit.done);
-        if (clDetail.length() && !hit.done) { clDetail = ""; scrollY = savedClScroll; }  // done with it
+        if (hit.task.startsWith("test-")) {  // "task 1": pretend, ticked here only (the task with its last sub-task)
+          for (auto &t : cl.tasks) {
+            if (hit.task == t.id.p) t.st = hit.done ? 'o' : 'd';
+            bool mine = false, all = !t.subs.empty();
+            for (auto &x : t.subs) {
+              if (hit.task == x.id.p) { x.st = hit.done ? 'o' : 'd'; mine = true; }
+              all = all && x.st != 'o';
+            }
+            if (mine) t.st = all ? 'd' : (hit.done ? 'o' : t.st);
+          }
+        } else clQueueAction('t', hit.task, !hit.done);
+        // Done from its own sheet: back to the list (or its task's sheet). A sub-task ticked on its task's sheet stays.
+        if (clDetail.length() && !hit.done && hit.task == clDetail) {
+          const ClTask *parent = nullptr;
+          findTask(clDetail, nullptr, &parent);
+          if (parent) { clDetail = parent->id; scrollY = 0; }
+          else { clDetail = ""; scrollY = savedClScroll; }
+        }
         break;
       case CH_CHECK: clQueueAction('c', hit.task, true); break;
       case CH_VERDICT:
@@ -3783,6 +3911,7 @@ void setup() {
   Serial.begin(115200);
   lock = xSemaphoreCreateMutex();
   tlsGate = xSemaphoreCreateMutex();
+  mbedtls_platform_set_calloc_free(tlsCalloc, tlsFree);  // before any TLS: see tlsCalloc
   Serial.printf("PSRAM %u free %u, heap free %u\n", ESP.getPsramSize(), ESP.getFreePsram(), ESP.getFreeHeap());
 
   buildLut();
@@ -3929,6 +4058,27 @@ static bool scanning = false;
 static String netSsid, netPass;  // the network being picked, and its password as typed
 static bool kbShift = false, kbSym = false;
 static bool switching = false, switchJoined = false, switchSawDown = false;
+static bool restartAllowed() { return !devMode && !switching; }
+
+// WiFi is up but nothing new reaches the server (see tlsCalloc): free the stream's memory, then restart. In loop(),
+// which always runs: the fetch task can sleep for 15 minutes while the stream is up.
+static void connWatch() {
+  uint32_t since = connFailSinceMs;
+  if (!since || WiFi.status() != WL_CONNECTED) return;
+  static uint32_t droppedFor = 0;
+  uint32_t failing = millis() - since;
+  if (failing > CONN_DROP_MS && droppedFor != since) {
+    droppedFor = since;
+    dropStream = true;
+    Serial.printf("server: no new connection for %u s, dropping the stream (heap %u, largest %u)\n", failing / 1000,
+                  ESP.getFreeHeap(), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+  }
+  if (failing > CONN_RESTART_MS && restartAllowed()) {
+    Serial.printf("server: no new connection for %u s, restarting\n", failing / 1000);
+    Serial.flush();
+    esp_restart();
+  }
+}
 static uint32_t switchStart = 0;
 static const uint32_t SWITCH_MS = 30000;
 static String prevSsid, prevPass;
@@ -4533,7 +4683,8 @@ static void devPoll() {
 
 // Test gestures over USB serial: "tap X Y" or "drag X1 Y1 X2 Y2 MS" (portrait pixels; MS how long the finger moves),
 // "pattern MS": the whole panel white for MS, for tools/screen to find the screen in its camera's picture; and
-// "train N": N pretend trainees on the checklist, to see "How did they go?" (their answers never leave the screen).
+// "train N": N pretend trainees on the checklist, to see "How did they go?" (their answers never leave the screen);
+// "task 1": a pretend task with sub-tasks, first on its checklist ("task 0" takes it off; its ticks stay on the screen).
 // Only from the USB port: the screen reads nothing else from serial, and the network never reaches this.
 static void pollSerial() {
   static String line;
@@ -4552,13 +4703,19 @@ static void pollSerial() {
     } else if (sscanf(line.c_str(), "pattern %d", &ms) == 1) {
       whiteStart = millis(); whiteMs = constrain(ms, 100, 10000); testWhite = true;
       Serial.printf("test: pattern for %d ms\n", (int)whiteMs);
+    } else if (sscanf(line.c_str(), "task %d", &a) == 1) {
+      testTask = a != 0;
+      xSemaphoreTake(lock, portMAX_DELAY);
+      clChanged = true;
+      xSemaphoreGive(lock);
+      Serial.printf("test: pretend task %s\n", testTask ? "on" : "off");
     } else if (sscanf(line.c_str(), "train %d", &a) == 1) {
       testTrainees = constrain(a, 0, 6);
       xSemaphoreTake(lock, portMAX_DELAY);
       clChanged = true;
       xSemaphoreGive(lock);
       Serial.printf("test: %d pretend trainees\n", testTrainees);
-    } else if (line.length()) Serial.printf("test: unknown \"%s\" (tap X Y, drag X1 Y1 X2 Y2 MS, pattern MS, train N)\n", line.c_str());
+    } else if (line.length()) Serial.printf("test: unknown \"%s\" (tap X Y, drag X1 Y1 X2 Y2 MS, pattern MS, train N, task 0|1)\n", line.c_str());
     line = "";
   }
 }
@@ -4770,5 +4927,6 @@ void loop() {
     statMs = ms;
   }
 
+  connWatch();
   delay(5);  // touch reports arrive every ~10 ms
 }
