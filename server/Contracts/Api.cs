@@ -9,7 +9,9 @@ public sealed record Problem(string Message);
 // --- Accounts ---------------------------------------------------------------------------------------------------------
 
 /// <summary>Who this browser is signed in as. <c>Permissions</c> are names from <see cref="Contracts.Permissions"/>.</summary>
-public sealed record Me(bool SignedIn, Guid? Id, string? Name, IReadOnlyList<string> Permissions)
+/// <c>Admin</c>: holds the built-in Admin role, so may view as another role. <c>ViewingAs</c>: the role being viewed as, whose
+/// permissions are then the only ones in <c>Permissions</c> (the server enforces them too).
+public sealed record Me(bool SignedIn, Guid? Id, string? Name, IReadOnlyList<string> Permissions, bool Admin = false, string? ViewingAs = null)
 {
     public static readonly Me SignedOut = new(false, null, null, []);
     public bool Can(string permission) => Permissions.Contains(permission);

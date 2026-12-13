@@ -93,6 +93,67 @@ public sealed class RoleTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.NotNull(invite.Token);
     }
 
+    [Fact]
+    public async Task An_admin_views_as_a_role_and_stops()
+    {
+        HttpClient admin = await desk.SignedInAsync();
+        Guid adminId = (await (await admin.GetAsync("/api/account/me")).JsonAsync<Me>()).Id!.Value;
+        using (IServiceScope scope = desk.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DeskDbContext>();
+            db.PersonRoles.Add(new PersonRole { PersonId = adminId, RoleId = Role.AdminId });
+            await db.SaveChangesAsync();
+        }
+        admin = await SignInAsync(adminId);
+        Me me = await (await admin.GetAsync("/api/account/me")).JsonAsync<Me>();
+        Assert.True(me.Admin);
+        Assert.Null(me.ViewingAs);
+        RoleView role = await (await Post(admin, "/api/people/roles/save", new RoleRequest(null, Unique("Readers"), [Permissions.SongsRead]))).JsonAsync<RoleView>();
+
+        (await Post(admin, "/api/account/view-as", new RoleIdRequest(role.Id))).EnsureSuccessStatusCode();
+        me = await (await admin.GetAsync("/api/account/me")).JsonAsync<Me>();
+        Assert.Equal(role.Name, me.ViewingAs);
+        Assert.Equal([Permissions.SongsRead], me.Permissions);
+        Assert.True(me.Admin);   // still allowed to stop, and to switch to another role
+        Assert.Equal(HttpStatusCode.OK, (await admin.GetAsync("/api/songs")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await admin.GetAsync("/api/people")).StatusCode);   // the server holds to it, not only the page
+        Assert.Equal(HttpStatusCode.Forbidden, (await admin.GetAsync("/api/songs/settings")).StatusCode);
+
+        (await Post(admin, "/api/account/view-as/stop", new { })).EnsureSuccessStatusCode();
+        me = await (await admin.GetAsync("/api/account/me")).JsonAsync<Me>();
+        Assert.Null(me.ViewingAs);
+        Assert.Equal(HttpStatusCode.OK, (await admin.GetAsync("/api/people")).StatusCode);
+
+        // The same hand-set cookie the next test forges does reach the server: for an admin it takes effect.
+        var forged = new HttpRequestMessage(HttpMethod.Get, "/api/account/me");
+        forged.Headers.Add("Cookie", $"desk.view-as={role.Id}");
+        Assert.Equal(role.Name, (await (await admin.SendAsync(forged)).JsonAsync<Me>()).ViewingAs);
+
+        // Viewing as Admin isn't a thing; a role that's gone is not found.
+        Assert.Equal(HttpStatusCode.BadRequest, (await Post(admin, "/api/account/view-as", new RoleIdRequest(Role.AdminId))).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await Post(admin, "/api/account/view-as", new RoleIdRequest(Guid.NewGuid()))).StatusCode);
+    }
+
+    [Fact]
+    public async Task Only_an_admin_can_view_as_and_a_made_up_cookie_does_nothing()
+    {
+        // A people manager who isn't an admin is refused.
+        HttpClient manager = await desk.SignedInAsync(Permissions.People);
+        RoleView role = await (await Post(manager, "/api/people/roles/save", new RoleRequest(null, Unique("Wide"), [Permissions.People, Permissions.Fleet]))).JsonAsync<RoleView>();
+        Assert.Equal(HttpStatusCode.Forbidden, (await Post(manager, "/api/account/view-as", new RoleIdRequest(role.Id))).StatusCode);
+
+        // Someone with almost nothing who writes the cookie themselves gets nothing more.
+        HttpClient reader = await desk.SignedInAsync(Permissions.SongsRead);
+        var request = new HttpRequestMessage(HttpMethod.Get, "/api/fleet");
+        request.Headers.Add("Cookie", $"desk.view-as={role.Id}");
+        Assert.Equal(HttpStatusCode.Forbidden, (await reader.SendAsync(request)).StatusCode);
+        var meRequest = new HttpRequestMessage(HttpMethod.Get, "/api/account/me");
+        meRequest.Headers.Add("Cookie", $"desk.view-as={role.Id}");
+        Me me = await (await reader.SendAsync(meRequest)).JsonAsync<Me>();
+        Assert.Null(me.ViewingAs);
+        Assert.Equal([Permissions.SongsRead], me.Permissions);
+    }
+
     static Task<HttpResponseMessage> Post(HttpClient client, string path, object body)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(body) };

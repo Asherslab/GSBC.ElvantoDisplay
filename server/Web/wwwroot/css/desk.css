@@ -767,6 +767,15 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
 .library-row.dim .title, .grant-row.dim .title { font-weight: 500; }
 .grant-row { grid-template-columns: 18px minmax(0, 1fr); }
 
+/* Viewing as a role: an amber line above everything, on every page, with the way back. */
+.viewing-as {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+  padding: 10px var(--pad); background: var(--raised); border-bottom: 2px solid var(--amber); color: var(--bone);
+}
+.viewing-as span { flex: 1 1 16rem; }
+.viewing-as b { color: var(--amber); font-weight: 800; }
+.role-row .actions { flex-wrap: wrap; justify-content: flex-end; }
+
 /* Roles on the people page: what each grants, in words, wrapping rather than cut off. */
 .role-row { grid-template-columns: minmax(0, 1fr) auto; }
 .role-row .grants { color: var(--muted); font-size: var(--t-small); white-space: normal; margin-top: 2px; }

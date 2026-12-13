@@ -9,6 +9,14 @@
 
 @if (Session.Me.SignedIn)
 {
+    @if (Session.Me.ViewingAs is { } role)
+    {
+        @* On every page, so the way back is never on a page the role can't open. *@
+        <div class="viewing-as" role="status">
+            <span>Viewing as <b>@role</b>: you see, and can do, only what this role allows.</span>
+            <button class="btn" @onclick="Session.StopViewingAsync">Stop viewing</button>
+        </div>
+    }
     <nav class="nav" aria-label="Desk">
         <a class="brand" href="">Desk</a>
         <div class="links">

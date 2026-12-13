@@ -60,6 +60,8 @@ public static class Accounts
             .AddEntityFrameworkStores<DeskDbContext>()
             .AddSignInManager()
             .AddClaimsPrincipalFactory<PersonClaims>();
+        builder.Services.AddHttpContextAccessor();
+        builder.Services.AddTransient<Microsoft.AspNetCore.Authentication.IClaimsTransformation, ViewAs>();
 
         builder.Services.ConfigureApplicationCookie(o =>
         {
@@ -262,9 +264,29 @@ public static class Accounts
             return Results.Ok();
         });
 
-        me.MapPost("/sign-out", async (SignInManager<Person> signIn) =>
+        me.MapPost("/sign-out", async (HttpContext http, SignInManager<Person> signIn) =>
         {
             await signIn.SignOutAsync();
+            http.Response.Cookies.Delete(ViewAs.Cookie, ViewAs.Options(http));
+            return Results.Ok();
+        });
+
+        // View as a role: an admin sees (and may do) only what that role allows, until they stop. See ViewAs.
+        me.MapPost("/view-as", async (RoleIdRequest request, HttpContext http, DeskDbContext db) =>
+        {
+            if (!http.User.HasClaim(PersonClaims.Admin, "true"))
+                return Results.Json(new Problem("Only an admin can view as a role."), statusCode: StatusCodes.Status403Forbidden);
+            if (request.RoleId == Role.AdminId)
+                return Results.Json(new Problem("You're already an admin."), statusCode: StatusCodes.Status400BadRequest);
+            if (!await db.DeskRoles.AnyAsync(r => r.Id == request.RoleId))
+                return Results.NotFound();
+            http.Response.Cookies.Append(ViewAs.Cookie, request.RoleId.ToString(), ViewAs.Options(http));
+            return Results.Ok();
+        });
+
+        me.MapPost("/view-as/stop", (HttpContext http) =>
+        {
+            http.Response.Cookies.Delete(ViewAs.Cookie, ViewAs.Options(http));
             return Results.Ok();
         });
 
@@ -439,7 +461,8 @@ public static class Accounts
     public static Me MeOf(ClaimsPrincipal user) =>
         user.Identity is { IsAuthenticated: true, AuthenticationType: not Devices.DeviceAuthentication.SchemeName }
         && PersonId(user) is var id && id != Guid.Empty
-            ? new Me(true, id, user.FindFirstValue(PersonClaims.DisplayName), [.. user.FindAll(Permissions.ClaimType).Select(c => c.Value).Distinct()])
+            ? new Me(true, id, user.FindFirstValue(PersonClaims.DisplayName), [.. user.FindAll(Permissions.ClaimType).Select(c => c.Value).Distinct()],
+                user.HasClaim(PersonClaims.Admin, "true"), user.FindFirstValue(ViewAs.Claim))
             : Me.SignedOut;
 }
 
@@ -449,14 +472,54 @@ public sealed class PersonClaims(UserManager<Person> users, IOptions<IdentityOpt
 {
     public const string DisplayName = "desk:name";
 
+    /// <summary>Present ("true") when the person holds the built-in Admin role, whatever role they're viewing as.</summary>
+    public const string Admin = "desk:admin";
+
     protected override async Task<ClaimsIdentity> GenerateClaimsAsync(Person user)
     {
         ClaimsIdentity identity = await base.GenerateClaimsAsync(user);
         identity.AddClaim(new Claim(DisplayName, user.DisplayName));
         List<List<string>> granted = await db.PersonRoles.Where(pr => pr.PersonId == user.Id).Select(pr => pr.Role.Permissions).ToListAsync();
+        if (await db.PersonRoles.AnyAsync(pr => pr.PersonId == user.Id && pr.RoleId == Role.AdminId))
+            identity.AddClaim(new Claim(Admin, "true"));
         foreach (string permission in granted.SelectMany(p => p).Distinct())
             identity.AddClaim(new Claim(Permissions.ClaimType, permission));
         return identity;
+    }
+}
+
+/// <summary>
+/// View as a role. While an admin's browser holds the <see cref="Cookie"/> (a role id, set by <c>POST /api/account/view-as</c>),
+/// each request's permissions are that role's alone, so every page and API answers as it would for someone holding only that
+/// role. The cookie is honoured only for a signed-in person (by cookie, not a screen or an app's token) whose own claims say
+/// they hold Admin; for anyone else it does nothing, so a hand-made one gains nothing. It's a browser-session cookie: closing
+/// the browser, signing out or Stop ends it. The person is still themselves: anything they do is done as them.
+/// </summary>
+public sealed class ViewAs(IHttpContextAccessor http, DeskDbContext db) : Microsoft.AspNetCore.Authentication.IClaimsTransformation
+{
+    public const string Cookie = "desk.view-as";
+    public const string Claim = "desk:viewing-as";
+
+    public static CookieOptions Options(HttpContext http) =>
+        new() { HttpOnly = true, Secure = true, SameSite = SameSiteMode.Strict, Path = "/", IsEssential = true };
+
+    public async Task<ClaimsPrincipal> TransformAsync(ClaimsPrincipal principal)
+    {
+        if (principal.Identity is not ClaimsIdentity { IsAuthenticated: true, AuthenticationType: var type } identity
+            || type != IdentityConstants.ApplicationScheme
+            || !principal.HasClaim(PersonClaims.Admin, "true")
+            || principal.HasClaim(c => c.Type == Claim)   // already narrowed on this request
+            || http.HttpContext?.Request.Cookies[Cookie] is not { } value
+            || !Guid.TryParse(value, out Guid roleId) || roleId == Role.AdminId
+            || await db.DeskRoles.AsNoTracking().FirstOrDefaultAsync(r => r.Id == roleId) is not { } role)
+            return principal;
+        ClaimsIdentity narrowed = identity.Clone();
+        foreach (System.Security.Claims.Claim c in narrowed.FindAll(Permissions.ClaimType).ToList())
+            narrowed.RemoveClaim(c);
+        foreach (string permission in role.Permissions)
+            narrowed.AddClaim(new System.Security.Claims.Claim(Permissions.ClaimType, permission));
+        narrowed.AddClaim(new System.Security.Claims.Claim(Claim, role.Name));
+        return new ClaimsPrincipal(narrowed);
     }
 }
 

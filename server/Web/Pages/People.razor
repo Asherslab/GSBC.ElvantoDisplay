@@ -19,7 +19,7 @@
         {
             <p class="problem" role="alert">@_problem</p>
         }
-        @if (_view is null)
+        @if (_view is null && _problem is null)
         {
             <div class="skeleton"></div><div class="skeleton"></div>
         }
@@ -97,6 +97,10 @@
                                 <div class="grants">@(r.BuiltIn ? "Everything" : Grants(r))</div>
                             </div>
                             <div class="actions">
+                                @if (!r.BuiltIn && Session.Me.Admin)
+                                {
+                                    <button class="btn quiet" @onclick="() => ViewAsAsync(r)" disabled="@_busy" title="See the desk as someone holding only @r.Name">View as</button>
+                                }
                                 @if (!r.BuiltIn)
                                 {
                                     <button class="btn quiet" @onclick="() => Edit(r)" disabled="@(_editing is not null)">Change</button>
@@ -116,7 +120,7 @@
                     <button class="btn" @onclick="() => Edit(null)">New role</button>
                 </div>
             }
-            <p class="edit-note gap-top">Give a role to someone with its button beside their name. A change to a role reaches the people holding it within a minute.</p>
+            <p class="edit-note gap-top">Give a role to someone with its button beside their name. A change to a role reaches the people holding it within a minute.@(Session.Me.Admin ? " View as shows the desk as someone holding only that role, until you stop." : "")</p>
         }
     </section>
 
@@ -280,6 +284,14 @@
         }
         CloseRole();
         await LoadAsync();
+    }
+
+    async Task ViewAsAsync(RoleView role)
+    {
+        _busy = true;
+        string? problem = await Session.ViewAsAsync(role.Id);
+        _busy = false;
+        if (problem is not null) Snackbar.Add(problem, Severity.Error);
     }
 
     async Task RemoveRoleAsync(RoleView role)

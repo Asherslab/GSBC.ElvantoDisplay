@@ -101,6 +101,21 @@ public sealed class Session(Api api, IJSRuntime js, NavigationManager nav)
         return (saved.Ok, saved.Problem);
     }
 
+    /// <summary>See only what a role allows, until <see cref="StopViewingAsync"/>. Reloads the app so every page starts again as the role.</summary>
+    public async Task<string?> ViewAsAsync(Guid roleId)
+    {
+        Result<bool> r = await api.PostAsync("api/account/view-as", new RoleIdRequest(roleId));
+        if (r.Ok)
+            nav.NavigateTo("", forceLoad: true);
+        return r.Problem;
+    }
+
+    public async Task StopViewingAsync()
+    {
+        await api.PostAsync("api/account/view-as/stop", new { });
+        nav.NavigateTo("people", forceLoad: true);
+    }
+
     public async Task SignOutAsync()
     {
         await api.PostAsync("api/account/sign-out", new { });
