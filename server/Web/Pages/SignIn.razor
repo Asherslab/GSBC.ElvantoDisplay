@@ -3,14 +3,14 @@
 @inject Session Session
 @inject NavigationManager Nav
 
-<PageTitle>Sign in · Desk</PageTitle>
+<PageTitle>Sign in · Production Ministry</PageTitle>
 
 <div class="card">
-    <span class="mark">Desk</span>
+    <span class="mark">Production Ministry</span>
     <h1>Sign in</h1>
     @if (_supported == false)
     {
-        <p class="problem" role="alert">This browser can't use passkeys. Open Desk in Safari, Chrome, Edge or Firefox.</p>
+        <p class="problem" role="alert">This browser can't use passkeys. Open Production Ministry in Safari, Chrome, Edge or Firefox.</p>
     }
     else
     {
@@ -22,7 +22,7 @@
         <button class="btn primary big" @onclick="SignInAsync" disabled="@(_busy || _supported != true)" aria-busy="@(_busy ? "true" : "false")">
             Sign in with a passkey
         </button>
-        <p class="muted">No passkey for Desk yet? Ask an admin for an invitation link.</p>
+        <p class="muted">No passkey for Production Ministry yet? Ask an admin for an invitation link.</p>
     }
 </div>
 

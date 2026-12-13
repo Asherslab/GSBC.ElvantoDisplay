@@ -4,11 +4,11 @@
 @inject Api Api
 @inject NavigationManager Nav
 
-<PageTitle>Approve a screen · Desk</PageTitle>
+<PageTitle>Approve a screen · Production Ministry</PageTitle>
 
 @* Opened from the QR code a new screen shows, usually on a phone at the desk: one decision, filling the screen. *@
 <div class="card">
-    <span class="mark">Desk</span>
+    <span class="mark">Production Ministry</span>
 
     @if (!_ready)
     {
@@ -18,7 +18,7 @@
     {
         <h1>You can't approve screens</h1>
         <p class="lede">Approving a screen needs the fleet permission. Ask an admin to approve it, or to give you that permission.</p>
-        <a class="btn" href="">Go to Desk</a>
+        <a class="btn" href="">Go to Production Ministry</a>
     }
     else if (_approved is not null)
     {

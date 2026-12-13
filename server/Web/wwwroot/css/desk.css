@@ -78,7 +78,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   background: var(--raised);
   border-bottom: 1px solid var(--rule);
 }
-.nav .brand { display: flex; align-items: center; font-weight: 800; font-size: var(--t-big); letter-spacing: -0.01em; margin-right: 12px; text-decoration: none; }
+.nav .brand { display: flex; align-items: center; gap: 0.3em; font-weight: 800; font-size: var(--t-big); letter-spacing: -0.01em; margin-right: 12px; text-decoration: none; }
 .nav .links { display: flex; gap: 28px; overflow-x: auto; scrollbar-width: none; }
 .nav .links a {
   display: flex; align-items: center; color: var(--muted); text-decoration: none; font-weight: 500;
@@ -249,7 +249,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
 .solo { min-height: 100dvh; display: grid; place-items: center; padding: 32px 20px; }
 .solo .card { width: min(100%, 440px); display: grid; gap: 24px; }
-.solo .mark { font-weight: 800; font-size: var(--t-big); letter-spacing: -0.01em; }
+.solo .mark { font-weight: 800; font-size: var(--t-big); letter-spacing: -0.01em; width: auto; height: auto; text-align: center; }
 .solo h1 { font-size: var(--t-h1); font-weight: 800; letter-spacing: -0.015em; line-height: 1.15; text-wrap: balance; }
 .code { font-size: var(--t-code); font-weight: 800; letter-spacing: 0.08em; line-height: 1; }
 .facts { display: grid; grid-template-columns: auto 1fr; column-gap: 20px; row-gap: 8px; border-top: 1px solid var(--rule); padding-top: 16px; }
@@ -452,6 +452,7 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
 @media (max-width: 700px) {
   .nav { height: auto; flex-wrap: wrap; row-gap: 0; padding-top: 6px; }
   .nav .brand { min-height: 40px; }
+  .nav .brand-more { display: none; }   /* "Production" alone beside Apps and Sign out on a phone */
   .nav .who { min-height: 40px; gap: 4px; }
   .nav .links { order: 3; flex-basis: 100%; flex-wrap: wrap; gap: 0 20px; overflow: visible; }
   .nav .links a { min-height: 44px; }

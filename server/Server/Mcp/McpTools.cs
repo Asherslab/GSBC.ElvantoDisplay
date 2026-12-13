@@ -21,7 +21,7 @@ public static class McpEndpoint
     {
         builder.AddOAuth();
         builder.Services.AddHttpContextAccessor();
-        builder.Services.AddMcpServer(o => o.ServerInfo = new() { Name = "Desk", Version = "1.0" })
+        builder.Services.AddMcpServer(o => o.ServerInfo = new() { Name = "Production Ministry", Version = "1.0" })
             .WithHttpTransport(o => o.Stateless = true)
             .WithTools<FleetTools>()
             .WithTools<ChecklistTools>()
