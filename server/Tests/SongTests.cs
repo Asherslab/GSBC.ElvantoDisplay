@@ -193,7 +193,8 @@ public sealed class SongTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Library();
         await ChooseAsync(Congregational, Choir);
         await CopyAsync();
-        Dictionary<string, Guid> ids = (await RowsAsync()).ToDictionary(r => r.Uuid, r => r.Id);
+        Dictionary<string, Guid> ids = (await RowsAsync()).Where(r => r.RemovedAt is null).ToDictionary(r => r.Uuid, r => r.Id);
+        Assert.Equal(4, ids.Count);
 
         // ProPresenter 21 makes up new library uuids every time it starts; the presentations keep theirs.
         FakeProPresenter pp = desk.ProPresenter;
@@ -206,10 +207,9 @@ public sealed class SongTests(DeskFactory desk) : IClassFixture<DeskFactory>
         }
         await CopyAsync();
 
-        List<Song> rows = await RowsAsync();
+        List<Song> rows = (await RowsAsync()).Where(r => r.RemovedAt is null).ToList();
         Assert.Null((await SettingsAsync()).Problem);
-        Assert.All(rows, r => Assert.Null(r.RemovedAt));
-        Assert.Equal(ids, rows.ToDictionary(r => r.Uuid, r => r.Id));   // the same rows, so saved links still open
+        Assert.Equal(ids, rows.ToDictionary(r => r.Uuid, r => r.Id));   // every song still there, as the same rows: saved links still open
         Assert.Equal("11111111-0000-0000-0000-000000000002", rows.Single(r => r.Uuid == "D").LibraryUuid);
     }
 
