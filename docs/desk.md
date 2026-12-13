@@ -100,6 +100,12 @@ impeccable skill from the first screen.
   role's permissions renews its holders' security stamps, so their sessions pick it up within a minute; a role is
   removed only once nobody holds it and no unused invitation gives it. Since a people manager can make any role
   and give it to anyone, themselves included, `people.manage` is as good as Admin: grant it like Admin.
+- **View as** (admins only, from a role on the People page) shows the desk as someone holding only that role. A
+  browser-session cookie (`desk.view-as`, the role id) narrows each request's permissions on the server
+  (`ViewAs`, a claims transformation), so pages and APIs answer exactly as they would for that role. It is honoured
+  only for a cookie-signed-in person whose own claims carry `desk:admin`, so a hand-made cookie gains nothing. An
+  amber line on every page says so and has Stop; signing out or closing the browser ends it too. The admin is
+  still themselves: anything done meanwhile is done as them, within the role's permissions.
 
 ## Roster planner
 
