@@ -4,12 +4,12 @@
 @inject Api Api
 @inject NavigationManager Nav
 
-<PageTitle>Connect an app · Desk</PageTitle>
+<PageTitle>Connect an app · Production Ministry</PageTitle>
 
 @* Opened by an app signing in to the MCP endpoint (Claude Code, say), through /oauth/authorize, which sealed its request
    into the address. One decision; without a request, the apps already connected as you. *@
 <div class="card">
-    <span class="mark">Desk</span>
+    <span class="mark">Production Ministry</span>
 
     @if (!_ready)
     {
@@ -23,7 +23,7 @@
     else if (_view is not null)
     {
         <h1>Connect @_view.ClientName?</h1>
-        <p class="lede">It will act as you, @Session.Me.Name: whatever your roles allow on Desk@(Session.Can(Permissions.Fleet) ? ", including restarting and updating screens" : ""). It stays connected until you disconnect it here.</p>
+        <p class="lede">It will act as you, @Session.Me.Name: whatever your roles allow on Production Ministry@(Session.Can(Permissions.Fleet) ? ", including restarting and updating screens" : ""). It stays connected until you disconnect it here.</p>
         <dl class="facts">
             <dt>App</dt><dd>@_view.ClientName (its own name for itself)</dd>
             <dt>Returns to</dt><dd>@_view.ReturnsTo@(_view.OnThisComputer ? " (this computer)" : "")</dd>
@@ -54,7 +54,7 @@
         }
         else
         {
-            <p class="lede">These act as you on Desk. Disconnecting one stops it at once.</p>
+            <p class="lede">These act as you on Production Ministry. Disconnecting one stops it at once.</p>
             <dl class="facts">
                 @foreach (ConnectionView c in _connections)
                 {
@@ -66,7 +66,7 @@
                 }
             </dl>
         }
-        <a class="btn" href="">Go to Desk</a>
+        <a class="btn" href="">Go to Production Ministry</a>
     }
 </div>
 

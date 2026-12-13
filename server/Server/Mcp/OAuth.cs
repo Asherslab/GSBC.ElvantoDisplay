@@ -67,7 +67,7 @@ public static class OAuth
             ["resource"] = Resource(desk),
             ["authorization_servers"] = new[] { Issuer(desk) },
             ["bearer_methods_supported"] = new[] { "header" },
-            ["resource_name"] = "Desk",
+            ["resource_name"] = "Production Ministry",
         });
         app.MapGet("/.well-known/oauth-protected-resource", ResourceDocument);
         app.MapGet("/.well-known/oauth-protected-resource/mcp", ResourceDocument);

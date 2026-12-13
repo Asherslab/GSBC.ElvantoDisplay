@@ -358,7 +358,7 @@ public sealed partial class RosterPlan
         System.Text.StringBuilder b = new();
         List<RosterEnterGroup> ready = [.. enter.Select(g => g with { Lines = [.. g.Lines.Where(l => l.Warn is null)] }).Where(g => g.Lines.Count > 0)];
         List<(RosterEnterGroup Group, RosterEntryLine Line)> held = [.. enter.SelectMany(g => g.Lines.Where(l => l.Warn is not null).Select(l => (g, l)))];
-        b.AppendLine($"Desk roster to enter in Elvanto (from the Desk's Roster page; Elvanto as read at {When(fetched)}).");
+        b.AppendLine($"Desk roster to enter in Elvanto (from Production Ministry's Roster page; Elvanto as read at {When(fetched)}).");
         b.AppendLine();
         if (ready.Count == 0)
             b.AppendLine("Nothing to enter: Elvanto already has every planned person on the services it has.");

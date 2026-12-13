@@ -4,10 +4,10 @@
 @inject Api Api
 @inject NavigationManager Nav
 
-<PageTitle>Welcome · Desk</PageTitle>
+<PageTitle>Welcome · Production Ministry</PageTitle>
 
 <div class="card">
-    <span class="mark">Desk</span>
+    <span class="mark">Production Ministry</span>
     @if (_loading)
     {
         <div class="skeleton" aria-label="Loading"></div>
@@ -20,7 +20,7 @@
     }
     else
     {
-        <h1>@(_invitation.Setup ? "Set up the first admin" : _invitation.ForName is { } n ? $"Welcome, {n}" : "You're invited to Desk")</h1>
+        <h1>@(_invitation.Setup ? "Set up the first admin" : _invitation.ForName is { } n ? $"Welcome, {n}" : "You're invited to Production Ministry")</h1>
         <p class="lede">
             @if (_invitation.Setup)
             {
@@ -28,7 +28,7 @@
             }
             else
             {
-                <text>You'll join as <b>@_invitation.RoleName</b>. Desk uses a passkey instead of a password: this device keeps it, and Face ID, a fingerprint or its PIN unlocks it.</text>
+                <text>You'll join as <b>@_invitation.RoleName</b>. Production Ministry uses a passkey instead of a password: this device keeps it, and Face ID, a fingerprint or its PIN unlocks it.</text>
             }
         </p>
         @if (_invitation.ForName is null)

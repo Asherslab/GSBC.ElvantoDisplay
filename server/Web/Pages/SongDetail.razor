@@ -1,7 +1,10 @@
 @inject Session Session
 @inject Api Api
 
-<PageTitle>@(_song?.Name ?? "Song") · Desk</PageTitle>
+@if (Titled)
+{
+    <PageTitle>@(_song?.Name ?? "Song") · Production Ministry</PageTitle>
+}
 
 @* One song's words in the order they're sung. It opens on an arrangement whenever it has one (ProPresenter's own choice,
    else the one called Default, else the first), since an arrangement is how a song is sung and every part once isn't. Each
@@ -79,6 +82,8 @@
     /// <summary>The list with the search it came from (phones only: on a wide screen the list is beside the song).</summary>
     [Parameter] public string BackHref { get; set; } = "songs";
     [Parameter] public bool Searched { get; set; }
+    /// <summary>False when it's only the list's first song, shown so a wide screen isn't half empty: the tab still says Songs.</summary>
+    [Parameter] public bool Titled { get; set; } = true;
 
     SongView? _song;
     string? _problem;
