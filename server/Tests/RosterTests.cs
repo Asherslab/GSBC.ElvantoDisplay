@@ -642,7 +642,8 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
         // "A better fit": a lesson, which the learning view shows.
         RosterRow next = view.Rows.Where(r => r.Team == "Sunday AM").Skip(1).First();
         RosterName director = next.Cells.Single(c => c.Column == "Director").People.Single();
-        string instead = new[] { "ann", "ben", "fay", "gus" }.First(id => id != director.PersonId && next.Cells.All(c => c.People.All(p => p.PersonId != id)));
+        // Anyone not already on that service (a fixed few ran out when all of them were rostered that week).
+        string instead = view.People.Select(p => p.PersonId).First(id => id != director.PersonId && next.Cells.All(c => c.People.All(p => p.PersonId != id)));
         (await planner.PostAsJsonAsync("/api/roster/pick", new RosterPickRequest(next.Key, "Sunday AM/Director", instead, RosterWhy.Fit), ct)).EnsureSuccessStatusCode();
         RosterLearningView learning = await (await reader.GetAsync("/api/roster/learning", ct)).JsonAsync<RosterLearningView>();
         Assert.Equal(2, learning.Lessons.Count);

@@ -36,7 +36,7 @@ public static class RosterEndpoints
                     Problem = "No Elvanto department has positions named like the stations (Mixer, Presenter PC, ...), so there is no desk roster to show.",
                 });
             }
-            catch (Exception e) when (e is not OperationCanceledException)
+            catch (Exception e) when (!ct.IsCancellationRequested)
             {
                 log.LogWarning(e, "roster: couldn't read Elvanto");
                 return Results.Ok(new RosterMonthView($"{year:0000}-{month:00}", "", null, $"Couldn't read Elvanto: {e.Message}", [], [], [], [], 0, null));
