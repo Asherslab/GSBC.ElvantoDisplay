@@ -46,9 +46,9 @@
                     <div class="rows">
                         @foreach (SongLibraryView l in _view.Libraries)
                         {
-                            bool on = _chosen.Contains(l.Uuid);
+                            bool on = _chosen.Contains(l.Name);
                             <label class="row library-row @(on ? "" : "dim")">
-                                <input type="checkbox" checked="@on" @onchange="e => Toggle(l.Uuid, e)" />
+                                <input type="checkbox" checked="@on" @onchange="e => Toggle(l.Name, e)" />
                                 <span class="title">@l.Name</span>
                                 <span class="state">
                                     @if (l.Missing)
@@ -224,12 +224,12 @@
         _addressProblem = null;
     }
 
-    void Toggle(string uuid, ChangeEventArgs e)
+    void Toggle(string name, ChangeEventArgs e)
     {
         if (e.Value is true)
-            _chosen.Add(uuid);
+            _chosen.Add(name);
         else
-            _chosen.Remove(uuid);
+            _chosen.Remove(name);
     }
 
     bool LibrariesChanged() => _view is not null && !_chosen.SetEquals(_view.Chosen);

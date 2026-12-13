@@ -49,12 +49,13 @@ public sealed class SongTests(DeskFactory desk) : IClassFixture<DeskFactory>
         pp.Items[Scripture] = [Song("J", "John 3:16", ("Reading", ["For God so loved the world"]))];
     }
 
+    /// <summary>Ticks libraries, given by their uuid in the fake ProPresenter now; the settings keep their names.</summary>
     async Task ChooseAsync(params string[] libraries)
     {
         using IServiceScope scope = desk.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<DeskDbContext>();
         SongSettings s = await db.SongSettings.FindAsync(SongSettings.Only) ?? db.SongSettings.Add(new SongSettings()).Entity;
-        s.Libraries = [.. libraries];
+        s.Libraries = [.. libraries.Select(u => desk.ProPresenter.Libraries.Single(l => l.Uuid == u).Name)];
         await db.SaveChangesAsync();
     }
 
@@ -187,6 +188,53 @@ public sealed class SongTests(DeskFactory desk) : IClassFixture<DeskFactory>
     }
 
     [Fact]
+    public async Task ProPresenter_restarting_with_new_library_uuids_keeps_every_song()
+    {
+        Library();
+        await ChooseAsync(Congregational, Choir);
+        await CopyAsync();
+        Dictionary<string, Guid> ids = (await RowsAsync()).Where(r => r.RemovedAt is null).ToDictionary(r => r.Uuid, r => r.Id);
+        Assert.Equal(4, ids.Count);
+
+        // ProPresenter 21 makes up new library uuids every time it starts; the presentations keep theirs.
+        FakeProPresenter pp = desk.ProPresenter;
+        foreach ((string old, string fresh) in new[] { (Congregational, "11111111-0000-0000-0000-000000000001"), (Choir, "11111111-0000-0000-0000-000000000002") })
+        {
+            int i = pp.Libraries.FindIndex(l => l.Uuid == old);
+            pp.Libraries[i] = pp.Libraries[i] with { Uuid = fresh };
+            pp.Items[fresh] = pp.Items[old];
+            pp.Items.Remove(old);
+        }
+        await CopyAsync();
+
+        List<Song> rows = (await RowsAsync()).Where(r => r.RemovedAt is null).ToList();
+        Assert.Null((await SettingsAsync()).Problem);
+        Assert.Equal(ids, rows.ToDictionary(r => r.Uuid, r => r.Id));   // every song still there, as the same rows: saved links still open
+        Assert.Equal("11111111-0000-0000-0000-000000000002", rows.Single(r => r.Uuid == "D").LibraryUuid);
+    }
+
+    [Fact]
+    public async Task ProPresenter_no_longer_listing_a_chosen_library_waits_for_a_person()
+    {
+        Library(congregational: 20);
+        await ChooseAsync(Congregational, Choir);
+        await CopyAsync();
+
+        // ProPresenter answers but lists other libraries (restarted with another library folder, say): not saved.
+        desk.ProPresenter.Libraries.RemoveAll(l => l.Uuid is Congregational or Choir);
+        await CopyAsync();
+        Assert.Equal(21, (await RowsAsync()).Count(r => r.RemovedAt is null));
+        SongSettings s = await SettingsAsync();
+        Assert.Contains("would remove 21 of the 21", s.Problem);
+        Assert.Contains("no longer lists Choir and Congregational", s.Problem);
+
+        // Unticking them is deliberate: their songs go.
+        await ChooseAsync();
+        await CopyAsync();
+        Assert.Equal(0, (await RowsAsync()).Count(r => r.RemovedAt is null));
+    }
+
+    [Fact]
     public async Task Reading_and_choosing_need_their_permissions_and_the_settings_are_checked()
     {
         Library();
@@ -204,9 +252,9 @@ public sealed class SongTests(DeskFactory desk) : IClassFixture<DeskFactory>
 
         Assert.Equal(HttpStatusCode.BadRequest, (await Post(manager, "/api/songs/settings", new SongSettingsRequest("http://192.168.3.221", 49486, []))).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await Post(manager, "/api/songs/settings", new SongSettingsRequest("192.168.3.221", 0, []))).StatusCode);
-        SongSettingsView saved = await (await Post(manager, "/api/songs/settings", new SongSettingsRequest(" 192.168.3.50 ", 50001, [Choir]))).JsonAsync<SongSettingsView>();
+        SongSettingsView saved = await (await Post(manager, "/api/songs/settings", new SongSettingsRequest(" 192.168.3.50 ", 50001, ["Choir"]))).JsonAsync<SongSettingsView>();
         Assert.Equal(("192.168.3.50", 50001), (saved.Host, saved.Port));
-        Assert.Equal([Choir], saved.Chosen);
+        Assert.Equal(["Choir"], saved.Chosen);
 
         // The save starts a copy of the chosen library.
         for (int i = 0; i < 100 && !(await RowsAsync()).Any(r => r.Uuid == "D" && r.RemovedAt is null); i++)

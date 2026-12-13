@@ -35,13 +35,16 @@ Rules that keep a bad read from emptying the library:
 |---|---|
 | Any call fails (ProPresenter closed halfway, a timeout) | **Nothing is saved**, and the page says how far it got. A song not read would otherwise be taken as deleted. |
 | A song is gone from a chosen library | Marked removed (`Song.RemovedAt`), not deleted. A saved link still opens it, with a note. |
-| A library is unticked, or ProPresenter no longer lists it | Its songs are marked removed. Ticking it again brings back the same rows and ids. |
-| A copy would remove more than half the songs in libraries still chosen (and more than 10) | **Not saved.** The page shows how many and offers **Copy and remove them**. |
+| A library is unticked | Its songs are marked removed. Ticking it again brings back the same rows and ids. |
+| A copy would remove more than half the songs in libraries still chosen (and more than 10), including when ProPresenter stops listing a chosen library | **Not saved.** The page shows how many, names any library ProPresenter no longer lists, and offers **Copy and remove them**. |
 
 That last rule is the safety net for a ProPresenter showing a different set of songs: a fresh install, or the cloud
 version with another workspace open (below).
 
-A song's row keys on its library and presentation uuid together: a `.pro` file copied in Finder keeps its uuid.
+A song's row keys on its library's **name** and its presentation uuid together: a `.pro` file copied in Finder keeps its
+uuid. Libraries are chosen and matched by name too, because ProPresenter 21 makes up new library uuids every time it starts
+(seen 13 December 2026: a restart gave every library a new uuid, and the copy then took every song as gone). Presentation
+uuids live in the `.pro` files and last. Renaming a library in ProPresenter means ticking it again under its new name.
 
 ## What ProPresenter 21.4 sends
 

@@ -979,7 +979,7 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("LibraryUuid", "Uuid")
+                    b.HasIndex("Library", "Uuid")
                         .IsUnique();
 
                     b.ToTable("Songs", (string)null);
