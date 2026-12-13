@@ -207,6 +207,62 @@ public sealed class FleetSettings
 }
 
 /// <summary>
+/// Where the church's ProPresenter is and which of its libraries the song library copies (Songs/SongCopy.cs): one row. No
+/// library is copied until someone chooses it; scripture and sermon notes are libraries too.
+/// </summary>
+public sealed class SongSettings
+{
+    public const int Only = 1;
+
+    public int Id { get; set; } = Only;
+
+    public string Host { get; set; } = "192.168.3.221";
+
+    public int Port { get; set; } = 49486;
+
+    /// <summary>ProPresenter's library uuids, as its API gives them.</summary>
+    public List<string> Libraries { get; set; } = [];
+
+    /// <summary>When ProPresenter was last read in full and the copy saved.</summary>
+    public DateTimeOffset? CopiedAt { get; set; }
+
+    /// <summary>When a copy was last tried, and why it failed (null: it didn't).</summary>
+    public DateTimeOffset? TriedAt { get; set; }
+
+    public string? Problem { get; set; }
+}
+
+/// <summary>
+/// A song copied from a ProPresenter presentation. Read only here: ProPresenter is where songs are written. One that leaves
+/// ProPresenter, or whose library stops being copied, is marked removed rather than deleted, and comes back as the same row.
+/// </summary>
+public sealed class Song
+{
+    public Guid Id { get; set; }
+
+    /// <summary>The presentation's uuid in ProPresenter: unique within its library.</summary>
+    public string Uuid { get; set; } = "";
+
+    public string Name { get; set; } = "";
+
+    /// <summary>The library it is in, by name ("Congregational") and uuid.</summary>
+    public string Library { get; set; } = "";
+
+    public string LibraryUuid { get; set; } = "";
+
+    /// <summary>Its groups and arrangements, as JSON (Songs/SongCopy.cs, <c>SongContent</c>).</summary>
+    public string Content { get; set; } = "";
+
+    /// <summary>SHA-256 of name, library and content: a copy that finds it the same leaves the row alone.</summary>
+    public string Hash { get; set; } = "";
+
+    /// <summary>When the current words were first copied (ProPresenter's API doesn't say when they were edited).</summary>
+    public DateTimeOffset UpdatedAt { get; set; }
+
+    public DateTimeOffset? RemovedAt { get; set; }
+}
+
+/// <summary>
 /// An app that signs people in to the MCP endpoint (Mcp/OAuth.cs): registered by the app itself (OAuth dynamic client
 /// registration), public (no secret: PKCE protects each sign-in), and only ever sent back to an address it registered.
 /// </summary>
@@ -723,6 +779,8 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
     public DbSet<DeviceCommand> DeviceCommands => Set<DeviceCommand>();
     public DbSet<FirmwareImage> FirmwareImages => Set<FirmwareImage>();
     public DbSet<FleetSettings> FleetSettings => Set<FleetSettings>();
+    public DbSet<SongSettings> SongSettings => Set<SongSettings>();
+    public DbSet<Song> Songs => Set<Song>();
     public DbSet<OAuthClient> OAuthClients => Set<OAuthClient>();
     public DbSet<OAuthGrant> OAuthGrants => Set<OAuthGrant>();
     public DbSet<KnownServiceType> ServiceTypes => Set<KnownServiceType>();
@@ -805,6 +863,17 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
             e.ToTable("FleetSettings");
             e.Property(f => f.Id).ValueGeneratedNever();
             e.HasData(new FleetSettings());
+        });
+        builder.Entity<SongSettings>(e =>
+        {
+            e.ToTable("SongSettings");
+            e.Property(f => f.Id).ValueGeneratedNever();
+            // Not seeded (a seeded list reads to EF as a model change on every build): made on first save, read as the defaults till then.
+        });
+        builder.Entity<Song>(e =>
+        {
+            e.ToTable("Songs");
+            e.HasIndex(x => new { x.LibraryUuid, x.Uuid }).IsUnique();   // a .pro copied in Finder keeps its uuid
         });
         builder.Entity<OAuthClient>(e => e.ToTable("OAuthClients"));
         builder.Entity<KnownServiceType>(e => e.ToTable("ServiceTypes"));

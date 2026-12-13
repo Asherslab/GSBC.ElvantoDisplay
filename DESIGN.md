@@ -65,6 +65,11 @@ typography:
     fontSize: "0.8125rem"
     fontWeight: 800
     letterSpacing: "0.12em"
+  lyric:
+    fontFamily: "Hanken Grotesk, system-ui, sans-serif"
+    fontSize: "1.1875rem"
+    fontWeight: 500
+    lineHeight: 1.5
 rounded:
   none: "0px"
 spacing:
@@ -221,7 +226,9 @@ These four values are the seeded `Station.Colour` rows and the favicon's four pa
 - **Row** (1rem; time at 700, title at 600, done rows at 500): run-sheet, fleet and people rows; run-sheet section headings at 700 in bone.
 - **Body** (400, 0.9375rem, line-height 1.45): running text; ledes cap at 62ch, empty-state text at 56ch.
 - **Small** (400, 0.8125rem): row details, field hints, chooser sub-labels, toggles (at 700).
-- **Label** (800, 0.8125rem, tracking 0.12em, uppercase, muted): section headings (h2) and field labels. Tags and window labels use the same voice at 0.75rem and 0.6875rem with 0.1em tracking.
+- **Label** (800, 0.8125rem, tracking 0.12em, uppercase, muted): section headings (h2) and field labels. Tags and window labels use the same voice at 0.75rem and 0.6875rem with 0.1em tracking, as do a song's part names.
+- **Lyric** (500, 1.1875rem, line-height 1.5, 1.125rem under 900px): a song's words, read on a phone at arm's length. The one reading size above row text; it never carries a heading.
+- **Search field on Songs** (1.0625rem): 16px and up, so a phone doesn't zoom into it when tapped.
 
 ### Named Rules
 
@@ -250,7 +257,7 @@ Flat. There are no drop shadows anywhere. Depth is tonal: ground, one raised ton
 
 ## Shapes
 
-Square corners throughout (`rounded.none`), including MudBlazor's components through the theme's 0px default radius. Markers are small squares too: the 12px station chip, the 8px live marker and the 8px ruby problem marker. A station with no glass (schedule only) is drawn as an empty 1px muted frame.
+Square corners throughout (`rounded.none`), including MudBlazor's components through the theme's 0px default radius. Markers are small squares too: the 12px station chip, the 8px live marker and the 8px ruby problem marker. A station with no glass (schedule only) is drawn as an empty 1px muted frame. A song's part carries its ProPresenter group colour as a 10px square before its name (`--part`, never `--glass`): data from ProPresenter, like a station's glass, but not glass, and never a border down the lyrics.
 
 ## Components
 
@@ -299,6 +306,12 @@ Each station is a pane of its glass on 6px lead, two across, 96px tall, labelled
 
 ### The Window (signature)
 The four stations as equal panes on 6px lead, labels in small tracked caps beneath. In phase 1 the panes are unlit, each at 14% of its glass (`--unlit`), with a line saying they fill once checklists exist. In phase 3 each pane is divided into task segments that light at full glass as tasks are done, the station needing attention brightest; that window band then moves into the Live page's first viewport beneath the header band. Only the unlit window is built.
+
+### Songs
+- **Song rows:** name at 600 over a muted preview line, the matched words in bone 700; the library at right on wide screens and under the preview on phones. 56px minimum.
+- **Filters and arrangements:** toggles at 40px (touch), single choice, the chosen one with the bone edge. The library filter scrolls sideways on phones.
+- **Lyrics:** a plain column (max 40rem) of parts 32px apart, each a part label with its colour square and its slides 14px apart. Never boxed, barred or shrunk.
+- **Copy status:** the day at 800 and time, a 6px bone bar on raised while copying, problems in the ruby block under their own section's buttons. Removing most of a library's songs is a quiet "Copy anyway" before the danger button.
 
 ### Motion
 One moment only: the chosen pane filling from below. Everything else is a 150 to 200ms colour transition. Reduced-motion turns all transitions and animations off.

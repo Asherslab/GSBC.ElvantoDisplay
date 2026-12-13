@@ -28,6 +28,12 @@ public static class Permissions
     /// <summary>Plan the desk roster, auto-fill it, and record who is away.</summary>
     public const string Roster = "roster.plan";
 
+    /// <summary>Read the songs copied from ProPresenter: find one by name or words, and read it by arrangement.</summary>
+    public const string SongsRead = "songs.read";
+
+    /// <summary>Choose where ProPresenter is and which of its libraries are copied, and copy them again now.</summary>
+    public const string SongsManage = "songs.manage";
+
     /// <summary>Every permission, with what it allows, for the people page and the built-in Admin role.</summary>
     public static readonly IReadOnlyList<(string Name, string Description)> All =
     [
@@ -38,6 +44,8 @@ public static class Permissions
         (WikiRead, "Read the wiki"),
         (WikiEdit, "Write and remove wiki pages"),
         (Roster, "Plan the desk roster and record who is away"),
+        (SongsRead, "Read the songs copied from ProPresenter"),
+        (SongsManage, "Choose which ProPresenter libraries are copied"),
     ];
 
     /// <summary>The claim a signed-in person carries once for each permission they hold.</summary>

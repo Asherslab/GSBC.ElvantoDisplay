@@ -15,6 +15,10 @@
             <NavLink href="" Match="NavLinkMatch.All">Live</NavLink>
             <NavLink href="rosters">Roster</NavLink>
             <NavLink href="checklists">Checklists</NavLink>
+            @if (Session.Can(Permissions.SongsRead))
+            {
+                <NavLink href="songs">Songs</NavLink>
+            }
             @if (Session.Can(Permissions.WikiRead))
             {
                 <NavLink href="wiki">Wiki</NavLink>

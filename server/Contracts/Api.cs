@@ -540,3 +540,52 @@ public sealed record RosterTrainingRequest(string PersonId, string Position, str
 
 /// <summary>How a trainee went: on a service (Date, default the latest they were on), from a role.</summary>
 public sealed record RosterCheckInRequest(string PersonId, string Position, string Verdict, string Role, string? Note = null, DateOnly? Date = null);
+
+// --- Songs -----------------------------------------------------------------------------------------------------------------
+
+/// <summary>
+/// The song library: the songs matching a search (all of them for none), name matches first. <see cref="Libraries"/> are the
+/// libraries the library holds songs from, for the filter; <see cref="CopiedAt"/> when ProPresenter was last read in full.
+/// </summary>
+public sealed record SongListView(IReadOnlyList<SongSummary> Songs, IReadOnlyList<string> Libraries, int Total, DateTimeOffset? CopiedAt);
+
+/// <summary>A song in the list. <see cref="Preview"/>: the line its search matched, or its first line.</summary>
+public sealed record SongSummary(Guid Id, string Name, string Library, string? Preview);
+
+/// <summary>
+/// One song's words. <see cref="Groups"/> each verse or chorus once, in ProPresenter's order; <see cref="Arrangements"/> the named
+/// orders it is sung in; <see cref="DefaultArrangement"/> the one ProPresenter plays (null: none chosen there).
+/// </summary>
+public sealed record SongView(Guid Id, string Name, string Library, IReadOnlyList<SongGroupView> Groups,
+    IReadOnlyList<SongArrangementView> Arrangements, string? DefaultArrangement, DateTimeOffset UpdatedAt, bool Removed);
+
+/// <summary>A verse, chorus or bridge: ProPresenter's group, its colour there (#RRGGBB or null) and each slide's words.</summary>
+public sealed record SongGroupView(string Uuid, string Name, string? Colour, IReadOnlyList<string> Slides);
+
+/// <summary>An order to sing the groups in: a chorus sung three times is in <see cref="Groups"/> three times.</summary>
+public sealed record SongArrangementView(string Uuid, string Name, IReadOnlyList<string> Groups);
+
+/// <summary>
+/// Where ProPresenter is, which of its libraries are copied, and how the last copy went. <see cref="Version"/> is null when
+/// ProPresenter didn't answer just now; <see cref="Libraries"/> are then only the chosen ones, by the names they were copied
+/// under, and otherwise ProPresenter's own as it lists them, plus any chosen one it no longer lists.
+/// </summary>
+public sealed record SongSettingsView(string Host, int Port, string? Version, IReadOnlyList<SongLibraryView> Libraries,
+    IReadOnlyList<string> Chosen, SongCopyStatus Status);
+
+/// <summary>A ProPresenter library, and how many of its songs the song library holds now. <see cref="Missing"/>: chosen, but ProPresenter no longer lists it.</summary>
+public sealed record SongLibraryView(string Uuid, string Name, int Songs, bool Missing = false);
+
+/// <summary>
+/// The copy: running (with <see cref="Done"/> of <see cref="Total"/> presentations read), or how the last one went. A failed
+/// copy changes nothing, and <see cref="Problem"/> says why. <see cref="Waiting"/>: it wasn't saved because it would remove
+/// most of a chosen library's songs, and copying with <see cref="SongCopyRequest.Force"/> saves it.
+/// </summary>
+public sealed record SongCopyStatus(bool Running, int Done, int Total, DateTimeOffset? LastAt, DateTimeOffset? LastTriedAt, string? Problem,
+    int Songs, int Added, int Changed, int Removed, bool Waiting = false);
+
+/// <summary>Saves where ProPresenter is and which libraries (by uuid) are copied; a change starts a copy.</summary>
+public sealed record SongSettingsRequest(string Host, int Port, IReadOnlyList<string> Libraries);
+
+/// <summary>Copy the songs again now. <see cref="Force"/>: save the copy even if it removes most of a library's songs.</summary>
+public sealed record SongCopyRequest(bool Force = false);
