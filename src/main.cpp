@@ -199,6 +199,7 @@ static const uint32_t CONN_DROP_MS = 3 * 60000UL, CONN_RESTART_MS = 10 * 60000UL
 static volatile uint32_t connFailSinceMs = 0;  // 0: the last connection attempt worked
 static volatile bool dropStream = false;       // the events task closes its stream and reconnects
 static bool restartAllowed();                  // not in the developer menu or mid WiFi switch
+static void connWatch();                       // the safety net, called from loop()
 
 static bool connectServerNow(WiFiClientSecure &c);
 static bool connectServer(WiFiClientSecure &c) {
@@ -1345,22 +1346,6 @@ static void fetchTask(void *) {
       WiFi.reconnect();
       vTaskDelay(pdMS_TO_TICKS(5000));
       continue;
-    }
-    // WiFi is up but nothing new reaches the server (see tlsCalloc): free the stream's memory, then restart.
-    if (uint32_t since = connFailSinceMs) {
-      static uint32_t droppedFor = 0;
-      uint32_t failing = millis() - since;
-      if (failing > CONN_DROP_MS && droppedFor != since) {
-        droppedFor = since;
-        dropStream = true;
-        Serial.printf("server: no new connection for %u s, dropping the stream (heap %u, largest %u)\n", failing / 1000,
-                      ESP.getFreeHeap(), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
-      }
-      if (failing > CONN_RESTART_MS && restartAllowed()) {
-        Serial.printf("server: no new connection for %u s, restarting\n", failing / 1000);
-        Serial.flush();
-        esp_restart();
-      }
     }
     // On every boot (so a reboot updates) and every OTA_CHECK_MS after. A local (USB) build has no
     // version, so any release replaces it. To test a local build without that, flash it with a high
@@ -4074,6 +4059,26 @@ static String netSsid, netPass;  // the network being picked, and its password a
 static bool kbShift = false, kbSym = false;
 static bool switching = false, switchJoined = false, switchSawDown = false;
 static bool restartAllowed() { return !devMode && !switching; }
+
+// WiFi is up but nothing new reaches the server (see tlsCalloc): free the stream's memory, then restart. In loop(),
+// which always runs: the fetch task can sleep for 15 minutes while the stream is up.
+static void connWatch() {
+  uint32_t since = connFailSinceMs;
+  if (!since || WiFi.status() != WL_CONNECTED) return;
+  static uint32_t droppedFor = 0;
+  uint32_t failing = millis() - since;
+  if (failing > CONN_DROP_MS && droppedFor != since) {
+    droppedFor = since;
+    dropStream = true;
+    Serial.printf("server: no new connection for %u s, dropping the stream (heap %u, largest %u)\n", failing / 1000,
+                  ESP.getFreeHeap(), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+  }
+  if (failing > CONN_RESTART_MS && restartAllowed()) {
+    Serial.printf("server: no new connection for %u s, restarting\n", failing / 1000);
+    Serial.flush();
+    esp_restart();
+  }
+}
 static uint32_t switchStart = 0;
 static const uint32_t SWITCH_MS = 30000;
 static String prevSsid, prevPass;
@@ -4922,5 +4927,6 @@ void loop() {
     statMs = ms;
   }
 
+  connWatch();
   delay(5);  // touch reports arrive every ~10 ms
 }
