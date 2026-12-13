@@ -1,0 +1,356 @@
+@page "/songs/libraries"
+@implements IDisposable
+@inject Session Session
+@inject Api Api
+
+<PageTitle>Song libraries · Desk</PageTitle>
+
+@* Which ProPresenter libraries hold songs (scripture and sermon notes are libraries too), where ProPresenter is, and how the
+   last copy went. ProPresenter is only ever read: nothing here changes it. Each section saves only itself, and shows its
+   own problems under its own buttons (on a phone the sections are a long way apart). *@
+<header class="band song-band">
+    <h1>Song libraries</h1>
+    <span class="sub">@Sub()</span>
+    <span class="spacer"></span>
+    <a class="btn quiet" href="songs">Songs</a>
+</header>
+
+<div class="page">
+    @if (_problem is not null)
+    {
+        <p class="problem" role="alert">@_problem</p>
+    }
+    @if (_view is null)
+    {
+        @if (_problem is null)
+        {
+            <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
+        }
+    }
+    else
+    {
+        <div class="columns">
+            <section aria-labelledby="libraries-h">
+                <h2 class="h2" id="libraries-h"><span>Copy these libraries</span><span>@_chosen.Count chosen</span></h2>
+                @if (_view.Version is null)
+                {
+                    <p class="notice gap-bottom">ProPresenter isn't answering at @_view.Host:@_view.Port, so its libraries can't be listed.
+                        @(_view.Libraries.Count > 0 ? "The chosen ones are below; the rest show once it answers." : "They show once it answers.")</p>
+                }
+                @if (_view.Libraries.Count == 0 && _view.Version is not null)
+                {
+                    <div class="empty"><p>ProPresenter has no libraries.</p></div>
+                }
+                else if (_view.Libraries.Count > 0)
+                {
+                    <div class="rows">
+                        @foreach (SongLibraryView l in _view.Libraries)
+                        {
+                            bool on = _chosen.Contains(l.Uuid);
+                            <label class="row library-row @(on ? "" : "dim")">
+                                <input type="checkbox" checked="@on" @onchange="e => Toggle(l.Uuid, e)" />
+                                <span class="title">@l.Name</span>
+                                <span class="state">
+                                    @if (l.Missing)
+                                    {
+                                        <span class="soon">No longer in ProPresenter</span>
+                                    }
+                                    else if (l.Songs > 0)
+                                    {
+                                        @(l.Songs == 1 ? "1 song" : $"{l.Songs} songs")
+                                    }
+                                    else if (on && _view.Version is not null)
+                                    {
+                                        @("Not copied yet")
+                                    }
+                                </span>
+                            </label>
+                        }
+                    </div>
+                }
+                @if (LibrariesChanged())
+                {
+                    <div class="actions-line">
+                        <button class="btn primary" disabled="@_saving" aria-busy="@(_saving ? "true" : "false")" @onclick="SaveLibrariesAsync">Save and copy</button>
+                        <button class="btn quiet" @onclick="ResetLibraries">Undo changes</button>
+                    </div>
+                }
+                @if (_librariesProblem is not null)
+                {
+                    <p class="problem gap-top" role="alert">@_librariesProblem</p>
+                }
+                <p class="edit-note gap-top">A library that's unticked leaves the song list; tick it again and its songs come back.</p>
+            </section>
+
+            <aside class="stack">
+                <section aria-labelledby="copy-h">
+                    <h2 class="h2" id="copy-h"><span>Last copy</span></h2>
+                    @{ SongCopyStatus st = _view.Status; }
+                    @if (st.Running)
+                    {
+                        <p class="copy-line" role="status"><b>Copying</b> @(st.Total > 0 ? $"{st.Done} of {st.Total} songs" : "")</p>
+                        @if (st.Total > 0)
+                        {
+                            <div class="copy-bar" role="progressbar" aria-label="Copying songs" aria-valuemin="0" aria-valuemax="@st.Total" aria-valuenow="@st.Done"
+                                 style="--done: @((100.0 * st.Done / st.Total).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture))%"></div>
+                        }
+                        else
+                        {
+                            <div class="copy-bar" role="progressbar" aria-label="Copying songs" style="--done: 0%"></div>
+                        }
+                    }
+                    else if (st.LastAt is { } at)
+                    {
+                        <p class="copy-line"><b>@When.Day(at)</b> · @When.Time(at)</p>
+                        @if (st.Songs > 0 || st.Added + st.Changed + st.Removed > 0)
+                        {
+                            <p class="muted">@Changes(st)</p>
+                        }
+                    }
+                    else if (_view.Chosen.Count == 0)
+                    {
+                        <p class="muted">Nothing is copied until a library is chosen.</p>
+                    }
+                    else
+                    {
+                        <p class="muted">Not copied yet.</p>
+                    }
+                    @if (!st.Running && st.Problem is not null)
+                    {
+                        <p class="problem gap-top" role="alert">@st.Problem</p>
+                    }
+                    <div class="actions-line">
+                        @if (st.Waiting && !st.Running)
+                        {
+                            @* Danger only after a quiet first click: the removal can't be told apart from a wrong ProPresenter here. *@
+                            @if (_confirming)
+                            {
+                                <button class="btn danger" @onclick="() => CopyAsync(true)">Copy and remove them</button>
+                                <button class="btn quiet" @onclick="() => _confirming = false">Keep them</button>
+                            }
+                            else
+                            {
+                                <button class="btn quiet" @onclick="() => _confirming = true">Copy anyway</button>
+                            }
+                        }
+                        else
+                        {
+                            <button class="btn" disabled="@(st.Running || _view.Chosen.Count == 0)" aria-busy="@(st.Running ? "true" : "false")"
+                                    @onclick="() => CopyAsync(false)">Copy now</button>
+                        }
+                    </div>
+                    @if (_copyProblem is not null)
+                    {
+                        <p class="problem gap-top" role="alert">@_copyProblem</p>
+                    }
+                    <p class="edit-note gap-top">Copied every 30 minutes, reading every song in the chosen libraries. ProPresenter is only read.</p>
+                </section>
+
+                <section aria-labelledby="pp-h">
+                    <h2 class="h2" id="pp-h"><span>ProPresenter</span>
+                        @if (_view.Version is null)
+                        {
+                            <span class="soon">Not answering</span>
+                        }
+                    </h2>
+                    <div class="pp-fields">
+                        <div class="field @(_hostBad ? "invalid" : "")">
+                            <label for="pp-host">Address</label>
+                            <input id="pp-host" @bind="_host" @bind:event="oninput" autocomplete="off" spellcheck="false" inputmode="url" />
+                        </div>
+                        <div class="field @(_portBad ? "invalid" : "")">
+                            <label for="pp-port">Port</label>
+                            <input id="pp-port" @bind="_port" @bind:event="oninput" inputmode="numeric" autocomplete="off" />
+                        </div>
+                    </div>
+                    <p class="edit-note gap-top">ProPresenter shows its port in Preferences, Network, with the network API switched on.</p>
+                    @if (AddressChanged())
+                    {
+                        <div class="actions-line">
+                            <button class="btn primary" disabled="@_saving" aria-busy="@(_saving ? "true" : "false")" @onclick="SaveAddressAsync">Save and copy</button>
+                            <button class="btn quiet" @onclick="ResetAddress">Undo changes</button>
+                        </div>
+                    }
+                    @if (_addressProblem is not null)
+                    {
+                        <p class="problem gap-top" role="alert">@_addressProblem</p>
+                    }
+                </section>
+            </aside>
+        </div>
+    }
+</div>
+
+@code {
+    SongSettingsView? _view;
+    /// <summary>Only the page failing to load; each section shows its own problems.</summary>
+    string? _problem, _librariesProblem, _addressProblem, _copyProblem;
+    HashSet<string> _chosen = [];
+    string _host = "", _port = "";
+    bool _saving, _hostBad, _portBad, _confirming;
+    CancellationTokenSource? _polling;
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!await Session.RequireAsync())
+            return;
+        Result<SongSettingsView> r = await Api.GetAsync<SongSettingsView>("api/songs/settings");
+        _problem = r.Problem;
+        if (r.Value is { } v)
+        {
+            _view = v;
+            ResetLibraries();
+            ResetAddress();
+            if (v.Status.Running)
+                Poll();
+        }
+    }
+
+    void ResetLibraries()
+    {
+        if (_view is null)
+            return;
+        _chosen = [.. _view.Chosen];
+        _librariesProblem = null;
+    }
+
+    void ResetAddress()
+    {
+        if (_view is null)
+            return;
+        _host = _view.Host;
+        _port = _view.Port.ToString();
+        _hostBad = _portBad = false;
+        _addressProblem = null;
+    }
+
+    void Toggle(string uuid, ChangeEventArgs e)
+    {
+        if (e.Value is true)
+            _chosen.Add(uuid);
+        else
+            _chosen.Remove(uuid);
+    }
+
+    bool LibrariesChanged() => _view is not null && !_chosen.SetEquals(_view.Chosen);
+
+    bool AddressChanged() => _view is not null && (_host.Trim() != _view.Host || _port.Trim() != _view.Port.ToString());
+
+    /// <summary>The ticked libraries, with the address as it was saved: a half-typed port doesn't hold them up.</summary>
+    async Task SaveLibrariesAsync()
+    {
+        if (_view is null)
+            return;
+        _librariesProblem = await SaveAsync(new SongSettingsRequest(_view.Host, _view.Port, [.. _chosen]), keepAddress: true);
+    }
+
+    /// <summary>The address and port, with the libraries as they were saved.</summary>
+    async Task SaveAddressAsync()
+    {
+        if (_view is null)
+            return;
+        _portBad = !int.TryParse(_port.Trim(), out int port) || port is < 1 or > 65535;
+        _hostBad = _host.Trim().Length == 0;
+        if (_portBad || _hostBad)
+        {
+            _addressProblem = _portBad
+                ? "The port is a number from 1 to 65535: ProPresenter shows it in Preferences, Network."
+                : "Give ProPresenter's address, such as 192.168.3.221.";
+            return;
+        }
+        _addressProblem = await SaveAsync(new SongSettingsRequest(_host.Trim(), port, [.. _view.Chosen]), keepAddress: false);
+        _hostBad = _addressProblem?.Contains("address") == true;
+    }
+
+    /// <summary>Saves, then shows the saved settings, keeping whatever the other section was in the middle of changing.</summary>
+    async Task<string?> SaveAsync(SongSettingsRequest request, bool keepAddress)
+    {
+        _saving = true;
+        Result<SongSettingsView> r = await Api.PostAsync<SongSettingsView>("api/songs/settings", request);
+        _saving = false;
+        if (r.Value is not { } v)
+            return r.Problem;
+        (HashSet<string> chosen, string host, string port, bool librariesChanged, bool addressChanged) =
+            (_chosen, _host, _port, LibrariesChanged(), AddressChanged());
+        _view = v;
+        if (keepAddress)
+        {
+            ResetLibraries();
+            if (addressChanged)
+                (_host, _port) = (host, port);
+        }
+        else
+        {
+            ResetAddress();
+            if (librariesChanged)
+                _chosen = chosen;
+        }
+        Poll();
+        return null;
+    }
+
+    async Task CopyAsync(bool force)
+    {
+        _confirming = false;
+        Result<bool> r = await Api.PostAsync("api/songs/copy", new SongCopyRequest(force));
+        _copyProblem = r.Problem;
+        if (r.Ok && _view is not null)
+        {
+            _view = _view with { Status = _view.Status with { Running = true, Done = 0, Total = 0, Problem = null, Waiting = false } };
+            Poll();
+        }
+    }
+
+    /// <summary>Follows a copy until it finishes, then reads the libraries again for their counts.</summary>
+    void Poll()
+    {
+        _polling?.Cancel();
+        var polling = _polling = new CancellationTokenSource();
+        _ = Task.Run(async () =>
+        {
+            bool seenRunning = false;
+            for (int i = 0; i < 600 && !polling.IsCancellationRequested; i++)   // up to 15 minutes
+            {
+                await Task.Delay(1500);
+                if (polling.IsCancellationRequested)
+                    return;
+                Result<SongCopyStatus> r = await Api.GetAsync<SongCopyStatus>("api/songs/status");
+                if (r.Value is not { } st || _view is null)
+                    continue;
+                seenRunning |= st.Running;
+                if (st.Running || (!seenRunning && i < 3))   // a copy just asked for may not have started yet
+                {
+                    _view = _view with { Status = st };
+                    await InvokeAsync(StateHasChanged);
+                    continue;
+                }
+                // Done: the libraries again for their counts, keeping anything being changed meanwhile.
+                (HashSet<string> chosen, string host, string port, bool librariesChanged, bool addressChanged) =
+                    (_chosen, _host, _port, LibrariesChanged(), AddressChanged());
+                Result<SongSettingsView> fresh = await Api.GetAsync<SongSettingsView>("api/songs/settings");
+                if (fresh.Value is { } v)
+                {
+                    _view = v;
+                    if (!librariesChanged) ResetLibraries(); else _chosen = chosen;
+                    if (!addressChanged) ResetAddress(); else (_host, _port) = (host, port);
+                }
+                await InvokeAsync(StateHasChanged);
+                return;
+            }
+        });
+    }
+
+    string Sub() => _view is null ? "" : _view.Version is null ? $"{_view.Host}:{_view.Port}" : $"{_view.Version} at {_view.Host}:{_view.Port}";
+
+    static string Changes(SongCopyStatus st)
+    {
+        List<string> parts = [st.Songs == 1 ? "1 song read" : $"{st.Songs} songs read"];
+        if (st.Added > 0) parts.Add($"{st.Added} added");
+        if (st.Changed > 0) parts.Add($"{st.Changed} changed");
+        if (st.Removed > 0) parts.Add($"{st.Removed} removed");
+        if (parts.Count == 1) parts.Add("no changes");
+        return string.Join(", ", parts);
+    }
+
+    public void Dispose() => _polling?.Cancel();
+}

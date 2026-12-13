@@ -124,6 +124,12 @@ and is sent to the screen; without one, the server uses the screen's own. **Hold
 version (the Fleet page) puts the whole fleet on it, whatever their channels. The footer shows the channel
 when it isn't Stable.
 
+## Songs
+
+The web UI's **Songs** page lists the songs in the church's ProPresenter (21.4, at `192.168.3.221:49486`), searchable by
+name or by any line, each readable by arrangement on a phone. The server copies the chosen libraries every 30 minutes
+through ProPresenter's network API, which it only ever reads. See docs/songs.md.
+
 ## Fleet page
 
 Every approved screen reports its state (`POST /device/state`) 15 s after its event stream connects and

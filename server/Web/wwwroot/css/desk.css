@@ -720,3 +720,71 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
 .copy-to { display: grid; gap: 12px; margin-left: 28px; border-left: 2px solid var(--rule); padding-left: 16px; }
 .copy-types { display: flex; flex-wrap: wrap; gap: 8px 24px; }
 .copy-types label { display: inline-flex; gap: 8px; align-items: center; cursor: pointer; }
+
+/* --- Songs: the library copied from ProPresenter, read mostly on phones ------------------------------------------------ */
+
+.songs-page, .song-page { max-width: 880px; }
+.gap-bottom { margin-bottom: 12px; }
+
+/* 16px and up, so a phone doesn't zoom into the field when it's tapped. */
+.song-find input { min-height: 52px; font-size: 1.0625rem; }
+.song-find input::-webkit-search-cancel-button { filter: invert(0.8); }
+
+.song-libraries { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0 20px; }
+.song-libraries .toggle, .song-orders .toggle { min-height: 40px; padding: 6px 12px; white-space: nowrap; }
+
+.song-row { grid-template-columns: minmax(0, 1fr) auto; min-height: 56px; padding: 10px 0; color: inherit; text-decoration: none; }
+.song-row:hover .title { text-decoration: underline; text-decoration-color: var(--muted); text-underline-offset: 3px; }
+.song-text { display: grid; gap: 2px; min-width: 0; }
+.song-row .detail { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 0; }
+.song-row .detail b { color: var(--bone); font-weight: 700; }
+.song-library { font-size: var(--t-small); max-width: 16ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+.song-orders { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 32px; }
+
+.lyrics { display: grid; gap: 32px; max-width: 40rem; }
+.lyric-name {
+  display: flex; align-items: center; gap: 8px; margin: 0 0 10px;
+  font-size: 0.75rem; font-weight: 800; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted);
+}
+/* ProPresenter's own colour for the part, as its slides carry it there: data, like a station's glass, but never glass. */
+.part-chip { width: 10px; height: 10px; flex: none; background: var(--part); }
+.part-chip.none { background: transparent; border: 1px solid var(--muted); }
+.lyric-slide { font-size: 1.1875rem; font-weight: 500; line-height: 1.5; white-space: pre-line; text-wrap: pretty; }
+.lyric-slide + .lyric-slide { margin-top: 14px; }
+.song-source { margin-top: 48px; padding-top: 14px; border-top: 1px solid var(--rule); color: var(--muted); font-size: var(--t-small); }
+
+.library-row { grid-template-columns: 18px minmax(0, 1fr) auto; cursor: pointer; }
+.library-row input[type="checkbox"] {
+  appearance: none; width: 18px; height: 18px; margin: 0; border: 1px solid var(--muted); background: transparent; position: relative; cursor: pointer;
+}
+.library-row input[type="checkbox"]:hover { border-color: var(--bone); }
+.library-row input[type="checkbox"]:checked { background: var(--bone); border-color: var(--bone); }
+.library-row input[type="checkbox"]:checked::after {
+  content: ""; position: absolute; left: 4px; top: 4px; width: 8px; height: 4px; border: solid var(--ground); border-width: 0 0 2px 2px; transform: rotate(-45deg);
+}
+.library-row.dim .title { font-weight: 500; }
+
+.copy-line { font-size: var(--t-row); }
+.copy-line b { font-weight: 800; }
+.copy-bar { height: 6px; margin-top: 10px; background: var(--raised); position: relative; }
+.copy-bar::before { content: ""; position: absolute; inset: 0 auto 0 0; width: var(--done); background: var(--bone); }
+.pp-fields { display: grid; grid-template-columns: minmax(0, 1fr) 112px; gap: 12px; }
+
+@media (max-width: 900px) {
+  /* The library filter scrolls sideways under the field rather than taking several lines above the songs. */
+  .song-libraries { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; margin-inline: calc(-1 * var(--pad)); padding-inline: var(--pad); }
+  .song-libraries::-webkit-scrollbar { display: none; }
+  .lyric-slide { font-size: 1.125rem; }
+  /* Library names are long ("Congregational"): under the words on a phone rather than cut short beside them. */
+  .song-row { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+  .song-row .song-library { max-width: none; text-align: left; }
+  /* The line a search matched, in two lines rather than cut off before the word that matched. */
+  .song-row .detail { white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; line-clamp: 2; -webkit-box-orient: vertical; }
+  /* The title and its one button share the first line; the library or address goes under. Lyrics start sooner. */
+  .song-band { flex-wrap: wrap; align-items: flex-start; }
+  .song-band h1 { flex: 1 1 0; min-width: 0; }
+  .song-band .spacer { display: none; }
+  .song-band .sub { order: 3; flex-basis: 100%; }
+}
+.h2 .soon { color: var(--amber); }

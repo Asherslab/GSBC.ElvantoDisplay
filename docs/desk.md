@@ -93,6 +93,8 @@ impeccable skill from the first screen.
   suit the browser but the ESP32 can't speak it; one protocol for both is less to build and secure.
 - **Areas:** live overview (the Director view, in the browser), the roster and its planner, templates, upcoming
   services and their extras, history, wiki, fleet, people and roles.
+- **Songs:** the song library copied from ProPresenter's network API (read only), for song leaders on their
+  phones: see [songs.md](songs.md).
 
 ## Roster planner
 

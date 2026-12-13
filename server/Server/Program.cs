@@ -38,6 +38,7 @@
 //                    approved screen checks typed codes itself, without a ~2 s TLS handshake each time
 //   /api/roster      the desk roster: Elvanto's, and the plan for what it doesn't have yet (Rosters/)
 //   /api/checklists  the checklists: templates, a service's changes, ticks (Checklists/)
+//   /api/songs       the song library, copied from ProPresenter's network API (read only) every 30 minutes (Songs/)
 //   /mcp             the MCP endpoint, for an app such as Claude Code acting as a signed-in person, with its OAuth
 //                    sign-in (/.well-known/oauth-*, /oauth/register, /oauth/authorize, /oauth/token; Mcp/OAuth.cs)
 //   /api/...         the web UI's API (Accounts/Accounts.cs, Devices/DeviceFlow.cs); everything else is the web UI
@@ -67,6 +68,7 @@ builder.AddDeviceCommands();
 builder.AddFirmware();
 builder.AddMcpEndpoint();
 GSBC.ElvantoDisplay.Server.Rosters.RosterEndpoints.AddRoster(builder);
+GSBC.ElvantoDisplay.Server.Songs.SongEndpoints.AddSongs(builder);
 builder.Services.AddHttpClient<ElvantoClient>(c => c.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHttpClient<IppPrinter>(c => c.Timeout = TimeSpan.FromSeconds(60))
     // The printer's certificate is self-signed; this client only ever talks to it, on the LAN.
@@ -118,6 +120,7 @@ app.MapChecklists();
 GSBC.ElvantoDisplay.Server.Wiki.WikiEndpoints.MapWiki(app);
 app.MapScreenChecklists();
 GSBC.ElvantoDisplay.Server.Rosters.RosterEndpoints.MapRoster(app);
+GSBC.ElvantoDisplay.Server.Songs.SongEndpoints.MapSongs(app);
 
 // A screen asking who it is: 401 once its token is revoked (or never was), which sends it back to its approval QR code.
 app.MapGet("/device/me", async (HttpContext http, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>

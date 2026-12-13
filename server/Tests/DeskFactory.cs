@@ -27,6 +27,9 @@ public sealed class DeskFactory : WebApplicationFactory<Program>, IAsyncLifetime
     /// <summary>Elvanto's rosters and teams, as a test sets them, for the roster planner.</summary>
     public FakeRoster Roster { get; } = new();
 
+    /// <summary>ProPresenter's libraries and presentations, as a test sets them: the real one is never asked.</summary>
+    public FakeProPresenter ProPresenter { get; } = new();
+
     readonly PostgreSqlContainer _db = new PostgreSqlBuilder().WithImage("postgres:17-alpine").Build();
 
     public async ValueTask InitializeAsync()
@@ -55,6 +58,7 @@ public sealed class DeskFactory : WebApplicationFactory<Program>, IAsyncLifetime
             s.AddTransient<IStartupFilter, SignInRoute>();
             s.AddSingleton<IReleaseSource>(Releases);   // never GitHub
             s.AddSingleton<GSBC.ElvantoDisplay.Server.Rosters.IRosterSource>(Roster);   // never Elvanto
+            s.AddSingleton<GSBC.ElvantoDisplay.Server.Songs.IProPresenter>(ProPresenter);   // never ProPresenter
         });
     }
 
@@ -141,4 +145,43 @@ public sealed class FakeRoster : GSBC.ElvantoDisplay.Server.Rosters.IRosterSourc
         Fail is { } e ? Task.FromException<GSBC.ElvantoDisplay.Server.Rosters.RosterData>(e) : Task.FromResult(Data);
 
     public GSBC.ElvantoDisplay.Server.Rosters.RosterData? Cached => Fail is null ? Data : null;
+}
+
+/// <summary>ProPresenter's API, as a test sets it: libraries, their presentations, and a presentation that fails to read.</summary>
+public sealed class FakeProPresenter : GSBC.ElvantoDisplay.Server.Songs.IProPresenter
+{
+    public List<GSBC.ElvantoDisplay.Server.Songs.ProPresenterApi.Library> Libraries { get; } = [];
+    public Dictionary<string, List<GSBC.ElvantoDisplay.Server.Songs.ProPresenterApi.Presentation>> Items { get; } = [];
+
+    /// <summary>A presentation uuid whose read fails, as when ProPresenter closes halfway.</summary>
+    public string? FailOn { get; set; }
+
+    /// <summary>Every call made, as "route uuid", to check nothing but reads is asked for.</summary>
+    public List<string> Calls { get; } = [];
+
+    public Task<string> VersionAsync(string host, int port, CancellationToken ct)
+    {
+        lock (Calls) Calls.Add("version");
+        return Task.FromResult("ProPresenter 21.4");
+    }
+
+    public Task<List<GSBC.ElvantoDisplay.Server.Songs.ProPresenterApi.Library>> LibrariesAsync(string host, int port, CancellationToken ct)
+    {
+        lock (Calls) Calls.Add("libraries");
+        return Task.FromResult(Libraries.ToList());
+    }
+
+    public Task<List<GSBC.ElvantoDisplay.Server.Songs.ProPresenterApi.Item>> LibraryAsync(string host, int port, string libraryUuid, CancellationToken ct)
+    {
+        lock (Calls) Calls.Add("library " + libraryUuid);
+        return Task.FromResult(Items.GetValueOrDefault(libraryUuid, []).Select(p => p.Id with { Name = p.Id.Name + " - [ Default ]" }).ToList());
+    }
+
+    public Task<GSBC.ElvantoDisplay.Server.Songs.ProPresenterApi.Presentation> PresentationAsync(string host, int port, string uuid, CancellationToken ct)
+    {
+        lock (Calls) Calls.Add("presentation " + uuid);
+        if (uuid == FailOn)
+            return Task.FromException<GSBC.ElvantoDisplay.Server.Songs.ProPresenterApi.Presentation>(new HttpRequestException("connection refused"));
+        return Task.FromResult(Items.Values.SelectMany(v => v).First(p => p.Id.Uuid == uuid));
+    }
 }

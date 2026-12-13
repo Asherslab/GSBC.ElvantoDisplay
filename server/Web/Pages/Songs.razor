@@ -1,0 +1,189 @@
+@page "/songs"
+@implements IDisposable
+@inject Session Session
+@inject Api Api
+@inject NavigationManager Nav
+
+<PageTitle>Songs · Desk</PageTitle>
+
+@* The songs copied from ProPresenter, mostly read on a phone: find one by its name or by any line someone remembers. The
+   server searches (the words of every song are megabytes) and sends the matches; the search stays in the address, so the
+   back button comes back to it. *@
+<header class="band song-band">
+    <h1>Songs</h1>
+    <span class="sub" role="status" aria-live="polite">@Count()</span>
+    <span class="spacer"></span>
+    @if (Session.Can(Permissions.SongsManage))
+    {
+        <a class="btn quiet" href="songs/libraries">Libraries</a>
+    }
+</header>
+
+<div class="page songs-page">
+    <div class="field song-find">
+        <label for="song-find">Find a song</label>
+        <input id="song-find" type="search" value="@_query" @oninput="OnInput" placeholder="A name, or any line you remember"
+               autocomplete="off" autocapitalize="off" spellcheck="false" enterkeyhint="search" />
+    </div>
+
+    @if (_list is { Libraries.Count: > 1 })
+    {
+        <div class="song-libraries" role="group" aria-label="Library">
+            <button type="button" class="toggle" aria-pressed="@(_library is null ? "true" : "false")" @onclick="() => Choose(null)">All</button>
+            @foreach (string l in _list.Libraries)
+            {
+                <button type="button" class="toggle" aria-pressed="@(_library == l ? "true" : "false")" @onclick="() => Choose(l)">@l</button>
+            }
+        </div>
+    }
+
+    @if (_problem is not null)
+    {
+        <p class="problem" role="alert">@_problem</p>
+    }
+
+    @if (_list is null)
+    {
+        @if (_problem is null)
+        {
+            <div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div><div class="skeleton"></div>
+        }
+    }
+    else if (_list.Total == 0)
+    {
+        <div class="empty">
+            <p>No songs yet. They're copied from ProPresenter once someone chooses which of its libraries hold songs.</p>
+            @if (Session.Can(Permissions.SongsManage))
+            {
+                <a class="btn primary" href="songs/libraries">Choose libraries</a>
+            }
+        </div>
+    }
+    else if (!Shown().Any())
+    {
+        <div class="empty" role="status">
+            <p>No song has "@_shownQuery.Trim()" in its name or words@(_library is null ? "" : $" in {_library}"). Try fewer words, or the start of each.</p>
+        </div>
+    }
+    else
+    {
+        <div class="rows song-rows">
+            @foreach (SongSummary s in Shown())
+            {
+                <a class="row song-row" href="@Link(s)">
+                    <span class="song-text">
+                        <span class="title">@s.Name</span>
+                        @if (s.Preview is { } preview)
+                        {
+                            <span class="detail">@Highlight(preview)</span>
+                        }
+                    </span>
+                    @if (_library is null && _list.Libraries.Count > 1)
+                    {
+                        <span class="state song-library">@s.Library</span>
+                    }
+                </a>
+            }
+        </div>
+    }
+</div>
+
+@code {
+    SongListView? _list;
+    string? _problem, _library;
+    string _query = "", _shownQuery = "";
+    CancellationTokenSource? _typing;
+
+    [SupplyParameterFromQuery(Name = "q")] public string? Q { get; set; }
+    [SupplyParameterFromQuery(Name = "library")] public string? LibraryQuery { get; set; }
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!await Session.RequireAsync())
+            return;
+        _query = Q ?? "";
+        _library = string.IsNullOrEmpty(LibraryQuery) ? null : LibraryQuery;
+        await SearchAsync();
+    }
+
+    async Task OnInput(ChangeEventArgs e)
+    {
+        _query = e.Value?.ToString() ?? "";
+        _typing?.Cancel();
+        var typing = _typing = new CancellationTokenSource();
+        try
+        {
+            await Task.Delay(200, typing.Token);   // a search per pause, not per letter
+        }
+        catch (TaskCanceledException)
+        {
+            return;
+        }
+        await SearchAsync();
+    }
+
+    async Task SearchAsync()
+    {
+        string query = _query;
+        Result<SongListView> r = await Api.GetAsync<SongListView>($"api/songs?q={Uri.EscapeDataString(query)}");
+        if (query != _query)
+            return;   // typed on meanwhile: that search's answer is the one to show
+        _problem = r.Problem;
+        if (r.Value is { } list)
+        {
+            _list = list;
+            _shownQuery = query;
+            if (_library is not null && !list.Libraries.Contains(_library))
+                _library = null;
+        }
+        Remember();
+        StateHasChanged();
+    }
+
+    void Choose(string? library)
+    {
+        _library = library;
+        Remember();
+    }
+
+    /// <summary>The search and library in the address, without a new history entry, so back from a song returns to them.</summary>
+    void Remember() => Nav.NavigateTo(Nav.GetUriWithQueryParameters(Nav.ToAbsoluteUri("songs").ToString(), new Dictionary<string, object?>
+    {
+        ["q"] = _query.Length == 0 ? null : _query,
+        ["library"] = _library,
+    }), replace: true);
+
+    IEnumerable<SongSummary> Shown() => _list is null ? [] : _library is null ? _list.Songs : _list.Songs.Where(s => s.Library == _library);
+
+    string Count()
+    {
+        if (_list is null || _list.Total == 0)
+            return "";
+        int shown = Shown().Count();
+        return shown == _list.Total ? $"{_list.Total} songs" : $"{shown} of {_list.Total}";
+    }
+
+    string Link(SongSummary s) => _query.Length == 0 && _library is null
+        ? $"songs/{s.Id}"
+        : Nav.GetUriWithQueryParameters(Nav.ToAbsoluteUri($"songs/{s.Id}").ToString(), new Dictionary<string, object?> { ["q"] = _query.Length == 0 ? null : _query, ["library"] = _library });
+
+    /// <summary>The preview with each word that starts with a searched word in bold.</summary>
+    RenderFragment Highlight(string line) => builder =>
+    {
+        string[] terms = SongSearch.Terms(_shownQuery);
+        int seq = 0;
+        foreach ((string text, bool hit) in SongSearch.Split(line, terms))
+        {
+            if (hit)
+            {
+                builder.OpenElement(seq++, "b");
+                builder.AddContent(seq++, text);
+                builder.CloseElement();
+            }
+            else
+                builder.AddContent(seq++, text);
+        }
+    };
+
+    public void Dispose() => _typing?.Cancel();
+}
