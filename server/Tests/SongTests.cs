@@ -187,6 +187,27 @@ public sealed class SongTests(DeskFactory desk) : IClassFixture<DeskFactory>
     }
 
     [Fact]
+    public async Task ProPresenter_no_longer_listing_a_chosen_library_waits_for_a_person()
+    {
+        Library(congregational: 20);
+        await ChooseAsync(Congregational, Choir);
+        await CopyAsync();
+
+        // ProPresenter answers but lists other libraries (restarted with another library folder, say): not saved.
+        desk.ProPresenter.Libraries.RemoveAll(l => l.Uuid is Congregational or Choir);
+        await CopyAsync();
+        Assert.Equal(21, (await RowsAsync()).Count(r => r.RemovedAt is null));
+        SongSettings s = await SettingsAsync();
+        Assert.Contains("would remove 21 of the 21", s.Problem);
+        Assert.Contains("no longer lists Choir and Congregational", s.Problem);
+
+        // Unticking them is deliberate: their songs go.
+        await ChooseAsync();
+        await CopyAsync();
+        Assert.Equal(0, (await RowsAsync()).Count(r => r.RemovedAt is null));
+    }
+
+    [Fact]
     public async Task Reading_and_choosing_need_their_permissions_and_the_settings_are_checked()
     {
         Library();

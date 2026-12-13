@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using GSBC.ElvantoDisplay.Contracts;
+using GSBC.ElvantoDisplay.Server.Accounts;
 using GSBC.ElvantoDisplay.Server.Data;
 using Microsoft.EntityFrameworkCore;
 
@@ -167,15 +168,24 @@ public sealed class SongCopy(IProPresenter proPresenter, IServiceScopeFactory sc
         var byKey = rows.ToDictionary(r => (r.LibraryUuid, r.Uuid));
         var seen = read.Select(r => (r.LibraryUuid, r.Uuid)).ToHashSet();
 
-        // Gone from a library that's still chosen: counted against the limit. A library that's no longer chosen, or that
-        // ProPresenter no longer lists, goes with its songs.
+        // Gone from a library that's still chosen, whether ProPresenter still lists it or not: counted against the limit. A
+        // library ProPresenter stops listing (restarted with another library folder, its libraries renamed or moved, a fresh
+        // install) mustn't empty the song library. Only unticking a library is deliberate, and its songs go without asking.
+        HashSet<string> chosen = [.. settings.Libraries];
         List<Song> gone = rows.Where(r => r.RemovedAt is null && !seen.Contains((r.LibraryUuid, r.Uuid))).ToList();
-        int live = rows.Count(r => r.RemovedAt is null && present.Contains(r.LibraryUuid));
-        int goneFromChosen = gone.Count(r => present.Contains(r.LibraryUuid));
+        int live = rows.Count(r => r.RemovedAt is null && chosen.Contains(r.LibraryUuid));
+        int goneFromChosen = gone.Count(r => chosen.Contains(r.LibraryUuid));
         _waiting = !force && goneFromChosen > RemovalFloor && goneFromChosen > live * RemovalLimit;
         if (_waiting)
-            return $"This copy would remove {goneFromChosen} of the {live} songs in the chosen libraries, so it wasn't saved. If they really were "
-                + "removed in ProPresenter, confirm below. Otherwise check ProPresenter has the right libraries open.";
+        {
+            List<string> missing = rows.Where(r => r.RemovedAt is null && chosen.Contains(r.LibraryUuid) && !present.Contains(r.LibraryUuid))
+                .Select(r => r.Library).Distinct().Order(StringComparer.CurrentCultureIgnoreCase).ToList();
+            string why = missing.Count > 0
+                ? $"ProPresenter no longer lists {Names.List(missing)}. If it was renamed or moved, tick it again under its new name; "
+                    + "if it really was removed in ProPresenter, confirm below."
+                : "If they really were removed in ProPresenter, confirm below. Otherwise check ProPresenter has the right libraries open.";
+            return $"This copy would remove {goneFromChosen} of the {live} songs in the chosen libraries, so it wasn't saved. " + why;
+        }
 
         int added = 0, changed = 0;
         foreach (Read r in read)
