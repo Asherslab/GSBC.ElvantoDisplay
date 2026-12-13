@@ -1,21 +1,19 @@
-@page "/songs/{Id:guid}"
 @inject Session Session
 @inject Api Api
-@inject NavigationManager Nav
 
 <PageTitle>@(_song?.Name ?? "Song") · Desk</PageTitle>
 
 @* One song's words in the order they're sung. It opens on an arrangement whenever it has one (ProPresenter's own choice,
    else the one called Default, else the first), since an arrangement is how a song is sung and every part once isn't. Each
    part carries its ProPresenter group colour as a small square, as the slides do there. *@
-<header class="band song-band">
+<header class="band song-band song-head">
     <h1>@(_song?.Name ?? (_problem is null ? "" : "Song"))</h1>
     @if (_song is not null)
     {
         <span class="sub">@_song.Library</span>
     }
     <span class="spacer"></span>
-    <a class="btn quiet" href="@Back()">@(string.IsNullOrEmpty(Q) && string.IsNullOrEmpty(Library) ? "All songs" : "Back to results")</a>
+    <a class="btn quiet back" href="@BackHref">@(Searched ? "Back to results" : "All songs")</a>
 </header>
 
 <div class="page song-page">
@@ -78,8 +76,9 @@
 
 @code {
     [Parameter] public Guid Id { get; set; }
-    [SupplyParameterFromQuery(Name = "q")] public string? Q { get; set; }
-    [SupplyParameterFromQuery(Name = "library")] public string? Library { get; set; }
+    /// <summary>The list with the search it came from (phones only: on a wide screen the list is beside the song).</summary>
+    [Parameter] public string BackHref { get; set; } = "songs";
+    [Parameter] public bool Searched { get; set; }
 
     SongView? _song;
     string? _problem;
@@ -114,12 +113,4 @@
             : _song.Groups;
         return parts.Where(g => g.Slides.Count > 0);
     }
-
-    string Back() => string.IsNullOrEmpty(Q) && string.IsNullOrEmpty(Library)
-        ? "songs"
-        : Nav.GetUriWithQueryParameters(Nav.ToAbsoluteUri("songs").ToString(), new Dictionary<string, object?>
-        {
-            ["q"] = string.IsNullOrEmpty(Q) ? null : Q,
-            ["library"] = string.IsNullOrEmpty(Library) ? null : Library,
-        });
 }
