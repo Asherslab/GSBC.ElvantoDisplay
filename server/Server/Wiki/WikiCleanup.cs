@@ -34,7 +34,7 @@ public sealed class WikiCleanup(IServiceScopeFactory scopes, ILogger<WikiCleanup
                 if (removed > 0)
                     log.LogInformation("Removed {Count} wiki pictures no page uses", removed);
             }
-            catch (Exception e) when (e is not OperationCanceledException)
+            catch (Exception e) when (!stoppingToken.IsCancellationRequested)
             {
                 log.LogWarning(e, "Wiki picture cleanup failed; trying again in an hour");
             }

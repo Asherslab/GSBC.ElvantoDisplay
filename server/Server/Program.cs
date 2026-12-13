@@ -438,7 +438,7 @@ class Refresher(ElvantoClient elvanto, RunSheetCache cache, Progress progress, C
             await Checklists.RememberTypesAsync(scope.ServiceProvider.GetRequiredService<GSBC.ElvantoDisplay.Server.Data.DeskDbContext>(), types, ct);
             _typesSeen = seen;
         }
-        catch (Exception e) when (e is not OperationCanceledException)
+        catch (Exception e) when (!ct.IsCancellationRequested)
         {
             log.LogWarning(e, "couldn't save the service types");
         }
@@ -458,7 +458,9 @@ class Refresher(ElvantoClient elvanto, RunSheetCache cache, Progress progress, C
                 cache.Error = cache.Current == null ? "No upcoming service with a plan" : null;
                 await RememberTypesAsync(sched, ct);
             }
-            catch (Exception e) when (e is not OperationCanceledException)
+            // Not `e is not OperationCanceledException`: HttpClient's own timeout is a TaskCanceledException, and letting
+            // it out stopped the whole server (2026-12-13, Elvanto slow for 30 s). Only shutting down ends the loop.
+            catch (Exception e) when (!ct.IsCancellationRequested)
             {
                 // Keep serving the last good sheet.
                 cache.Error = e.Message;
