@@ -331,6 +331,64 @@ public static class Accounts
             return Results.Ok();
         });
 
+        // Roles themselves. Admin is built in: it always holds every permission and can't be renamed or removed.
+        people.MapPost("/roles/save", async (RoleRequest request, DeskDbContext db, UserManager<Person> users) =>
+        {
+            if (request.Id == Role.AdminId)
+                return Results.Json(new Problem("Admin is built in: it always holds every permission."), statusCode: StatusCodes.Status400BadRequest);
+            string name = Names.Normalise(request.Name);
+            if (Names.Problem(name) is { } bad)
+                return Results.Json(new Problem(name.Length == 0 ? "Name the role, such as Song leaders." : bad), statusCode: StatusCodes.Status400BadRequest);
+            HashSet<string> known = [.. Permissions.All.Select(p => p.Name)];
+            List<string> granted = [.. request.Permissions.Distinct()];
+            if (granted.Count == 0)
+                return Results.Json(new Problem("Tick at least one thing this role may do."), statusCode: StatusCodes.Status400BadRequest);
+            if (granted.FirstOrDefault(p => !known.Contains(p)) is { } unknown)
+                return Results.Json(new Problem($"There's no permission called {unknown}."), statusCode: StatusCodes.Status400BadRequest);
+            string lower = name.ToLowerInvariant();
+            if (await db.DeskRoles.AnyAsync(r => r.Id != request.Id && r.Name.ToLower() == lower))
+                return Results.Json(new Problem($"There's already a role called {name}."), statusCode: StatusCodes.Status400BadRequest);
+            Role role;
+            if (request.Id is { } id)
+            {
+                if (await db.DeskRoles.FindAsync(id) is not { } found)
+                    return Results.NotFound();
+                role = found;
+            }
+            else
+                db.DeskRoles.Add(role = new Role { Id = Guid.CreateVersion7() });
+            bool permissionsChanged = !role.Permissions.ToHashSet().SetEquals(granted);
+            role.Name = name;
+            role.Permissions = [.. Permissions.All.Select(p => p.Name).Where(granted.Contains)];   // in the code's order
+            await db.SaveChangesAsync();
+            // Whoever holds it picks the change up at their next check, as when their roles change.
+            if (permissionsChanged)
+                foreach (Guid holder in await db.PersonRoles.Where(pr => pr.RoleId == role.Id).Select(pr => pr.PersonId).ToListAsync())
+                    if (await users.FindByIdAsync(holder.ToString()) is { } person)
+                        await users.UpdateSecurityStampAsync(person);
+            return Results.Ok(new RoleView(role.Id, role.Name, role.Permissions, false));
+        });
+
+        people.MapPost("/roles/remove", async (RoleIdRequest request, DeskDbContext db) =>
+        {
+            if (request.RoleId == Role.AdminId)
+                return Results.Json(new Problem("Admin is built in and can't be removed."), statusCode: StatusCodes.Status400BadRequest);
+            if (await db.DeskRoles.FindAsync(request.RoleId) is not { } role)
+                return Results.NotFound();
+            // Only an unused role goes: taking access away from people is done person by person, where it's seen.
+            List<string> holders = await db.PersonRoles.Where(pr => pr.RoleId == role.Id)
+                .Join(db.Users, pr => pr.PersonId, p => p.Id, (_, p) => p.DisplayName).OrderBy(n => n).ToListAsync();
+            if (holders.Count > 0)
+                return Results.Json(new Problem($"{Names.List(holders)} {(holders.Count == 1 ? "holds" : "hold")} {role.Name}. Take it off them first."),
+                    statusCode: StatusCodes.Status400BadRequest);
+            DateTimeOffset now = DateTimeOffset.UtcNow;
+            if (await db.Invitations.AnyAsync(i => i.RoleId == role.Id && i.UsedAt == null && i.ExpiresAt > now))
+                return Results.Json(new Problem($"An invitation not yet used gives {role.Name}. Cancel it first."), statusCode: StatusCodes.Status400BadRequest);
+            db.DeskRoles.Remove(role);
+            await db.SaveChangesAsync();
+            return Results.Ok();
+        });
+
         people.MapPost("/passkeys/remove", async (RemovePasskeyRequest request, UserManager<Person> users) =>
         {
             if (await users.FindByIdAsync(request.PersonId.ToString()) is not { } person || Tokens.FromBase64Url(request.PasskeyId) is not { } id)
@@ -416,4 +474,8 @@ public static class Names
         _ when name.Any(char.IsControl) => "The name has a character that can't be shown.",
         _ => null,
     };
+
+    /// <summary>"Kim", "Kim and Lee", "Kim, Lee and Sam".</summary>
+    public static string List(IReadOnlyList<string> names) =>
+        names.Count <= 1 ? string.Concat(names) : $"{string.Join(", ", names.Take(names.Count - 1))} and {names[^1]}";
 }

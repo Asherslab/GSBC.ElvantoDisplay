@@ -754,16 +754,27 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
 .lyric-slide + .lyric-slide { margin-top: 14px; }
 .song-source { margin-top: 48px; padding-top: 14px; border-top: 1px solid var(--rule); color: var(--muted); font-size: var(--t-small); }
 
-.library-row { grid-template-columns: 18px minmax(0, 1fr) auto; cursor: pointer; }
-.library-row input[type="checkbox"] {
+/* A ticked row: a song library to copy, a permission in a role. */
+.library-row, .grant-row { grid-template-columns: 18px minmax(0, 1fr) auto; cursor: pointer; }
+:is(.library-row, .grant-row) input[type="checkbox"] {
   appearance: none; width: 18px; height: 18px; margin: 0; border: 1px solid var(--muted); background: transparent; position: relative; cursor: pointer;
 }
-.library-row input[type="checkbox"]:hover { border-color: var(--bone); }
-.library-row input[type="checkbox"]:checked { background: var(--bone); border-color: var(--bone); }
-.library-row input[type="checkbox"]:checked::after {
+:is(.library-row, .grant-row) input[type="checkbox"]:hover { border-color: var(--bone); }
+:is(.library-row, .grant-row) input[type="checkbox"]:checked { background: var(--bone); border-color: var(--bone); }
+:is(.library-row, .grant-row) input[type="checkbox"]:checked::after {
   content: ""; position: absolute; left: 4px; top: 4px; width: 8px; height: 4px; border: solid var(--ground); border-width: 0 0 2px 2px; transform: rotate(-45deg);
 }
-.library-row.dim .title { font-weight: 500; }
+.library-row.dim .title, .grant-row.dim .title { font-weight: 500; }
+.grant-row { grid-template-columns: 18px minmax(0, 1fr); }
+
+/* Roles on the people page: what each grants, in words, wrapping rather than cut off. */
+.role-row { grid-template-columns: minmax(0, 1fr) auto; }
+.role-row .grants { color: var(--muted); font-size: var(--t-small); white-space: normal; margin-top: 2px; }
+.role-edit { padding: 16px 0 20px; border-bottom: 1px solid var(--rule); }
+.role-edit .rows { margin-top: 16px; }
+.role-edit .grant-text { display: grid; gap: 2px; min-width: 0; }
+.role-edit .actions-line .muted { flex-basis: 100%; }   /* the question on its own line, its answers under it */
+.role-edit .grant-row .detail { font-size: var(--t-small); }
 
 .copy-line { font-size: var(--t-row); }
 .copy-line b { font-weight: 800; }

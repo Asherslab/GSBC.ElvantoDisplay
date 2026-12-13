@@ -128,7 +128,8 @@ when it isn't Stable.
 
 The web UI's **Songs** page lists the songs in the church's ProPresenter (21.4, at `192.168.3.221:49486`), searchable by
 name or by any line, each readable by arrangement on a phone. The server copies the chosen libraries every 30 minutes
-through ProPresenter's network API, which it only ever reads. See docs/songs.md.
+through ProPresenter's network API, which it only ever reads. See docs/songs.md. To let someone read songs without being an admin, make a role
+on the People page (Roles, New role) granting "Read the songs copied from ProPresenter" and give it to them.
 
 ## Fleet page
 

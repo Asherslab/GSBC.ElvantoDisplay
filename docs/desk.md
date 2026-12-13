@@ -95,6 +95,11 @@ impeccable skill from the first screen.
   services and their extras, history, wiki, fleet, people and roles.
 - **Songs:** the song library copied from ProPresenter's network API (read only), for song leaders on their
   phones: see [songs.md](songs.md).
+- **Roles** are made on the People page by anyone with `people.manage`: a name and the permissions it grants,
+  ticked from the list in `Permissions.All`. Admin is built in and always holds every permission. Changing a
+  role's permissions renews its holders' security stamps, so their sessions pick it up within a minute; a role is
+  removed only once nobody holds it and no unused invitation gives it. Since a people manager can make any role
+  and give it to anyone, themselves included, `people.manage` is as good as Admin: grant it like Admin.
 
 ## Roster planner
 
