@@ -220,7 +220,7 @@ public sealed class SongSettings
 
     public int Port { get; set; } = 49486;
 
-    /// <summary>ProPresenter's library uuids, as its API gives them.</summary>
+    /// <summary>ProPresenter's libraries, by name: ProPresenter 21 gives its libraries new uuids every time it starts.</summary>
     public List<string> Libraries { get; set; } = [];
 
     /// <summary>When ProPresenter was last read in full and the copy saved.</summary>
@@ -240,14 +240,15 @@ public sealed class Song
 {
     public Guid Id { get; set; }
 
-    /// <summary>The presentation's uuid in ProPresenter: unique within its library.</summary>
+    /// <summary>The presentation's uuid in ProPresenter (kept in its .pro file, so it lasts): unique within its library.</summary>
     public string Uuid { get; set; } = "";
 
     public string Name { get; set; } = "";
 
-    /// <summary>The library it is in, by name ("Congregational") and uuid.</summary>
+    /// <summary>The library it is in, by name ("Congregational"): how a library is known, as its uuid doesn't last.</summary>
     public string Library { get; set; } = "";
 
+    /// <summary>The library's uuid when last copied. ProPresenter 21 makes up new ones every time it starts: never match on it.</summary>
     public string LibraryUuid { get; set; } = "";
 
     /// <summary>Its groups and arrangements, as JSON (Songs/SongCopy.cs, <c>SongContent</c>).</summary>
@@ -873,7 +874,7 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
         builder.Entity<Song>(e =>
         {
             e.ToTable("Songs");
-            e.HasIndex(x => new { x.LibraryUuid, x.Uuid }).IsUnique();   // a .pro copied in Finder keeps its uuid
+            e.HasIndex(x => new { x.Library, x.Uuid }).IsUnique();   // a .pro copied in Finder keeps its uuid
         });
         builder.Entity<OAuthClient>(e => e.ToTable("OAuthClients"));
         builder.Entity<KnownServiceType>(e => e.ToTable("ServiceTypes"));

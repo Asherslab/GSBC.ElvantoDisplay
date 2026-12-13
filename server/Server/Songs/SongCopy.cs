@@ -136,9 +136,10 @@ public sealed class SongCopy(IProPresenter proPresenter, IServiceScopeFactory sc
         {
             List<ProPresenterApi.Library> libraries = await proPresenter.LibrariesAsync(settings.Host, settings.Port, ct);
             List<(ProPresenterApi.Library Library, List<ProPresenterApi.Item> Items)> chosen = [];
-            foreach (ProPresenterApi.Library l in libraries.Where(l => settings.Libraries.Contains(l.Uuid)).DistinctBy(l => l.Uuid))
+            // By name: ProPresenter 21 gives its libraries new uuids every time it starts.
+            foreach (ProPresenterApi.Library l in libraries.Where(l => settings.Libraries.Contains(l.Name)).DistinctBy(l => l.Name))
             {
-                present.Add(l.Uuid);
+                present.Add(l.Name);
                 chosen.Add((l, (await proPresenter.LibraryAsync(settings.Host, settings.Port, l.Uuid, ct)).DistinctBy(i => i.Uuid).ToList()));
             }
             _total = chosen.Sum(c => c.Items.Count);
@@ -165,20 +166,20 @@ public sealed class SongCopy(IProPresenter proPresenter, IServiceScopeFactory sc
     {
         DateTimeOffset now = DateTimeOffset.UtcNow;
         List<Song> rows = await db.Songs.ToListAsync(ct);
-        var byKey = rows.ToDictionary(r => (r.LibraryUuid, r.Uuid));
-        var seen = read.Select(r => (r.LibraryUuid, r.Uuid)).ToHashSet();
+        var byKey = rows.ToDictionary(r => (r.Library, r.Uuid));
+        var seen = read.Select(r => (r.Library, r.Uuid)).ToHashSet();
 
         // Gone from a library that's still chosen, whether ProPresenter still lists it or not: counted against the limit. A
         // library ProPresenter stops listing (restarted with another library folder, its libraries renamed or moved, a fresh
         // install) mustn't empty the song library. Only unticking a library is deliberate, and its songs go without asking.
         HashSet<string> chosen = [.. settings.Libraries];
-        List<Song> gone = rows.Where(r => r.RemovedAt is null && !seen.Contains((r.LibraryUuid, r.Uuid))).ToList();
-        int live = rows.Count(r => r.RemovedAt is null && chosen.Contains(r.LibraryUuid));
-        int goneFromChosen = gone.Count(r => chosen.Contains(r.LibraryUuid));
+        List<Song> gone = rows.Where(r => r.RemovedAt is null && !seen.Contains((r.Library, r.Uuid))).ToList();
+        int live = rows.Count(r => r.RemovedAt is null && chosen.Contains(r.Library));
+        int goneFromChosen = gone.Count(r => chosen.Contains(r.Library));
         _waiting = !force && goneFromChosen > RemovalFloor && goneFromChosen > live * RemovalLimit;
         if (_waiting)
         {
-            List<string> missing = rows.Where(r => r.RemovedAt is null && chosen.Contains(r.LibraryUuid) && !present.Contains(r.LibraryUuid))
+            List<string> missing = rows.Where(r => r.RemovedAt is null && chosen.Contains(r.Library) && !present.Contains(r.Library))
                 .Select(r => r.Library).Distinct().Order(StringComparer.CurrentCultureIgnoreCase).ToList();
             string why = missing.Count > 0
                 ? $"ProPresenter no longer lists {Names.List(missing)}. If it was renamed or moved, tick it again under its new name; "
@@ -192,8 +193,9 @@ public sealed class SongCopy(IProPresenter proPresenter, IServiceScopeFactory sc
         {
             string content = JsonSerializer.Serialize(r.Content);
             string hash = Hash(r.Name, r.Library, content);
-            if (byKey.TryGetValue((r.LibraryUuid, r.Uuid), out Song? row))
+            if (byKey.TryGetValue((r.Library, r.Uuid), out Song? row))
             {
+                row.LibraryUuid = r.LibraryUuid;   // today's; not part of the song
                 if (row.Hash != hash)
                 {
                     (row.Name, row.Library, row.Content, row.Hash, row.UpdatedAt) = (r.Name, r.Library, content, hash, now);

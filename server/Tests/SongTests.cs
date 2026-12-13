@@ -49,12 +49,13 @@ public sealed class SongTests(DeskFactory desk) : IClassFixture<DeskFactory>
         pp.Items[Scripture] = [Song("J", "John 3:16", ("Reading", ["For God so loved the world"]))];
     }
 
+    /// <summary>Ticks libraries, given by their uuid in the fake ProPresenter now; the settings keep their names.</summary>
     async Task ChooseAsync(params string[] libraries)
     {
         using IServiceScope scope = desk.Services.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<DeskDbContext>();
         SongSettings s = await db.SongSettings.FindAsync(SongSettings.Only) ?? db.SongSettings.Add(new SongSettings()).Entity;
-        s.Libraries = [.. libraries];
+        s.Libraries = [.. libraries.Select(u => desk.ProPresenter.Libraries.Single(l => l.Uuid == u).Name)];
         await db.SaveChangesAsync();
     }
 
@@ -187,6 +188,32 @@ public sealed class SongTests(DeskFactory desk) : IClassFixture<DeskFactory>
     }
 
     [Fact]
+    public async Task ProPresenter_restarting_with_new_library_uuids_keeps_every_song()
+    {
+        Library();
+        await ChooseAsync(Congregational, Choir);
+        await CopyAsync();
+        Dictionary<string, Guid> ids = (await RowsAsync()).ToDictionary(r => r.Uuid, r => r.Id);
+
+        // ProPresenter 21 makes up new library uuids every time it starts; the presentations keep theirs.
+        FakeProPresenter pp = desk.ProPresenter;
+        foreach ((string old, string fresh) in new[] { (Congregational, "11111111-0000-0000-0000-000000000001"), (Choir, "11111111-0000-0000-0000-000000000002") })
+        {
+            int i = pp.Libraries.FindIndex(l => l.Uuid == old);
+            pp.Libraries[i] = pp.Libraries[i] with { Uuid = fresh };
+            pp.Items[fresh] = pp.Items[old];
+            pp.Items.Remove(old);
+        }
+        await CopyAsync();
+
+        List<Song> rows = await RowsAsync();
+        Assert.Null((await SettingsAsync()).Problem);
+        Assert.All(rows, r => Assert.Null(r.RemovedAt));
+        Assert.Equal(ids, rows.ToDictionary(r => r.Uuid, r => r.Id));   // the same rows, so saved links still open
+        Assert.Equal("11111111-0000-0000-0000-000000000002", rows.Single(r => r.Uuid == "D").LibraryUuid);
+    }
+
+    [Fact]
     public async Task ProPresenter_no_longer_listing_a_chosen_library_waits_for_a_person()
     {
         Library(congregational: 20);
@@ -225,9 +252,9 @@ public sealed class SongTests(DeskFactory desk) : IClassFixture<DeskFactory>
 
         Assert.Equal(HttpStatusCode.BadRequest, (await Post(manager, "/api/songs/settings", new SongSettingsRequest("http://192.168.3.221", 49486, []))).StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, (await Post(manager, "/api/songs/settings", new SongSettingsRequest("192.168.3.221", 0, []))).StatusCode);
-        SongSettingsView saved = await (await Post(manager, "/api/songs/settings", new SongSettingsRequest(" 192.168.3.50 ", 50001, [Choir]))).JsonAsync<SongSettingsView>();
+        SongSettingsView saved = await (await Post(manager, "/api/songs/settings", new SongSettingsRequest(" 192.168.3.50 ", 50001, ["Choir"]))).JsonAsync<SongSettingsView>();
         Assert.Equal(("192.168.3.50", 50001), (saved.Host, saved.Port));
-        Assert.Equal([Choir], saved.Chosen);
+        Assert.Equal(["Choir"], saved.Chosen);
 
         // The save starts a copy of the chosen library.
         for (int i = 0; i < 100 && !(await RowsAsync()).Any(r => r.Uuid == "D" && r.RemovedAt is null); i++)

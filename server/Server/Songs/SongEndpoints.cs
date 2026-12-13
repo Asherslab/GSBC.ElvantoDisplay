@@ -52,7 +52,7 @@ public static partial class SongEndpoints
             if (request.Port is < 1 or > 65535)
                 return Results.Json(new Problem("The port is a number from 1 to 65535: ProPresenter shows it in Preferences, Network."),
                     statusCode: StatusCodes.Status400BadRequest);
-            if (request.Libraries.Count > 200 || request.Libraries.Any(l => l.Length is 0 or > 100))
+            if (request.Libraries.Count > 200 || request.Libraries.Any(l => l.Length is 0 or > 200))
                 return Results.Json(new Problem("Those aren't ProPresenter libraries."), statusCode: StatusCodes.Status400BadRequest);
 
             SongSettings settings = await db.SongSettings.FindAsync([SongSettings.Only], ct) ?? db.SongSettings.Add(new SongSettings()).Entity;
@@ -88,9 +88,7 @@ public static partial class SongEndpoints
     {
         SongSettings settings = await db.SongSettings.AsNoTracking().FirstOrDefaultAsync(ct) ?? new SongSettings();
         Dictionary<string, int> counts = await db.Songs.AsNoTracking().Where(s => s.RemovedAt == null)
-            .GroupBy(s => s.LibraryUuid).Select(g => new { g.Key, Count = g.Count() }).ToDictionaryAsync(x => x.Key, x => x.Count, ct);
-        Dictionary<string, string> copiedNames = await db.Songs.AsNoTracking()
-            .GroupBy(s => s.LibraryUuid).Select(g => new { g.Key, Name = g.Max(s => s.Library) }).ToDictionaryAsync(x => x.Key, x => x.Name ?? "", ct);
+            .GroupBy(s => s.Library).Select(g => new { g.Key, Count = g.Count() }).ToDictionaryAsync(x => x.Key, x => x.Count, ct);
 
         string? version = null;
         List<SongLibraryView>? libraries = null;
@@ -100,23 +98,23 @@ public static partial class SongEndpoints
         {
             version = await proPresenter.VersionAsync(settings.Host, settings.Port, wait.Token);
             libraries = (await proPresenter.LibrariesAsync(settings.Host, settings.Port, wait.Token))
-                .DistinctBy(l => l.Uuid)
-                .Select(l => new SongLibraryView(l.Uuid, l.Name, counts.GetValueOrDefault(l.Uuid)))
+                .DistinctBy(l => l.Name)
+                .Select(l => new SongLibraryView(l.Name, counts.GetValueOrDefault(l.Name)))
                 .ToList();
-            // Chosen, but no longer in ProPresenter: shown so it can be unticked, named as it was when last copied.
-            libraries.AddRange(settings.Libraries.Where(u => libraries.All(l => l.Uuid != u))
-                .Select(u => new SongLibraryView(u, copiedNames.GetValueOrDefault(u, "A library no longer in ProPresenter"), counts.GetValueOrDefault(u), Missing: true)));
+            // Chosen, but no longer in ProPresenter (renamed, say): shown so it can be unticked.
+            libraries.AddRange(settings.Libraries.Where(n => libraries.All(l => l.Name != n))
+                .Select(n => new SongLibraryView(n, counts.GetValueOrDefault(n), Missing: true)));
         }
         catch (Exception) when (!ct.IsCancellationRequested)
         {
-            // Not answering: the page says so, and shows the chosen libraries by the names they were copied under.
+            // Not answering: the page says so, and shows the chosen libraries.
             libraries = null;
         }
         if (libraries is null)
             version = null;
 
         return new SongSettingsView(settings.Host, settings.Port, version, libraries ?? settings.Libraries
-                .Select(u => new SongLibraryView(u, copiedNames.GetValueOrDefault(u, "A library not copied yet"), counts.GetValueOrDefault(u)))
+                .Select(n => new SongLibraryView(n, counts.GetValueOrDefault(n)))
                 .ToList(),
             settings.Libraries, copy.Status(settings));
     }

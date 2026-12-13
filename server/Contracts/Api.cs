@@ -572,14 +572,16 @@ public sealed record SongArrangementView(string Uuid, string Name, IReadOnlyList
 
 /// <summary>
 /// Where ProPresenter is, which of its libraries are copied, and how the last copy went. <see cref="Version"/> is null when
-/// ProPresenter didn't answer just now; <see cref="Libraries"/> are then only the chosen ones, by the names they were copied
-/// under, and otherwise ProPresenter's own as it lists them, plus any chosen one it no longer lists.
+/// ProPresenter didn't answer just now; <see cref="Libraries"/> are then only the chosen ones, and otherwise ProPresenter's own as it lists them, plus any chosen one it no longer lists.
 /// </summary>
 public sealed record SongSettingsView(string Host, int Port, string? Version, IReadOnlyList<SongLibraryView> Libraries,
     IReadOnlyList<string> Chosen, SongCopyStatus Status);
 
-/// <summary>A ProPresenter library, and how many of its songs the song library holds now. <see cref="Missing"/>: chosen, but ProPresenter no longer lists it.</summary>
-public sealed record SongLibraryView(string Uuid, string Name, int Songs, bool Missing = false);
+/// <summary>
+/// A ProPresenter library, and how many of its songs the song library holds now. <see cref="Missing"/>: chosen, but ProPresenter
+/// no longer lists it. Known by its name: ProPresenter 21 gives its libraries new uuids every time it starts.
+/// </summary>
+public sealed record SongLibraryView(string Name, int Songs, bool Missing = false);
 
 /// <summary>
 /// The copy: running (with <see cref="Done"/> of <see cref="Total"/> presentations read), or how the last one went. A failed
@@ -589,7 +591,7 @@ public sealed record SongLibraryView(string Uuid, string Name, int Songs, bool M
 public sealed record SongCopyStatus(bool Running, int Done, int Total, DateTimeOffset? LastAt, DateTimeOffset? LastTriedAt, string? Problem,
     int Songs, int Added, int Changed, int Removed, bool Waiting = false);
 
-/// <summary>Saves where ProPresenter is and which libraries (by uuid) are copied; a change starts a copy.</summary>
+/// <summary>Saves where ProPresenter is and which libraries (by name) are copied; a change starts a copy.</summary>
 public sealed record SongSettingsRequest(string Host, int Port, IReadOnlyList<string> Libraries);
 
 /// <summary>Copy the songs again now. <see cref="Force"/>: save the copy even if it removes most of a library's songs.</summary>

@@ -41,7 +41,10 @@ Rules that keep a bad read from emptying the library:
 That last rule is the safety net for a ProPresenter showing a different set of songs: a fresh install, or the cloud
 version with another workspace open (below).
 
-A song's row keys on its library and presentation uuid together: a `.pro` file copied in Finder keeps its uuid.
+A song's row keys on its library's **name** and its presentation uuid together: a `.pro` file copied in Finder keeps its
+uuid. Libraries are chosen and matched by name too, because ProPresenter 21 makes up new library uuids every time it starts
+(seen 13 December 2026: a restart gave every library a new uuid, and the copy then took every song as gone). Presentation
+uuids live in the `.pro` files and last. Renaming a library in ProPresenter means ticking it again under its new name.
 
 ## What ProPresenter 21.4 sends
 
