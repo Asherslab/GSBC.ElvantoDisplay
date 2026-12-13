@@ -36,6 +36,9 @@ public sealed record PersonRequest(Guid PersonId);
 public sealed record PersonRolesRequest(Guid PersonId, IReadOnlyList<Guid> RoleIds);
 public sealed record RemovePasskeyRequest(Guid PersonId, string PasskeyId);
 public sealed record InvitationIdRequest(Guid InvitationId);
+/// <summary>Make a role (no id) or change one: its name and the permissions it grants. Admin can't be changed.</summary>
+public sealed record RoleRequest(Guid? Id, string? Name, IReadOnlyList<string> Permissions);
+public sealed record RoleIdRequest(Guid RoleId);
 
 // --- Screens (the fleet) and their enrolment ----------------------------------------------------------------------------
 
