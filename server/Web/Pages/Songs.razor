@@ -4,6 +4,7 @@
 @inject Session Session
 @inject Api Api
 @inject NavigationManager Nav
+@inject IJSRuntime Js
 
 @if (Id is null)
 {
@@ -78,7 +79,7 @@
         <div class="rows song-rows">
             @foreach (SongSummary s in Shown())
             {
-                <a class="row song-row" href="@Link(s)" aria-current="@(s.Id == Id ? "page" : null)">
+                <a class="row song-row" href="@Link(s)" aria-current="@(s.Id == Showing() ? "page" : null)">
                     <span class="song-text">
                         <span class="title">@s.Name</span>
                         @if (s.Preview is { } preview)
@@ -97,11 +98,11 @@
 </div>
 </div>
 <div class="songs-reading">
-    @if (Id is { } id)
+    @if (Showing() is { } id)
     {
-        <SongDetail Id="id" BackHref="@ListLink()" Searched="@(_query.Length > 0 || _library is not null)" />
+        <SongDetail Id="id" BackHref="@ListLink()" Searched="@(_query.Length > 0 || _library is not null)" Titled="@(Id is not null)" />
     }
-    else
+    else if (_list is not null && _list.Total > 0)
     {
         <p class="songs-choose">Choose a song to read its words here.</p>
     }
@@ -110,6 +111,8 @@
 
 @code {
     [Parameter] public Guid? Id { get; set; }
+    /// <summary>Whether the list and a song sit side by side (the same width as the CSS), so the first song fills the space.</summary>
+    bool _wide;
 
     SongListView? _list;
     string? _problem, _library;
@@ -123,6 +126,14 @@
     {
         if (!await Session.RequireAsync())
             return;
+        try
+        {
+            await using IJSObjectReference songs = await Js.InvokeAsync<IJSObjectReference>("import", "./js/songs.js");
+            _wide = await songs.InvokeAsync<bool>("wide");
+        }
+        catch (JSException)
+        {
+        }
         _query = Q ?? "";
         _library = string.IsNullOrEmpty(LibraryQuery) ? null : LibraryQuery;
         await SearchAsync();
@@ -180,6 +191,9 @@
         });
 
     string ListLink() => WithSearch("songs");
+
+    /// <summary>The open song; on a wide screen with none open, the first in the list (it follows the search).</summary>
+    Guid? Showing() => Id ?? (_wide ? Shown().FirstOrDefault()?.Id : null);
 
     IEnumerable<SongSummary> Shown() => _list is null ? [] : _library is null ? _list.Songs : _list.Songs.Where(s => s.Library == _library);
 
