@@ -17,6 +17,21 @@ assigned on the server (never on the card), so screens can be swapped or reassig
 
 Stations are data, not code: another ministry can become a checklist station later.
 
+A station change, or a rename, on the Fleet page reaches the screen at once over its event stream (`me` and `cl`): no
+restart.
+
+### Directing from a station's screen
+
+Someone who mixes and directs needn't juggle two screens (asked for 2026-12-19). A station's screen shows the
+Director's overview for the service on show, its own station's tasks a card in it, when:
+
+- **the roster says so:** whoever is rostered on its station is on Director too, for that service; or
+- **someone chose it on the screen:** "Direct this service" at the top of its checklist (`POST /device/director`).
+
+While directing, the bar says why and offers "Back to Mixer", which wins over the roster. A choice is for that service
+only: the next one goes by its roster again. The server decides (Checklists/ScreenChecklists.cs, `RoleAsync`), so
+ticks and checks from a directing screen count as the Director's. The Director's own screen has no switch.
+
 ### What the screen shows when
 
 A screen with a station has two tabs, Schedule and Checklist, and stays on whichever is showing until someone taps
