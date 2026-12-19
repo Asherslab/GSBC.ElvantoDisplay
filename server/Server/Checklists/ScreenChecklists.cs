@@ -38,13 +38,45 @@ public static class ScreenChecklists
 {
     static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = null };
 
+    /// <summary>
+    /// A screen's station, and the one it acts as for the current service: the Director's (the overview station) when
+    /// whoever is rostered on its station is on Director too (they mix and direct, say), or when the screen chose to for
+    /// this service; its own otherwise, or when it chose to go back. Mode, for the screen's switch: "" when it can't direct
+    /// (no station, it is the Director's, no service, no Director station), else "auto" (directing: the roster), "on"
+    /// (directing: chosen), "off" (chose not to, though the roster says both) or "no" (not directing).
+    /// </summary>
+    internal sealed record ScreenRole(Station? Own, Station? Acting, string Mode);
+
+    internal static async Task<ScreenRole> RoleAsync(DeskDbContext db, RunSheetCache cache, Guid deviceId, CancellationToken ct = default)
+    {
+        var device = await db.Devices.AsNoTracking().Where(d => d.Id == deviceId)
+            .Select(d => new { d.StationId, d.DirectorService, d.Directing }).FirstOrDefaultAsync(ct);
+        if (device?.StationId is not { } stationId || await db.Stations.AsNoTracking().FirstOrDefaultAsync(s => s.Id == stationId, ct) is not { } own)
+            return new(null, null, "");
+        if (own.Kind == StationKind.Overview || Checklists.Current(cache) is not { } service
+            || await db.Stations.AsNoTracking().Where(s => s.Kind == StationKind.Overview).OrderBy(s => s.Order).FirstOrDefaultAsync(ct) is not { } director)
+            return new(own, own, "");
+        List<RosterPosition> roster = cache.Roster.FirstOrDefault(r => r.Id == service.Id)?.Positions ?? [];
+        bool both = Names(roster, own.Name).Overlaps(Names(roster, director.Name));
+        bool directing = device.DirectorService == service.Id ? device.Directing : both;
+        string mode = device.DirectorService == service.Id ? (device.Directing ? "on" : both ? "off" : "no") : both ? "auto" : "no";
+        return new(own, directing ? director : own, mode);
+    }
+
+    /// <summary>The people rostered on the position named like the station.</summary>
+    static HashSet<string> Names(IEnumerable<RosterPosition> roster, string station) =>
+        [.. roster.Where(p => Key(p.Position) == Key(station)).SelectMany(p => p.Names).Where(n => n.Length > 0)];
+
+    static string Key(string s) => new([.. s.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant)]);
+
     /// <summary>The screen's checklist and its version, or null: it has no station.</summary>
     internal static async Task<(object Body, string Version)?> ForAsync(DeskDbContext db, RunSheetCache cache, WikiLinks links, Guid deviceId,
         GSBC.ElvantoDisplay.Server.Rosters.IRosterSource? rosters = null, CancellationToken ct = default)
     {
-        if (await db.Devices.AsNoTracking().Where(d => d.Id == deviceId).Select(d => d.StationId).FirstOrDefaultAsync(ct) is not { } stationId
-            || await db.Stations.AsNoTracking().FirstOrDefaultAsync(s => s.Id == stationId, ct) is not { } station)
+        ScreenRole role = await RoleAsync(db, cache, deviceId, ct);
+        if (role.Acting is not { } station)
             return null;
+        Guid stationId = station.Id;
         bool overview = station.Kind == StationKind.Overview;
         var body = new Dictionary<string, object?>
         {
@@ -52,6 +84,12 @@ public static class ScreenChecklists
             ["station"] = Html.Ascii(station.Name), ["colour"] = station.Colour, ["who"] = "", ["kind"] = overview ? "overview" : "checklist",
             ["tasks"] = Array.Empty<object>(),
         };
+        // The switch on a station's screen: its own station, and how it's directing (absent: it can't).
+        if (role.Mode.Length > 0)
+        {
+            body["home"] = Html.Ascii(role.Own!.Name);
+            body["dir"] = role.Mode;
+        }
         if (Checklists.Current(cache) is { } service)
         {
             ChecklistView view = await Checklists.ResolveAsync(db, service);
@@ -111,7 +149,6 @@ public static class ScreenChecklists
     /// <summary>Who is rostered on the position named like the station, for its screen ("" if nobody).</summary>
     internal static string Who(IEnumerable<RosterPosition> roster, string station)
     {
-        static string Key(string s) => new([.. s.Where(char.IsLetterOrDigit).Select(char.ToLowerInvariant)]);
         string key = Key(station);
         return Html.Ascii(string.Join(", ", roster.Where(p => Key(p.Position) == key).SelectMany(p => p.Names).Distinct()));
     }
@@ -156,6 +193,23 @@ public static class ScreenChecklists
             changes.Signal();
             return Results.NoContent();
         });
+
+        // A station's screen directing this service (its person mixes and directs, say), or going back to its station.
+        screen.MapPost("/director", async (ScreenDirector r, HttpContext http, DeskDbContext db, RunSheetCache cache, Changes changes, ILogger<ScreenDirector> log) =>
+        {
+            if (DeviceAuthentication.DeviceId(http.User) is not { } id || await db.Devices.FindAsync(id) is not { } device)
+                return Results.Unauthorized();
+            if (Checklists.Current(cache) is not { } service || service.Id != r.Service)
+                return Results.Json(new { error = "That service isn't on show any more." }, statusCode: StatusCodes.Status409Conflict);
+            if ((await RoleAsync(db, cache, id, http.RequestAborted)).Mode.Length == 0)
+                return Results.Json(new { error = "This screen can't direct: it has no station, or is the Director's, or there's no Director station." },
+                    statusCode: StatusCodes.Status409Conflict);
+            (device.DirectorService, device.Directing) = (service.Id, r.On);
+            await db.SaveChangesAsync();
+            log.LogInformation("screen {Name}: {What} for {Service}", device.Name, r.On ? "directing" : "its own station", service.Name);
+            changes.Signal();
+            return Results.NoContent();
+        });
     }
 
     /// <summary>
@@ -189,11 +243,14 @@ public static class ScreenChecklists
         return Results.NoContent();
     }
 
+    /// <summary>The station the screen acts as now: the Director's while it directs (<see cref="RoleAsync"/>).</summary>
     static async Task<Station?> StationAsync(HttpContext http, DeskDbContext db) =>
         DeviceAuthentication.DeviceId(http.User) is { } id
-        && await db.Devices.AsNoTracking().Where(d => d.Id == id).Select(d => d.StationId).FirstOrDefaultAsync() is { } sid
-            ? await db.Stations.FindAsync(sid)
+            ? (await RoleAsync(db, http.RequestServices.GetRequiredService<RunSheetCache>(), id, http.RequestAborted)).Acting
             : null;
+
+    /// <summary>The screen's switch: direct this service (or not), whatever the roster says. For the current service only.</summary>
+    public sealed record ScreenDirector(string Service, bool On);
 
     /// <summary>A screen's tick. At: Unix seconds when it was ticked, for one queued while offline (0: now).</summary>
     public sealed record ScreenTick(string Service, Guid Task, bool Done, long At = 0);

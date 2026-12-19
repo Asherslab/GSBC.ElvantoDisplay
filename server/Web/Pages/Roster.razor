@@ -133,6 +133,11 @@
                                         <button class="link" @onclick="() => SkipAsync(row, !row.Skipped)" disabled="@_busy"
                                                 title="@(row.Skipped ? "There is a service this week after all" : "No service this week: nothing to roster")">@(row.Skipped ? "There is one" : "No service?")</button>
                                     }
+                                    @if (!row.Past && !row.Skipped && row.Cells.Any(c => Shown(c).Any()))
+                                    {
+                                        <button class="link" @onclick="() => ToggleSharing(row)" aria-expanded="@(_sharing == row.Key ? "true" : "false")"
+                                                title="This service for the team's chat: names only, nothing a planner sees">Share</button>
+                                    }
                                 </div></th>
                                 @if (row.Skipped)
                                 {
@@ -158,6 +163,22 @@
                                     }
                                 }
                             </tr>
+                            @if (_sharing == row.Key)
+                            {
+                                <tr class="picker-row">
+                                    <td colspan="@(_view.Columns.Count + 1)">
+                                        <div class="picker share-row" role="group" aria-label="Share @row.Name, @row.Date.ToString("d MMMM", Au)">
+                                            <div class="picker-head">
+                                                <span><b>Share</b> · @row.Date.ToString("dddd d MMMM", Au) · @row.Name</span>
+                                                <span class="spacer"></span>
+                                                <button class="btn quiet small" @onclick="() => ShareServiceAsync(row)">As a picture</button>
+                                                <button class="btn quiet small" @onclick="() => CopyServiceAsync(row)">As text</button>
+                                                <button class="btn quiet small" @onclick="() => _sharing = null">Close</button>
+                                            </div>
+                                        </div>
+                                    </td>
+                                </tr>
+                            }
                             @if (_open is { } o && o.Key == row.Key)
                             {
                                 <tr class="picker-row">
@@ -337,6 +358,7 @@
         _month = DateOnly.TryParseExact((M ?? "") + "-01", "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateOnly m) ? m : ThisMonth;
         _view = null;
         _open = null;
+        _sharing = null;
         _said = null;
         await LoadAsync();
     }
@@ -410,6 +432,26 @@
         if (_next is not { } n || _share is null) return;
         string title = n.Day == Today.AddDays(1) ? $"Tomorrow, {n.Day.ToString("dddd d MMMM", Au)}" : n.Day.ToString("dddd d MMMM", Au);
         await ShareAsync(Spec(title, n.View.Department, n.View, n.Rows), $"roster-{n.Day:yyyy-MM-dd}.png");
+    }
+
+    // One service: a Christmas service, say, after changing it.
+    string? _sharing;
+
+    void ToggleSharing(RosterRow row) => _sharing = _sharing == row.Key ? null : row.Key;
+
+    async Task ShareServiceAsync(RosterRow row)
+    {
+        if (_view is null || _share is null) return;
+        await ShareAsync(Spec(row.Name, $"{row.Date.ToString("dddd d MMMM", Au)}, {When.Time(row.Start)}", _view, [row]),
+            $"roster-{row.Date:yyyy-MM-dd}-{row.Start.ToLocalTime():HHmm}.png");
+    }
+
+    async Task CopyServiceAsync(RosterRow row)
+    {
+        System.Text.StringBuilder text = new($"{row.Name}, {row.Date.ToString("dddd d MMMM", Au)}, {When.Time(row.Start)}\n");
+        foreach (RosterCell c in row.Cells.Where(c => Shown(c).Any()))
+            text.Append($"{c.Column}: {string.Join(", ", Shown(c))}\n");
+        await CopyTextAsync(text.ToString().TrimEnd(), "Copied: paste it in the chat.");
     }
 
     async Task ShareAsync(object spec, string file)

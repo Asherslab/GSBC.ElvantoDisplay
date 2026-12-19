@@ -218,6 +218,9 @@ screens.MapGet("/events", async (HttpContext http, RunSheetCache cache, Progress
                 // Its checklist's version ("" for none): when it differs from its copy's, it fetches /device/checklist.
                 var checklist = await ScreenChecklists.ForAsync(db, cache, links, screen, rosters, ct);
                 json = $"{json[..^1]},\"cl\":{JsonSerializer.Serialize(checklist?.Version ?? "")}}}";
+                // Who it is, as the fleet page names it ("Mixer screen (Mixer)"): it shows it, and changes at once when renamed.
+                string? stationName = row.StationId is { } sid ? await db.Stations.AsNoTracking().Where(x => x.Id == sid).Select(x => x.Name).FirstOrDefaultAsync(ct) : null;
+                json = $"{json[..^1]},\"me\":{JsonSerializer.Serialize(Html.Ascii(stationName is { Length: > 0 } ? $"{row.Name} ({stationName})" : row.Name))}}}";
             }
             // A command rides in the state line, which then goes even if the state hasn't changed.
             var commands = device is { } id ? await DeviceCommands.DueAsync(db, id, sent, ct) : [];

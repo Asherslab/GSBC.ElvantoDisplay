@@ -195,7 +195,7 @@ public static partial class DeviceFlow
             return denied > 0 ? Results.Ok() : Results.NotFound();
         });
 
-        fleet.MapPost("/update", async (UpdateDeviceRequest request, DeskDbContext db) =>
+        fleet.MapPost("/update", async (UpdateDeviceRequest request, DeskDbContext db, FleetSignal signal) =>
         {
             string name = Names.Normalise(request.Name);
             if (Names.Problem(name) is { } problem)
@@ -209,6 +209,7 @@ public static partial class DeviceFlow
             device.Name = name;
             device.StationId = request.StationId;
             await db.SaveChangesAsync();
+            signal.Signal();   // its event stream says so now: a new station's checklist, its new name
             return Results.Ok();
         });
 

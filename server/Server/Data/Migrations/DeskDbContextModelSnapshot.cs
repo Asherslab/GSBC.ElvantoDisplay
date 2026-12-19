@@ -118,6 +118,12 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                     b.Property<string>("Channel")
                         .HasColumnType("text");
 
+                    b.Property<bool>("Directing")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("DirectorService")
+                        .HasColumnType("text");
+
                     b.Property<string>("Firmware")
                         .HasColumnType("text");
 
