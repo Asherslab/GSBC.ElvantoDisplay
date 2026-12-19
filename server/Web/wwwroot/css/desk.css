@@ -566,6 +566,9 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
   .roster th.when { min-width: 132px; position: sticky; left: 0; z-index: 1; background: var(--ground); box-shadow: 1px 0 0 var(--rule); padding-left: 0; }
   .roster tr.now th.when { background: var(--raised); }
   .roster .when .svc { font-size: 0.75rem; }
+  /* A picker or share bar under a service stays in view, the width of the screen, while the table is wider. */
+  .roster .picker-row .picker { position: sticky; left: 0; max-width: calc(100vw - 2 * var(--pad)); box-sizing: border-box; }
+  .roster .picker-row td { padding-left: 0; }
   .roster td { min-width: 112px; padding-left: 12px; }
   .roster td:has(> .cell) { padding-left: 0; }
   .roster .cell { padding-left: 12px; }
