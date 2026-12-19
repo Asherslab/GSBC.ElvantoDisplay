@@ -201,10 +201,16 @@ public sealed class RosterTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.DoesNotContain(save, p => p.PersonId == "ben" && annDays.Contains(p.Date));
         List<DateOnly> annOrdered = [.. annDays.Order()];
         Assert.All(annOrdered.Zip(annOrdered.Skip(1)), d => Assert.True(d.Second.DayNumber - d.First.DayNumber >= 14));
-        // Fay, a Mixer and a Director, mostly on Director.
-        Assert.True(save.Count(p => p.PersonId == "fay" && p.PositionId.EndsWith("/Director")) >= save.Count(p => p.PersonId == "fay" && p.PositionId.EndsWith("/Mixer")));
         // Two months: both filled.
         Assert.Equal(2, save.Select(p => (p.Date.Year, p.Date.Month)).Distinct().Count());
+        // A preference moves someone: Fay, a Mixer and a Director (left alone, nearly always Director here), preferring
+        // Mixer, has more of her turns there. Weighed on its own: the four hard rules above leave this team of eight
+        // about one way to fill each month, so a soft rule has nothing to choose between (19 Dec 2026: no change either way).
+        save = Plan(data, personRules: [R("fay", RosterRuleKinds.PreferPosition, "Mixer")]).Fill(year, month, redo: false, "Tester", months: 2).Save;
+        List<RosterPick> unweighed = Plan(data).Fill(year, month, redo: false, "Tester", months: 2).Save;
+        double Share(List<RosterPick> picks) => picks.Count(p => p.PersonId == "fay" && p.PositionId.EndsWith("/Mixer"))
+            / (double)Math.Max(1, picks.Count(p => p.PersonId == "fay"));
+        Assert.True(Share(save) > Share(unweighed), $"Fay on Mixer: {Share(save):P0} with the preference, {Share(unweighed):P0} without");
     }
 
     [Fact]
