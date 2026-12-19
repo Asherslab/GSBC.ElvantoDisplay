@@ -19,6 +19,12 @@ public static class Permissions
     /// <summary>Tick or reopen any station's task, and check the ones flagged for the Director.</summary>
     public const string Direct = "service.direct";
 
+    /// <summary>
+    /// On a station's screen they're rostered on, offered "Direct this service" (matched by display name to the roster's).
+    /// Anyone rostered on a station and on Director has the screen switch by itself, and back, whatever they hold.
+    /// </summary>
+    public const string DirectFromStation = "screens.direct";
+
     /// <summary>Read the wiki.</summary>
     public const string WikiRead = "wiki.read";
 
@@ -41,6 +47,7 @@ public static class Permissions
         (Fleet, "Approve, manage and revoke screens"),
         (Tasks, "Edit checklist templates and per-service tasks"),
         (Direct, "Tick any station's tasks and check them as Director"),
+        (DirectFromStation, "Offered \"Direct this service\" on a station's screen they're rostered on"),
         (WikiRead, "Read the wiki"),
         (WikiEdit, "Write and remove wiki pages"),
         (Roster, "Plan the desk roster and record who is away"),

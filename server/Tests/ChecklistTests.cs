@@ -207,10 +207,26 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
         async Task<JsonElement> List(string token) => await (await Screen(token, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>();
         Task<HttpResponseMessage> Choose(string token, string service, bool on) => Screen(token, HttpMethod.Post, "/device/director", new { service, on });
 
-        // Someone else directs: its own station, with the switch offered.
+        // Someone else directs: its own station, and nobody is asked...
         JsonElement own = await List(mixer);
-        Assert.Equal(("checklist", "Mixer", "Mixer", "no"), (own.GetProperty("kind").GetString(), own.GetProperty("station").GetString(),
-            own.GetProperty("home").GetString(), own.GetProperty("dir").GetString()));
+        Assert.Equal(("checklist", "Mixer"), (own.GetProperty("kind").GetString(), own.GetProperty("station").GetString()));
+        Assert.False(own.TryGetProperty("dir", out _));
+        Assert.Equal(HttpStatusCode.Conflict, (await Choose(mixer, today, true)).StatusCode);
+
+        // ...but the one rostered on it may direct from a station: offered, by display name (case and spacing aside).
+        using (IServiceScope scope = desk.Services.CreateScope())
+        {
+            var db = scope.ServiceProvider.GetRequiredService<DeskDbContext>();
+            var users = scope.ServiceProvider.GetRequiredService<Microsoft.AspNetCore.Identity.UserManager<Person>>();
+            var asher = new Person { UserName = $"p{Guid.NewGuid():N}", DisplayName = "asher  PARRY", JoinedAt = DateTimeOffset.UtcNow };
+            await users.CreateAsync(asher);
+            var role = new Role { Id = Guid.NewGuid(), Name = $"r{Guid.NewGuid():N}"[..20], Permissions = [Permissions.DirectFromStation] };
+            db.DeskRoles.Add(role);
+            db.PersonRoles.Add(new PersonRole { PersonId = asher.Id, RoleId = role.Id });
+            await db.SaveChangesAsync();
+        }
+        own = await List(mixer);
+        Assert.Equal(("checklist", "Mixer", "no"), (own.GetProperty("kind").GetString(), own.GetProperty("home").GetString(), own.GetProperty("dir").GetString()));
         Assert.False((await List(director)).TryGetProperty("dir", out _));   // the Director's own screen has no switch
 
         // The roster has the Mixer's person on Director too: the Director's overview, by itself.
@@ -239,10 +255,12 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
         Assert.Equal(HttpStatusCode.Conflict, (await Choose(mixer, next, true)).StatusCode);
         Assert.Equal(HttpStatusCode.Conflict, (await Choose(director, today, true)).StatusCode);
 
-        // The next service goes by its roster again: the choice was for this one.
+        // The next service goes by its roster again: the choice was for this one. Nobody's on its Mixer, so nobody's asked.
         cache.Current = cache.Current! with { Id = next };
         cache.Roster = [.. cache.Roster.Select(r => r with { Id = r.Id == today ? "gone" : r.Id })];
-        Assert.Equal(("checklist", "no"), ((await List(mixer)).GetProperty("kind").GetString(), (await List(mixer)).GetProperty("dir").GetString()));
+        JsonElement later = await List(mixer);
+        Assert.Equal("checklist", later.GetProperty("kind").GetString());
+        Assert.False(later.TryGetProperty("dir", out _));
     }
 
     [Fact]
