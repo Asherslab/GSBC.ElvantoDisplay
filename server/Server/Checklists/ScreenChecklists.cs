@@ -42,8 +42,9 @@ public static class ScreenChecklists
     /// A screen's station, and the one it acts as for the current service: the Director's (the overview station) when
     /// whoever is rostered on its station is on Director too (they mix and direct, say), or when the screen chose to for
     /// this service; its own otherwise, or when it chose to go back. Mode, for the screen's switch: "" when it can't direct
-    /// (no station, it is the Director's, no service, no Director station), else "auto" (directing: the roster), "on"
-    /// (directing: chosen), "off" (chose not to, though the roster says both) or "no" (not directing).
+    /// (no station, it is the Director's, no service, no Director station), or when it isn't directing and nobody rostered on
+    /// its station may direct from it (<see cref="Permissions.DirectFromStation"/>); else "auto" (directing: the roster),
+    /// "on" (directing: chosen), "off" (chose not to, though the roster says both) or "no" (not directing, may choose to).
     /// </summary>
     internal sealed record ScreenRole(Station? Own, Station? Acting, string Mode);
 
@@ -57,11 +58,32 @@ public static class ScreenChecklists
             || await db.Stations.AsNoTracking().Where(s => s.Kind == StationKind.Overview).OrderBy(s => s.Order).FirstOrDefaultAsync(ct) is not { } director)
             return new(own, own, "");
         List<RosterPosition> roster = cache.Roster.FirstOrDefault(r => r.Id == service.Id)?.Positions ?? [];
-        bool both = Names(roster, own.Name).Overlaps(Names(roster, director.Name));
+        HashSet<string> onStation = Names(roster, own.Name);
+        bool both = onStation.Overlaps(Names(roster, director.Name));
         bool directing = device.DirectorService == service.Id ? device.Directing : both;
         string mode = device.DirectorService == service.Id ? (device.Directing ? "on" : both ? "off" : "no") : both ? "auto" : "no";
+        // Not on both: offered only to someone who may direct from a station (screens.direct), rostered on this one. Nobody
+        // else is asked (decided 2026-12-19).
+        if (mode == "no" && !await MayDirectAsync(db, onStation, ct))
+            mode = "";
         return new(own, directing ? director : own, mode);
     }
+
+    /// <summary>Someone of these roster names holds <see cref="Permissions.DirectFromStation"/> (Admin holds every one), by display name.</summary>
+    static async Task<bool> MayDirectAsync(DeskDbContext db, HashSet<string> rostered, CancellationToken ct)
+    {
+        if (rostered.Count == 0)
+            return false;
+        List<string> names = await db.PersonRoles.AsNoTracking()
+            .Where(pr => pr.RoleId == Role.AdminId || pr.Role.Permissions.Contains(Permissions.DirectFromStation))
+            .Join(db.Users, pr => pr.PersonId, p => p.Id, (pr, p) => p.DisplayName)
+            .Distinct().ToListAsync(ct);
+        HashSet<string> keys = [.. rostered.Select(NameKey)];
+        return names.Any(n => keys.Contains(NameKey(n)));
+    }
+
+    /// <summary>A name as compared: case and spacing aside ("asher  parry" is "Asher Parry").</summary>
+    static string NameKey(string name) => string.Join(' ', name.Split(' ', StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant();
 
     /// <summary>The people rostered on the position named like the station.</summary>
     static HashSet<string> Names(IEnumerable<RosterPosition> roster, string station) =>

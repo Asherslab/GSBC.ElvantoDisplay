@@ -26,9 +26,11 @@ Someone who mixes and directs needn't juggle two screens (asked for 2026-12-19).
 Director's overview for the service on show, its own station's tasks a card in it, when:
 
 - **the roster says so:** whoever is rostered on its station is on Director too, for that service; or
-- **someone chose it on the screen:** "Direct this service" at the top of its checklist (`POST /device/director`).
+- **someone chose it on the screen:** "Direct this service" at the top of its checklist (`POST /device/director`),
+  offered only when the person rostered on that station holds `screens.direct` (Admin holds every permission), matched
+  by their display name to the roster's. Nobody else is asked (decided 2026-12-19).
 
-While directing, the bar says why and offers "Back to Mixer", which wins over the roster. A choice is for that service
+While directing, the bar says why and offers "Back to Mixer" to anyone, which wins over the roster. A choice is for that service
 only: the next one goes by its roster again. The server decides (Checklists/ScreenChecklists.cs, `RoleAsync`), so
 ticks and checks from a directing screen count as the Director's. The Director's own screen has no switch.
 
