@@ -120,6 +120,15 @@ public sealed class Device
 
     /// <summary>Which releases it installs (stable, beta, off), as set from the fleet page; null: whatever the screen has set itself.</summary>
     public string? Channel { get; set; }
+
+    /// <summary>
+    /// The service (Elvanto id) its Director choice is for, made on the screen: <see cref="Directing"/> says whether it shows
+    /// the Director's overview for that service instead of its own station. Another service goes by the roster again
+    /// (Checklists/ScreenChecklists.cs, <c>RoleAsync</c>).
+    /// </summary>
+    public string? DirectorService { get; set; }
+
+    public bool Directing { get; set; }
 }
 
 /// <summary>

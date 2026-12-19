@@ -197,6 +197,81 @@ public sealed class ChecklistTests(DeskFactory desk) : IClassFixture<DeskFactory
     }
 
     [Fact]
+    public async Task A_station_screen_directs_when_its_person_is_on_director_too_or_when_it_chooses()
+    {
+        (string today, string next) = await ServicesAsync();
+        HttpClient editor = await desk.SignedInAsync(Permissions.Tasks, Permissions.Fleet);
+        await Post(editor, "/api/checklists/tasks", new TaskRequest(null, Sunday.Id, null, Mixer, TaskPhases.Before, "Desk scene loaded", null, null, null, false));
+        string mixer = await EnrolAndApprove(editor, "aa:bb:cc:00:30:01", "Mixer and direct " + Sunday.Id, Mixer);
+        string director = await EnrolAndApprove(editor, "aa:bb:cc:00:30:02", "Director only " + Sunday.Id, Director);
+        async Task<JsonElement> List(string token) => await (await Screen(token, HttpMethod.Get, "/device/checklist")).JsonAsync<JsonElement>();
+        Task<HttpResponseMessage> Choose(string token, string service, bool on) => Screen(token, HttpMethod.Post, "/device/director", new { service, on });
+
+        // Someone else directs: its own station, with the switch offered.
+        JsonElement own = await List(mixer);
+        Assert.Equal(("checklist", "Mixer", "Mixer", "no"), (own.GetProperty("kind").GetString(), own.GetProperty("station").GetString(),
+            own.GetProperty("home").GetString(), own.GetProperty("dir").GetString()));
+        Assert.False((await List(director)).TryGetProperty("dir", out _));   // the Director's own screen has no switch
+
+        // The roster has the Mixer's person on Director too: the Director's overview, by itself.
+        var cache = desk.Services.GetRequiredService<RunSheetCache>();
+        RosterService service = cache.Roster[0];
+        cache.Roster = [service with { Positions = [.. service.Positions, new RosterPosition("Sunday AM", "Director", ["Asher Parry"])] }, .. cache.Roster.Skip(1)];
+        JsonElement auto = await List(mixer);
+        Assert.Equal(("overview", "Director", "Mixer", "auto"), (auto.GetProperty("kind").GetString(), auto.GetProperty("station").GetString(),
+            auto.GetProperty("home").GetString(), auto.GetProperty("dir").GetString()));
+        Assert.Contains(auto.GetProperty("stations").EnumerateArray(), st => st.GetProperty("name").GetString() == "Mixer");   // its own tasks, as a card
+        Assert.NotEqual(own.GetProperty("version").GetString(), await EventsVersionAsync(mixer));   // the stream moves it on at once
+
+        // Back to its station for this service, then directing again by choice.
+        Assert.Equal(HttpStatusCode.NoContent, (await Choose(mixer, today, false)).StatusCode);
+        Assert.Equal(("checklist", "off"), ((await List(mixer)).GetProperty("kind").GetString(), (await List(mixer)).GetProperty("dir").GetString()));
+        Assert.Equal(HttpStatusCode.NoContent, (await Choose(mixer, today, true)).StatusCode);
+        Assert.Equal(("overview", "on"), ((await List(mixer)).GetProperty("kind").GetString(), (await List(mixer)).GetProperty("dir").GetString()));
+
+        // Directing, it checks as the Director does.
+        Guid scene = (await List(mixer)).GetProperty("stations").EnumerateArray().Single(st => st.GetProperty("name").GetString() == "Mixer")
+            .GetProperty("tasks")[0].GetProperty("id").GetGuid();
+        Assert.Equal(HttpStatusCode.NoContent, (await Screen(mixer, HttpMethod.Post, "/device/tick", new { service = today, task = scene, done = true })).StatusCode);
+        Assert.Equal("Director", State(await (await editor.GetAsync("/api/checklists/live")).JsonAsync<ChecklistView>(), scene).DoneBy);
+
+        // Only the service on show, and never the Director's own screen.
+        Assert.Equal(HttpStatusCode.Conflict, (await Choose(mixer, next, true)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await Choose(director, today, true)).StatusCode);
+
+        // The next service goes by its roster again: the choice was for this one.
+        cache.Current = cache.Current! with { Id = next };
+        cache.Roster = [.. cache.Roster.Select(r => r with { Id = r.Id == today ? "gone" : r.Id })];
+        Assert.Equal(("checklist", "no"), ((await List(mixer)).GetProperty("kind").GetString(), (await List(mixer)).GetProperty("dir").GetString()));
+    }
+
+    [Fact]
+    public async Task A_screens_stream_says_who_it_is_and_a_rename_or_new_station_goes_out_at_once()
+    {
+        await ServicesAsync();
+        HttpClient editor = await desk.SignedInAsync(Permissions.Tasks, Permissions.Fleet);
+        string name = "Renamed " + Sunday.Id;
+        string token = await EnrolAndApprove(editor, "aa:bb:cc:00:31:01", name, Mixer);
+        var events = new HttpRequestMessage(HttpMethod.Get, "/events");
+        events.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+        using HttpResponseMessage stream = await desk.Client().SendAsync(events, HttpCompletionOption.ResponseHeadersRead);
+        using var reader = new StreamReader(await stream.Content.ReadAsStreamAsync());
+        async Task<string> Me()
+        {
+            for (;;)
+            {
+                string line = (await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5)))!;
+                if (line.StartsWith("data: ")) return JsonDocument.Parse(line["data: ".Length..]).RootElement.GetProperty("me").GetString()!;
+            }
+        }
+        Assert.Equal($"{name} (Mixer)", await Me());
+
+        Guid id = (await (await editor.GetAsync("/api/fleet")).JsonAsync<FleetView>()).Devices.Single(d => d.Name == name).Id;
+        (await Post(editor, "/api/fleet/update", new UpdateDeviceRequest(id, name + " 2", Director))).EnsureSuccessStatusCode();
+        Assert.Equal($"{name} 2 (Director)", await Me());   // within 5 s, not at the 15 s keepalive
+    }
+
+    [Fact]
     public async Task A_template_task_is_copied_with_its_sub_tasks_to_the_end_of_another_types_template()
     {
         await ServicesAsync();
