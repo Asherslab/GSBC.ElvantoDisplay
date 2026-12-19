@@ -119,7 +119,8 @@ static bool checklistMode = false;  // the checklist screen is up (see openCheck
 struct ClAction {
   uint32_t seq;
   String service, task;
-  char kind;      // 't' tick (done says which way), 'c' check, 'r' reopen (the Director's), 'k' a trainee's check-in
+  char kind;      // 't' tick (done says which way), 'c' check, 'r' reopen (the Director's), 'k' a trainee's check-in,
+                  // 'm' direct this service or not (done says which)
   bool done;
   long at;        // when, Unix seconds (0: clock not set)
   bool sent = false;
@@ -1307,14 +1308,15 @@ static bool postActions() {
     JsonDocument r;
     r["service"] = a.service;
     if (a.kind == 'k') { r["person"] = a.task; r["station"] = a.station; r["verdict"] = a.verdict; r["at"] = a.at; }
+    else if (a.kind == 'm') r["on"] = a.done;
     else r["task"] = a.task;
     if (a.kind == 't') { r["done"] = a.done; r["at"] = a.at; }
-    else if (a.kind != 'k') r["reopen"] = a.kind == 'r';
+    else if (a.kind != 'k' && a.kind != 'm') r["reopen"] = a.kind == 'r';
     String body;
     serializeJson(r, body);
     WiFiClientSecure c;
     int code;
-    bool reached = serverRequest(c, "POST", a.kind == 't' ? "/device/tick" : a.kind == 'k' ? "/device/checkin" : "/device/check", body, code);
+    bool reached = serverRequest(c, "POST", a.kind == 't' ? "/device/tick" : a.kind == 'k' ? "/device/checkin" : a.kind == 'm' ? "/device/director" : "/device/check", body, code);
     c.stop();
     bool ok = reached && code >= 200 && code < 300;
     bool refused = reached && code >= 400 && code < 500 && code != 401 && code != 408 && code != 429;
@@ -1664,6 +1666,15 @@ static void handleEvent(const String &line) {
     Serial.printf("update: the server has %s for this screen\n", fw.c_str());
     updateSoon = true;
     if (fetchTaskHandle) xTaskNotifyGive(fetchTaskHandle);
+  }
+  // Who this screen is, as the fleet page names it: a rename or a new station shows at once, not at the next restart.
+  if (d["me"].is<const char *>()) {
+    String me = d["me"].as<const char *>();
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool renamed = me.length() && me != screenName;
+    if (renamed) screenName = me;
+    xSemaphoreGive(lock);
+    if (renamed) Serial.printf("enrol: this is now %s\n", me.c_str());
   }
   String sheet = d["sheet"] | "";
   time_t fetched = d["fetched"] | 0L;
@@ -3089,6 +3100,9 @@ static bool testTask = false;
 struct ClTrainee { PStr person, name, station, stage, verdict; };
 struct Checklist {
   String service, name, station, who;  // who: rostered on this station in Elvanto ("" if nobody, or an older server)
+  // A station's screen that can direct: its own station, and "auto" (directing: its person is on Director too), "on"
+  // (directing: chosen here), "off" (chose not to) or "no". Both "" when it can't, or the server is older.
+  String home, dir;
   bool overview = false;
   time_t start = 0;
   uint8_t colour = C_ACCENT;
@@ -3138,6 +3152,8 @@ static void parseChecklist() {
   cl.name = d["name"] | "";
   cl.station = d["station"] | "";
   cl.who = d["who"] | "";
+  cl.home = d["home"] | "";
+  cl.dir = d["dir"] | "";
   cl.overview = String(d["kind"] | "") == "overview";
   cl.start = d["start"] | 0L;
   int slot = 0;
@@ -3294,6 +3310,9 @@ static void clQueueAction(char kind, const String &task, bool done) {
   xSemaphoreTake(lock, portMAX_DELAY);
   // Ticked and unticked again before either was sent: neither need go.
   bool cancelled = false;
+  if (kind == 'm')
+    for (size_t i = 0; i < clQueue.size(); i++)
+      if (!clQueue[i].sent && clQueue[i].kind == 'm') { clQueue.erase(clQueue.begin() + i); break; }
   if (kind == 't')
     for (size_t i = 0; i < clQueue.size(); i++)
       if (!clQueue[i].sent && clQueue[i].kind == 't' && clQueue[i].task == task && clQueue[i].service == cl.service) {
@@ -3328,7 +3347,7 @@ static void clQueueCheckIn(const String &person, const String &station, const St
   Serial.printf("checklist: check-in %s on %s: %s\n", person.c_str(), station.c_str(), verdict.c_str());
 }
 
-enum ClHitKind : uint8_t { CH_TICK, CH_DETAIL, CH_CHECK, CH_REOPEN, CH_BACK, CH_EXPAND, CH_VERDICT };
+enum ClHitKind : uint8_t { CH_TICK, CH_DETAIL, CH_CHECK, CH_REOPEN, CH_BACK, CH_EXPAND, CH_VERDICT, CH_DIRECT };
 struct ClHit { int x0, y0, x1, y1; ClHitKind kind; String task; bool done; String station = String(), verdict = String(); };
 static std::vector<ClHit> clHits;
 static String clDetail;  // the task whose detail sheet is up ("" for the cards)
@@ -3557,11 +3576,48 @@ static int traineeCard(LGFX_Sprite *s, int y) {
   });
 }
 
+// The switch on a station's screen for someone who mixes and directs, say: directing, the Director's overview (its own
+// station's tasks are a card in it) and "Back to Mixer"; else "Direct this service". The server decides, from the roster
+// or this choice, and the checklist that comes back shows it. Until then the button says so.
+static String clSwitching;  // the dir we asked for ("on"/"off"), till a checklist shows it ("" for none)
+static uint32_t clSwitchMs = 0;
+
+static int directorBar(LGFX_Sprite *s, int y) {
+  bool directing = cl.dir == "auto" || cl.dir == "on";
+  String label = clSwitching.length() ? String("Switching...") : directing ? "Back to " + cl.home : String("Direct this service");
+  const char *title = directing ? "Directing" : nullptr;
+  String sub = cl.dir == "auto" ? "You're on " + cl.home + " and Director" : cl.dir == "on" ? String("Chosen on this screen")
+             : cl.dir == "off" ? String("You're on Director too") : "Mixing and directing? Direct from here";
+  const int h = 70;
+  if (s) {
+    s->fillRoundRect(CX, y, CW, h, CR, C_HEADER);
+    if (directing) s->fillRect(CX, y + CR, 6, h - 2 * CR, C_DIM);
+    meas.setFont(&fonts::FreeSansBold9pt7b);
+    int bw = min(220, (int)meas.textWidth(label) + 32);
+    Btn b{CX + CW - 12 - bw, y + 12, bw, h - 24};
+    int tx = CX + 22, room = b.x - 12 - tx;
+    s->setTextDatum(textdatum_t::top_left);
+    if (title) {
+      s->setFont(&fonts::FreeSansBold12pt7b);
+      s->setTextColor(C_TEXT);
+      s->drawString(title, tx, y + 10);
+    }
+    s->setFont(&fonts::FreeSans9pt7b);
+    s->setTextColor(C_DIM);
+    s->drawString(fitHead(sub, &fonts::FreeSans9pt7b, room), tx, title ? y + 40 : y + 26);
+    button(*s, b, label.c_str(), directing ? C_RULE : C_ACCENT, directing ? C_TEXT : C_BG, &fonts::FreeSansBold9pt7b);
+    s->setTextDatum(textdatum_t::top_left);
+    clHits.push_back({b.x, y, CX + CW, y + h, CH_DIRECT, String(), !directing});
+  }
+  return y + h + CARD_GAP;
+}
+
 // One pass to measure (s == nullptr), another to draw.
 static int checklistLayout(LGFX_Sprite *s, time_t now) {
   clHits.clear();
   int y = 14;
   if (!cl.service.length()) { centred(s, 120, "No service on show", "The checklist comes with the next service."); return 260; }
+  if (cl.dir.length()) y = directorBar(s, y);
   bool asks = clAsksTrainees(now);
   if (!clTotal() && !asks) { centred(s, 120, "Nothing to do for this service", "Tasks are set on the Checklists page."); return 260; }
   if (asks) y = traineeCard(s, y);
@@ -3891,6 +3947,12 @@ static void checklistTap(int x, int cy) {
         } else clQueueCheckIn(hit.task, hit.station, hit.verdict);
         break;
       case CH_REOPEN: clQueueAction('r', hit.task, false); break;
+      case CH_DIRECT:
+        if (clSwitching.length()) break;  // asked already
+        clSwitching = hit.done ? "on" : "off";
+        clSwitchMs = millis();
+        clQueueAction('m', "", hit.done);
+        break;
       case CH_EXPAND: {
         bool was = false;
         for (size_t i = 0; i < clExpanded.size(); i++)
@@ -4758,8 +4820,12 @@ void loop() {
   xSemaphoreGive(lock);
   if (haveContent && doneIndex() != doneIdx) rebuild = true;
   static bool clRedraw = false;
+  // Asked to direct (or not): the button says "Switching..." till a checklist shows it, or 30 s (it was refused, say).
+  if (clSwitching.length() && millis() - clSwitchMs > 30000) { clSwitching = ""; clRedraw = checklistMode; }
   if (clReparse) {
     parseChecklist();
+    bool directing = cl.dir == "auto" || cl.dir == "on";
+    if (!cl.dir.length() || directing == (clSwitching == "on")) clSwitching = "";
     lastHeaderMs = 0;
     clRedraw = checklistMode;
   }
