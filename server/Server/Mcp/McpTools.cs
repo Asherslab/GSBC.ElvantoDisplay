@@ -91,6 +91,23 @@ internal sealed class FleetTools(DeskDbContext db, IHttpContextAccessor http, Fl
         [Description("stable, beta or off.")] string channel) =>
         Ask(screens, ScreenCommands.Channel, channel);
 
+    [McpServerTool(Name = "server_version", Title = "Server version", ReadOnly = true, Idempotent = true)]
+    [Description("""
+        Which build of the server is running, to confirm a deploy: the commit it was built from (null if the build had none),
+        when this copy started, the newest database migration applied, and the newest stable and beta firmware it offers
+        screens. Anyone signed in may ask.
+        """)]
+    public async Task<object> ServerVersion()
+    {
+        string informational = typeof(FleetTools).Assembly
+            .GetCustomAttributes(typeof(System.Reflection.AssemblyInformationalVersionAttribute), false)
+            .OfType<System.Reflection.AssemblyInformationalVersionAttribute>().FirstOrDefault()?.InformationalVersion ?? "";
+        string? commit = informational.Split('+') is [_, { Length: > 0 } sha] ? sha : null;
+        string? migration = (await db.Database.GetAppliedMigrationsAsync()).LastOrDefault();
+        FirmwareView firmware = FirmwareEndpoints.View(releases, cache, progress);
+        return new { commit, started = new DateTimeOffset(System.Diagnostics.Process.GetCurrentProcess().StartTime.ToUniversalTime()), migration, firmware = new { stable = firmware.Stable, beta = firmware.Beta } };
+    }
+
     [McpServerTool(Name = "firmware", Title = "Firmware releases", ReadOnly = true, Idempotent = true)]
     [Description("""
         The releases the server knows: the latest stable and beta, any version the whole fleet is held on, each release

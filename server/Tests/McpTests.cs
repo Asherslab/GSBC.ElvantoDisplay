@@ -44,6 +44,11 @@ public sealed class McpTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.False(listed.TryGetProperty("isError", out JsonElement e) && e.GetBoolean());
         JsonElement firmware = await CallAsync(token, "firmware", new { });
         Assert.False(firmware.TryGetProperty("isError", out e) && e.GetBoolean());
+        // Which build is running, with the newest migration.
+        JsonElement version = await CallAsync(token, "server_version", new { });
+        Assert.False(version.TryGetProperty("isError", out e) && e.GetBoolean());
+        Assert.Contains("migration", version.GetRawText());
+        Assert.Contains("ScreenDirector", version.GetRawText());
         JsonElement unknown = await CallAsync(token, "restart_screens", new { screens = new[] { "No such screen" } });
         Assert.True(unknown.GetProperty("isError").GetBoolean());
         Assert.Contains("No screen in the fleet is called No such screen", unknown.GetRawText());
