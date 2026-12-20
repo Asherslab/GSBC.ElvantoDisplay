@@ -300,16 +300,24 @@ static bool planFromJson(JsonDocument &d, Plan &p, time_t &fetched) {
 // Digits in the print code, from the server (0 until known: then 4-6 are accepted).
 static volatile int pinLength = 0;
 
+// A response whose body is cut short or never comes (the link dropped after the headers: EmptyInput or
+// IncompleteInput) is asked for again once straight away, and shown as plain words rather than the parser's.
 static bool fetchPlan(Plan &out, time_t &fetched, String &err) {
-  WiFiClientSecure c;
-  int status;
-  if (!serverRequest(c, "GET", "/display", "", status)) { err = "Server unreachable"; return false; }
   JsonDocument d;
-  DeserializationError e = deserializeJson(d, c);
-  c.stop();
+  int status = 0;
+  DeserializationError e;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    WiFiClientSecure c;
+    if (!serverRequest(c, "GET", "/display", "", status)) { err = "Server unreachable"; return false; }
+    uint32_t t0 = millis();
+    e = deserializeJson(d, c);
+    c.stop();
+    if (status != 200 || !e) break;
+    Serial.printf("fetch: body unreadable (%s after %u ms)%s\n", e.c_str(), millis() - t0, attempt ? "" : ", asking again");
+  }
   if (status == 401) { err = "Waiting for approval"; return false; }
   if (status != 200) { err = String("Server: ") + (d["error"] | "error"); return false; }
-  if (e) { err = String("JSON ") + e.c_str(); return false; }
+  if (e) { err = "Run sheet didn't come through"; return false; }
   pinLength = d["pin_length"] | 0;
   if (!planFromJson(d, out, fetched)) { err = "Empty run sheet"; return false; }
   out.version = d["version"] | "";
@@ -2857,8 +2865,8 @@ static bool downloadRoster(String &err) {
   size_t n = 0;
   uint32_t t0 = millis();
   while ((c.connected() || c.available()) && n < ROSTER_MAX && millis() - t0 < 10000) {
-    int a = c.available();
-    if (a > 0) n += c.read((uint8_t *)buf + n, std::min((size_t)a, ROSTER_MAX - n));
+    int a = c.available(), r = a > 0 ? c.read((uint8_t *)buf + n, std::min((size_t)a, ROSTER_MAX - n)) : 0;
+    if (r > 0) n += r;
     else vTaskDelay(pdMS_TO_TICKS(5));
   }
   c.stop();
@@ -2868,6 +2876,19 @@ static bool downloadRoster(String &err) {
     err = String("Server: ") + (d["error"] | "error");
     free(buf);
     return false;
+  }
+  // Only a roster that reads replaces the copy: one cut short (the link dropped mid-answer) would otherwise
+  // wipe a good copy, and the roster tab would show the parser's error until the next refresh.
+  {
+    JsonDocument filter(&psram), d(&psram);
+    filter["services"] = true;
+    DeserializationError e = deserializeJson(d, (const char *)buf, n, DeserializationOption::Filter(filter));
+    if (e) {
+      Serial.printf("roster: answer unreadable (%s, %u bytes)\n", e.c_str(), (unsigned)n);
+      free(buf);
+      err = "Roster didn't come through";
+      return false;
+    }
   }
   xSemaphoreTake(lock, portMAX_DELAY);
   if (!rosterJson) rosterJson = (char *)heap_caps_malloc(ROSTER_MAX, MALLOC_CAP_SPIRAM);
@@ -2884,7 +2905,7 @@ static bool parseRoster(String &err) {
   xSemaphoreTake(lock, portMAX_DELAY);
   DeserializationError e = rosterLen ? deserializeJson(d, (const char *)rosterJson, rosterLen) : DeserializationError::EmptyInput;
   xSemaphoreGive(lock);
-  if (e) { err = String("JSON ") + e.c_str(); return false; }
+  if (e) { err = "Roster couldn't be read"; return false; }
   for (JsonObject o : d["services"].as<JsonArray>()) {
     RosterSvc svc;
     svc.name = o["name"] | "";
