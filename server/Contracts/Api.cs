@@ -100,7 +100,8 @@ public sealed record CommandView(Guid Id, string Kind, string? Arg, DateTimeOffs
 /// </summary>
 public sealed record ScreenStateView(
     DateTimeOffset At, string? Channel, string Path, int? Rssi, string? Ssid, long UptimeSec, string? Reset,
-    string? Sd, double? SdGb, int? Heap, int? HeapLowest, int? HeapLargest, int? Psram);
+    string? Sd, double? SdGb, int? Heap, int? HeapLowest, int? HeapLargest, int? Psram,
+    string? Bssid = null, int? WifiChannel = null, int? FetchFails = null, string? FetchErr = null);
 
 /// <summary>A screen waiting to be approved, found by the code it shows. <c>Known</c>: a screen already in the fleet (same MAC).</summary>
 public sealed record PendingDeviceView(string UserCode, string Mac, string? Firmware, DateTimeOffset RequestedAt, DateTimeOffset ExpiresAt, DeviceView? Known);

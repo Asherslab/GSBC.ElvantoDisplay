@@ -172,6 +172,12 @@ public sealed class ScreenState
     public string Path { get; set; } = "";
     public int? Rssi { get; set; }
     public string? Ssid { get; set; }
+    /// <summary>The access point it joined ("aa:bb:cc:dd:ee:ff"): a network can have several.</summary>
+    public string? Bssid { get; set; }
+    public int? WifiChannel { get; set; }
+    /// <summary>Run sheet fetches that failed since it started, and the last one's reason.</summary>
+    public int? FetchFails { get; set; }
+    public string? FetchErr { get; set; }
     public long UptimeSec { get; set; }
     public string? Reset { get; set; }
     public string? Sd { get; set; }

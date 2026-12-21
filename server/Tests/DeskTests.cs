@@ -183,6 +183,7 @@ public sealed class DeskTests(DeskFactory desk) : IClassFixture<DeskFactory>
         {
             firmware = "1.5.0-beta.2", channel = "beta", rssi = -63, ssid = "GSBC", uptime = 93784, reset = "brownout",
             sd = "ok", sd_gb = 31.9, heap = 41000, heap_lowest = 12000, heap_largest = 36000, psram = 7_000_000,
+            bssid = "a4:cb:8f:00:11:22", wifi_ch = 6, fetch_fails = 3, fetch_err = "Run sheet didn't come through",
         };
         var viaTunnel = new HttpRequestMessage(HttpMethod.Post, "/device/state") { Content = JsonContent.Create(report) };
         viaTunnel.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
@@ -196,6 +197,7 @@ public sealed class DeskTests(DeskFactory desk) : IClassFixture<DeskFactory>
         Assert.Equal("tunnel", state.Path);   // what the server saw, not what the screen says
         Assert.Equal(("beta", -63, "GSBC", 93784L, "brownout", "ok", 31.9), (state.Channel, state.Rssi, state.Ssid, state.UptimeSec, state.Reset, state.Sd, state.SdGb));
         Assert.Equal((41000, 12000, 36000), (state.Heap, state.HeapLowest, state.HeapLargest));
+        Assert.Equal(("a4:cb:8f:00:11:22", 6, 3, "Run sheet didn't come through"), (state.Bssid, state.WifiChannel, state.FetchFails, state.FetchErr));
 
         // Without a token, from the LAN or not: no report.
         Assert.Equal(HttpStatusCode.Unauthorized, (await desk.Client().PostAsJsonAsync("/device/state", report)).StatusCode);

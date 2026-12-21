@@ -376,7 +376,9 @@
         List<string> parts = [];
         if (!online) parts.Add($"Last report {When.Ago(s.At, DateTimeOffset.UtcNow)}");
         parts.Add(s.Path == "tunnel" ? "Tunnel" : "LAN");
-        if (s.Rssi is { } rssi) parts.Add($"{s.Ssid ?? "WiFi"}, signal {rssi} dBm");
+        if (s.Rssi is { } rssi)
+            parts.Add($"{s.Ssid ?? "WiFi"}, signal {rssi} dBm" +
+                      (s.Bssid is { Length: > 0 } ap ? $" (AP {ap}{(s.WifiChannel is { } ch ? $", ch {ch}" : "")})" : ""));
         parts.Add($"up {Uptime(s.UptimeSec)}");
         parts.Add(s.Sd switch
         {
@@ -385,6 +387,8 @@
             _ => "SD card",
         });
         if (s.Heap is { } heap) parts.Add($"{heap / 1024} KB free");
+        if (s.FetchFails is > 0)
+            parts.Add($"{s.FetchFails} run sheet {(s.FetchFails == 1 ? "fetch" : "fetches")} failed" + (s.FetchErr is { Length: > 0 } e ? $", last: {e}" : ""));
         return string.Join(" · ", parts);
     }
 

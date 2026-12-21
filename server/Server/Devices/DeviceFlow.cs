@@ -233,7 +233,7 @@ public static partial class DeviceFlow
         return [.. (await devices.ToListAsync()).Select(d => new DeviceView(d.Id, d.Name, d.Mac, d.StationId, d.Firmware, d.ApprovedAt,
             d.ApprovedBy is { } by && people.TryGetValue(by, out string? who) ? who : null, d.LastSeenAt, d.RevokedAt is not null,
             d.State is { } s ? new ScreenStateView(s.At, s.Channel, s.Path, s.Rssi, s.Ssid, s.UptimeSec, s.Reset, s.Sd, s.SdGb,
-                s.Heap, s.HeapLowest, s.HeapLargest, s.Psram) : null,
+                s.Heap, s.HeapLowest, s.HeapLargest, s.Psram, s.Bssid, s.WifiChannel, s.FetchFails, s.FetchErr) : null,
             d.Channel, commands.GetValueOrDefault(d.Id), releases.Target(Firmware.FirmwareReleases.ChannelOf(d))?.Version))];
     }
 

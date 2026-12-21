@@ -1379,7 +1379,13 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
 
                             b1.Property<DateTimeOffset>("At");
 
+                            b1.Property<string>("Bssid");
+
                             b1.Property<string>("Channel");
+
+                            b1.Property<string>("FetchErr");
+
+                            b1.Property<int?>("FetchFails");
 
                             b1.Property<int?>("Heap");
 
@@ -1403,6 +1409,8 @@ namespace GSBC.ElvantoDisplay.Server.Data.Migrations
                             b1.Property<string>("Ssid");
 
                             b1.Property<long>("UptimeSec");
+
+                            b1.Property<int?>("WifiChannel");
 
                             b1.HasKey("DeviceId");
 

@@ -7,7 +7,7 @@ namespace GSBC.ElvantoDisplay.Server.Devices;
 /// <summary>
 /// A screen's report about itself, for the fleet page (docs/desk.md, "Fleet"): <c>POST /device/state</c>, sent when its
 /// event stream connects and every few minutes after. Only an approved screen's token is answered. The screen says what
-/// it knows (firmware, update channel, WiFi, uptime, why it last restarted, its card, its memory); the path (LAN or
+/// it knows (firmware, update channel, WiFi and its access point, failed run sheet fetches, uptime, why it last restarted, its card, its memory); the path (LAN or
 /// tunnel) is what the server saw, not what the screen claims.
 /// </summary>
 public static class DeviceReport
@@ -31,6 +31,10 @@ public static class DeviceReport
                 Channel = OneOf(report.Channel, Channels),
                 Rssi = report.Rssi is int r and >= -127 and <= 0 ? r : null,
                 Ssid = Clip(report.Ssid, 32),
+                Bssid = Clip(report.Bssid, 17),
+                WifiChannel = report.WifiCh is int ch and >= 1 and <= 196 ? ch : null,
+                FetchFails = NonNegative(report.FetchFails),
+                FetchErr = Clip(report.FetchErr, 60),
                 UptimeSec = Math.Max(0, report.Uptime ?? 0),
                 Reset = OneOf(report.Reset, Resets) ?? (report.Reset is null ? null : "other"),
                 Sd = OneOf(report.Sd, Cards),
@@ -61,6 +65,10 @@ public static class DeviceReport
         [property: JsonPropertyName("channel")] string? Channel,
         [property: JsonPropertyName("rssi")] int? Rssi,
         [property: JsonPropertyName("ssid")] string? Ssid,
+        [property: JsonPropertyName("bssid")] string? Bssid,
+        [property: JsonPropertyName("wifi_ch")] int? WifiCh,
+        [property: JsonPropertyName("fetch_fails")] int? FetchFails,
+        [property: JsonPropertyName("fetch_err")] string? FetchErr,
         [property: JsonPropertyName("uptime")] long? Uptime,
         [property: JsonPropertyName("reset")] string? Reset,
         [property: JsonPropertyName("sd")] string? Sd,
