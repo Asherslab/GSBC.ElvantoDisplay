@@ -103,6 +103,9 @@ static Plan plan;               // owned by the UI loop
 static Plan incoming;           // filled by fetch task
 static volatile bool hasIncoming = false;
 static String status = "Connecting...";
+// Run sheet fetches that failed since boot and the last one's reason, for the fleet page (postState; under `lock`).
+static uint32_t fetchFails = 0;
+static String lastFetchErr;
 static time_t lastOk = 0;
 static SemaphoreHandle_t lock;
 static bool rosterMode = false;  // the roster screen is up (see openRoster)
@@ -1401,6 +1404,8 @@ static void fetchTask(void *) {
       status = "";
     } else {
       status = err;
+      fetchFails++;
+      lastFetchErr = err;
     }
     xSemaphoreGive(lock);
     Serial.printf("fetch: %s %s\n", ok ? "ok" : "FAIL", err.c_str());
@@ -1493,6 +1498,12 @@ static bool postState() {
   r["channel"] = conf.channel;
   r["rssi"] = WiFi.RSSI();
   r["ssid"] = WiFi.SSID();
+  r["bssid"] = WiFi.BSSIDstr();  // which access point: a network can have several
+  r["wifi_ch"] = WiFi.channel();
+  xSemaphoreTake(lock, portMAX_DELAY);
+  r["fetch_fails"] = fetchFails;
+  if (lastFetchErr.length()) r["fetch_err"] = lastFetchErr;
+  xSemaphoreGive(lock);
   r["uptime"] = (uint32_t)(esp_timer_get_time() / 1000000);
   r["reset"] = resetCode();
   r["sd"] = storeIsSd ? (sdBad ? "failing" : "ok") : "none";
@@ -4048,11 +4059,16 @@ void setup() {
   WiFi.persistent(false);  // credentials come from config.json; don't write them to flash (see afterFlashWrite)
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
+  // Join the strongest access point with the network's name. The default (fast scan) takes the first one found on
+  // the lowest channel, however far away, and then stays on it: a screen 2 m from one AP sat at -70 dBm on another.
+  // Set once, it holds for every later WiFi.begin and for the driver's own reconnects.
+  WiFi.setScanMethod(WIFI_ALL_CHANNEL_SCAN);
+  WiFi.setSortMethod(WIFI_CONNECT_AP_BY_SIGNAL);
   WiFi.begin(conf.ssid.c_str(), conf.pass.c_str());
   uint32_t t0 = millis();
   while (WiFi.status() != WL_CONNECTED && millis() - t0 < 30000) delay(200);
   if (WiFi.status() != WL_CONNECTED) { if (!cached) message("WiFi not connected", "Retrying in background..."); }
-  else Serial.printf("WiFi ok %s\n", WiFi.localIP().toString().c_str());
+  else Serial.printf("WiFi ok %s, AP %s ch %d, %d dBm\n", WiFi.localIP().toString().c_str(), WiFi.BSSIDstr().c_str(), WiFi.channel(), WiFi.RSSI());
   resyncWanted = true;  // WiFi start-up can shift the panel; don't wait for a connection that may not come
 
   configTzTime("AEST-10", "pool.ntp.org", "time.google.com");
