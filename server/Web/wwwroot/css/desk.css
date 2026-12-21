@@ -836,3 +836,67 @@ label.btn:focus-within { outline: 2px solid var(--bone); outline-offset: 2px; }
   .song-band .sub { order: 3; flex-basis: 100%; }
 }
 .h2 .soon { color: var(--amber); }
+
+/* --- RF spectrum ------------------------------------------------------------------------------------------------------- */
+/* The plot is one canvas (js/spectrum.js) on the ground, ruled like everything else; the mics and the range sit beside it on a
+   wide screen and under it on a phone. A finger dragged across the plot reads a frequency; dragged up or down, it scrolls. */
+
+.spectrum-page { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 48px; align-items: start; }
+.spectrum-plot { min-width: 0; }
+.spectrum-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 40px; margin-bottom: 8px; }
+.spectrum-tools .h2 { margin: 0; }
+.spectrum-tools .spacer { flex: 1; }
+.spectrum-readout { font-weight: 600; min-width: 0; }
+.spectrum-frame { position: relative; border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+.spectrum-frame canvas { display: block; width: 100%; height: clamp(380px, 64vh, 660px); touch-action: pan-y; cursor: crosshair; }
+.spectrum-frame canvas:focus-visible { outline-offset: -2px; }
+.spectrum-message { position: absolute; top: 40px; left: 52px; right: 16px; max-width: 52ch; }
+.spectrum-message .problem { background-color: rgb(16 17 20 / 0.92); }
+.spectrum-message p.muted { background: rgb(16 17 20 / 0.92); padding: 4px 0; }
+.spectrum-key { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 10px; font-size: var(--t-small); }
+.spectrum-key > span[class^="key-"] { display: inline-block; width: 14px; flex: none; }
+.spectrum-key .key-live { height: 2px; background: var(--bone); }
+.spectrum-key .key-peak { height: 1px; background: var(--muted); margin-left: 8px; }
+.spectrum-key .key-mic { height: 12px; width: 1px !important; margin: 0 6px 0 14px; border-left: 1px dotted var(--bone); }
+
+.spectrum-hint { margin-top: 4px; font-size: var(--t-small); max-width: 62ch; }
+.mics-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.mics-head .h2 { flex: 1; margin: 0; }
+.mics-head .toggle { min-height: 40px; }
+.mic-row { grid-template-columns: minmax(0, 1fr) auto auto; min-height: 56px; }
+.mic-text { display: grid; min-width: 0; }
+.mic-text .title { overflow-wrap: anywhere; }
+.mic-level { display: grid; justify-items: end; text-align: right; }
+.mic-level b { font-size: var(--t-row); font-weight: 700; min-width: 7ch; text-align: right; }
+.mic-level .detail { margin-top: 0; }
+.mic-add, .mic-edit, .range-form { display: grid; grid-template-columns: minmax(0, 1fr) 7.5rem auto; gap: 12px; align-items: end; }
+.mic-add { margin-top: 16px; }
+.mic-edit { padding: 12px 0; }
+.mic-edit .actions { display: flex; gap: 8px; }
+.range-form { grid-template-columns: 1fr 1fr; margin-top: 12px; }
+.range-form .btn { grid-column: 1 / -1; }
+.range-presets { display: flex; flex-wrap: wrap; gap: 8px; }
+.range-presets .toggle { min-height: 40px; }
+.spectrum-side .hint { margin-top: 10px; display: block; }
+.spectrum-side .problem { margin-top: 12px; }
+
+@media (max-width: 1100px) {
+  .spectrum-page { grid-template-columns: minmax(0, 1fr); gap: 40px; }
+  .spectrum-side { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); column-gap: 48px; }
+}
+@media (max-width: 700px) {
+  .spectrum-frame { margin: 0 calc(-1 * var(--pad)); }   /* the plot runs edge to edge on a phone */
+  .spectrum-frame canvas { height: clamp(380px, 70vh, 560px); }
+  .spectrum-message { left: 20px; right: 20px; top: 32px; }
+  .spectrum-tools .toggle { min-height: 40px; }
+  .spectrum-readout { order: 5; flex-basis: 100%; min-height: 1.45em; }
+  .mic-add, .mic-edit { grid-template-columns: minmax(0, 1fr) 7.5rem; }
+  .mic-add .btn, .mic-edit .actions { grid-column: 1 / -1; }
+  .mic-add .btn { min-height: 44px; }
+  .spectrum-hint { margin-top: 4px; font-size: var(--t-small); max-width: 62ch; }
+.mics-head { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
+.mics-head .h2 { flex: 1; margin: 0; }
+.mics-head .toggle { min-height: 40px; }
+.mic-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .mic-row .actions { grid-column: 1 / -1; justify-content: flex-start; }
+}

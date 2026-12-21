@@ -1,0 +1,357 @@
+@page "/spectrum"
+@implements IAsyncDisposable
+@inject Session Session
+@inject Api Api
+@inject IJSRuntime Js
+
+<PageTitle>RF spectrum · Production Ministry</PageTitle>
+
+@* The RF Explorer's live spectrum, for checking the wireless mics' channels are clear before a service and watching them during
+   one, at the desk or on a phone. The plot is one canvas drawn by js/spectrum.js straight from the event stream; this page
+   shows the status, the mics' channels (each with its live level, written in by the script) and the range. *@
+@{ SpectrumRange? range = _status?.Range; }
+
+<header class="band">
+    <h1>RF spectrum</h1>
+    @if (range is not null)
+    {
+        <span class="sub">@Mhz(range.StartHz) to @Mhz(range.StopHz) MHz@(_status?.Model is { } m ? $" · {m}" : "")</span>
+    }
+    <span class="spacer"></span>
+    <span class="live-mark @Marker()"><i></i>@MarkerText()</span>
+</header>
+
+@if (Session.Me.SignedIn && !Session.Can(Permissions.SpectrumView))
+{
+    <div class="page"><div class="empty"><p>Watching the RF Explorer needs the "Watch the RF Explorer's live spectrum" permission. Someone who manages people can give it to you.</p></div></div>
+    return;
+}
+
+<div class="page spectrum-page">
+    <section class="spectrum-plot" aria-labelledby="plot-heading">
+        <div class="spectrum-tools">
+            <h2 class="h2" id="plot-heading"><span>Live</span></h2>
+            <p class="spectrum-readout" aria-live="off" @ref="_readout"></p>
+            <span class="spacer"></span>
+            <button type="button" class="toggle" aria-pressed="@(_peakHold ? "true" : "false")" @onclick="TogglePeakAsync">Peak hold</button>
+            <button type="button" class="btn quiet small" disabled="@(!_peakHold)" @onclick="ClearPeaksAsync">Clear peaks</button>
+        </div>
+        <div class="spectrum-frame">
+            <canvas @ref="_canvas" tabindex="0" role="img" aria-label="Spectrum: no sweep yet"></canvas>
+            @if (Message() is { } message)
+            {
+                <div class="spectrum-message">
+                    @if (_status is { SetUp: true, Connected: false } && _status.Problem is { } problem && !problem.EndsWith('…'))
+                    {
+                        <p class="problem" role="alert">@problem</p>
+                    }
+                    else
+                    {
+                        <p class="muted" role="status">@message</p>
+                    }
+                </div>
+            }
+        </div>
+        <p class="spectrum-key"><span class="key-live"></span>Now <span class="key-peak"></span>Peak <span class="key-mic"></span>Mic channel</p>
+        <p class="spectrum-hint muted">The waterfall below the trace runs newest at the top. Point at or tap the plot to read a frequency.</p>
+    </section>
+
+    <aside class="stack spectrum-side">
+        <section aria-labelledby="mics-heading">
+            <div class="mics-head">
+                <h2 class="h2" id="mics-heading"><span>Mics</span><span>@(_channels is null ? "" : _channels.Count == 1 ? "1 channel" : $"{_channels.Count} channels")</span></h2>
+                @if (CanTune && _channels is { Count: > 0 })
+                {
+                    <button type="button" class="toggle" aria-pressed="@(_changing ? "true" : "false")" @onclick="() => { Cancel(); _changing = !_changing; }">Edit mics</button>
+                }
+            </div>
+            @if (_channels is null)
+            {
+                <div class="skeleton"></div><div class="skeleton"></div>
+            }
+            else if (_channels.Count == 0)
+            {
+                <div class="empty">
+                    <p>No mics yet. @(CanTune ? "Add each wireless mic's frequency, as its receiver shows it, to see its level here and its line on the plot." : "Someone who can tune the RF Explorer adds them.")</p>
+                </div>
+            }
+            else
+            {
+                <div class="rows">
+                    @foreach (MicChannelView c in _channels)
+                    {
+                        @if (_editing == c.Id)
+                        {
+                            <form class="row mic-edit" @onsubmit="() => SaveAsync(c.Id)" @onsubmit:preventDefault>
+                                <div class="field"><label for="edit-name">Name</label><input id="edit-name" @bind="_name" maxlength="60" autocomplete="off" /></div>
+                                <div class="field"><label for="edit-mhz">MHz</label><input id="edit-mhz" @bind="_mhz" inputmode="decimal" autocomplete="off" /></div>
+                                <div class="actions">
+                                    <button type="submit" class="btn" aria-busy="@(_busy ? "true" : "false")" disabled="@_busy">Save</button>
+                                    <button type="button" class="btn quiet" @onclick="Cancel">Cancel</button>
+                                </div>
+                            </form>
+                        }
+                        else
+                        {
+                            <div class="row mic-row">
+                                <span class="mic-text">
+                                    <span class="title">@c.Name</span>
+                                    <span class="detail">@Mhz(c.FrequencyKHz * 1000L) MHz</span>
+                                </span>
+                                <span class="mic-level">
+                                    <b data-level="@c.Id"></b>
+                                    <span class="detail" data-peak="@c.Id"></span>
+                                </span>
+                                @if (CanTune && _changing)
+                                {
+                                    <span class="actions">
+                                        @if (_removing == c.Id)
+                                        {
+                                            <button type="button" class="btn danger" disabled="@_busy" @onclick="() => RemoveAsync(c.Id)">Remove</button>
+                                            <button type="button" class="btn quiet" @onclick="Cancel">Keep</button>
+                                        }
+                                        else
+                                        {
+                                            <button type="button" class="btn quiet small" @onclick="() => Edit(c)" aria-label="Edit @c.Name">Edit</button>
+                                            <button type="button" class="btn quiet small" @onclick="() => { Cancel(); _removing = c.Id; }" aria-label="Remove @c.Name">Remove</button>
+                                        }
+                                    </span>
+                                }
+                            </div>
+                        }
+                    }
+                </div>
+            }
+            @if (CanTune && _editing is null && (_changing || _channels is { Count: 0 }))
+            {
+                <form class="mic-add" @onsubmit="() => SaveAsync(null)" @onsubmit:preventDefault>
+                    <div class="field"><label for="mic-name">Name</label><input id="mic-name" @bind="_name" maxlength="60" placeholder="Pastor lapel" autocomplete="off" /></div>
+                    <div class="field"><label for="mic-mhz">MHz</label><input id="mic-mhz" @bind="_mhz" inputmode="decimal" placeholder="606.500" autocomplete="off" /></div>
+                    <button type="submit" class="btn" aria-busy="@(_busy ? "true" : "false")" disabled="@_busy">Add mic</button>
+                </form>
+            }
+            @if (_micProblem is not null)
+            {
+                <p class="problem" role="alert">@_micProblem</p>
+            }
+        </section>
+
+        <section aria-labelledby="range-heading">
+            <h2 class="h2" id="range-heading"><span>Range</span>@if (range is not null) {<span>Resolution @range.RbwKHz kHz</span>}</h2>
+            @if (CanTune)
+            {
+                <div class="range-presets" role="group" aria-label="Presets">
+                    <button type="button" class="toggle" aria-pressed="@(IsRange(520_000, 694_000) ? "true" : "false")" disabled="@(!Ready || _busy)"
+                            @onclick="() => TuneAsync(520_000, 694_000)">Aus mic band 520–694</button>
+                </div>
+                <form class="range-form" @onsubmit="TuneTypedAsync" @onsubmit:preventDefault>
+                    <div class="field"><label for="range-start">Start MHz</label><input id="range-start" @bind="_start" inputmode="decimal" autocomplete="off" /></div>
+                    <div class="field"><label for="range-stop">Stop MHz</label><input id="range-stop" @bind="_stop" inputmode="decimal" autocomplete="off" /></div>
+                    <button type="submit" class="btn primary" aria-busy="@(_busy ? "true" : "false")" disabled="@(!Ready || _busy)">Sweep this range</button>
+                </form>
+                @if (range is not null)
+                {
+                    <p class="field hint">This RF Explorer sweeps @Short(range.MinKHz) to @Short(range.MaxKHz) MHz, at most @Short(range.MaxSpanKHz) MHz at once. A new range shows for everyone watching.</p>
+                }
+                @if (_rangeProblem is not null)
+                {
+                    <p class="problem" role="alert">@_rangeProblem</p>
+                }
+            }
+            else
+            {
+                <p class="muted">@(range is null ? "Not known yet." : $"{Mhz(range.StartHz)} to {Mhz(range.StopHz)} MHz, a reading every {range.StepHz / 1000.0:0.#} kHz.")</p>
+            }
+        </section>
+    </aside>
+</div>
+
+@code {
+    ElementReference _canvas, _readout;
+    IJSObjectReference? _module, _plot;   // _module: set as the plot starts, so it starts once
+    DotNetObjectReference<Spectrum>? _self;
+
+    SpectrumStatus? _status;
+    List<MicChannelView>? _channels;
+    bool? _open;
+    bool _peakHold = true, _busy, _changing;   // _changing: the mics show their Edit and Remove, and the form to add one
+    Guid? _editing, _removing;
+    string _name = "", _mhz = "", _start = "", _stop = "";
+    string? _micProblem, _rangeProblem;
+
+    bool CanTune => Session.Can(Permissions.SpectrumTune);
+    bool Ready => _status is { Connected: true, Range: not null };
+
+    protected override async Task OnInitializedAsync()
+    {
+        if (!await Session.RequireAsync())
+            return;
+        Result<SpectrumStatus> r = await Api.GetAsync<SpectrumStatus>("api/spectrum");
+        if (r.Value is { } status)
+            SetStatus(status);
+        else
+            _rangeProblem = r.Problem;
+    }
+
+    protected override async Task OnAfterRenderAsync(bool first)
+    {
+        // Once the session has loaded (the first render can come before it) and the canvas is there.
+        if (_module is not null || !Session.Can(Permissions.SpectrumView) || _canvas.Context is null)
+            return;
+        _self = DotNetObjectReference.Create(this);
+        _module = await Js.InvokeAsync<IJSObjectReference>("import", "./js/spectrum.js");
+        _plot = await _module.InvokeAsync<IJSObjectReference>("start", "api/spectrum/stream", _canvas, _readout, _self);
+    }
+
+    [JSInvokable] public Task Opened() { _open = true; StateHasChanged(); return Task.CompletedTask; }
+
+    [JSInvokable] public Task Lost() { _open = false; StateHasChanged(); return Task.CompletedTask; }
+
+    [JSInvokable]
+    public Task Status(string json)
+    {
+        _open = true;
+        if (System.Text.Json.JsonSerializer.Deserialize<SpectrumStatus>(json, System.Text.Json.JsonSerializerOptions.Web) is { } status)
+            SetStatus(status);
+        StateHasChanged();
+        return Task.CompletedTask;
+    }
+
+    [JSInvokable]
+    public Task Channels(string json)
+    {
+        _channels = System.Text.Json.JsonSerializer.Deserialize<List<MicChannelView>>(json, System.Text.Json.JsonSerializerOptions.Web) ?? [];
+        if (_editing is { } id && _channels.All(c => c.Id != id)) Cancel();
+        StateHasChanged();
+        return Task.CompletedTask;
+    }
+
+    void SetStatus(SpectrumStatus status)
+    {
+        // The fields follow the range until someone types in them.
+        if (status.Range is { } r && (_status?.Range is not { } was || (Khz(_start) == was.StartHz / 1000 && Khz(_stop) == was.StopHz / 1000) || _start.Length == 0))
+            (_start, _stop) = (Mhz(r.StartHz), Mhz(r.StopHz));
+        _status = status;
+    }
+
+    string Marker() => _open switch { true when _status?.Connected == true => "on", false => "off", _ => "" };
+
+    string MarkerText() => _open switch
+    {
+        false => "Reconnecting",
+        true when _status?.Connected == true => "Live",
+        true => "Not sweeping",
+        _ => "Connecting",
+    };
+
+    string? Message() => _status switch
+    {
+        null => "Connecting…",
+        { SetUp: false } => "No RF Explorer is set up yet. The server needs the address of its bridge on the Mac mini (RF_EXPLORER, docs/spectrum.md).",
+        { Connected: false } s => s.Problem ?? "Waiting for the RF Explorer…",
+        _ => null,
+    };
+
+    bool IsRange(long startKHz, long stopKHz) =>
+        _status?.Range is { } r && Math.Abs(r.StartHz / 1000 - startKHz) < 200 && Math.Abs(r.StopHz / 1000 - stopKHz) < 2_000;
+
+    async Task TogglePeakAsync()
+    {
+        _peakHold = !_peakHold;
+        if (_plot is not null) await _plot.InvokeVoidAsync("setPeakHold", _peakHold);
+    }
+
+    async Task ClearPeaksAsync()
+    {
+        if (_plot is not null) await _plot.InvokeVoidAsync("clearPeaks");
+    }
+
+    Task TuneTypedAsync()
+    {
+        if (Khz(_start) is not { } start || Khz(_stop) is not { } stop)
+        {
+            _rangeProblem = "Give the start and stop in MHz, such as 520 and 694.";
+            return Task.CompletedTask;
+        }
+        return TuneAsync(start, stop);
+    }
+
+    async Task TuneAsync(long startKHz, long stopKHz)
+    {
+        _busy = true;
+        _rangeProblem = null;
+        Result<SpectrumStatus> r = await Api.PostAsync<SpectrumStatus>("api/spectrum/range", new SpectrumTuneRequest(startKHz, stopKHz));
+        _busy = false;
+        _rangeProblem = r.Problem;
+        if (r.Value is { Range: { } range } status)
+        {
+            _status = status;
+            (_start, _stop) = (Mhz(range.StartHz), Mhz(range.StopHz));
+        }
+    }
+
+    void Edit(MicChannelView c)
+    {
+        Cancel();
+        (_editing, _name, _mhz) = (c.Id, c.Name, Mhz(c.FrequencyKHz * 1000L));
+    }
+
+    void Cancel()
+    {
+        (_editing, _removing, _micProblem) = (null, null, null);
+        (_name, _mhz) = ("", "");
+    }
+
+    async Task SaveAsync(Guid? id)
+    {
+        if (Khz(_mhz) is not { } khz)
+        {
+            _micProblem = "Give the frequency in MHz as the mic's receiver shows it, such as 606.500.";
+            return;
+        }
+        _busy = true;
+        var request = new MicChannelRequest(_name, khz);
+        Result<List<MicChannelView>> r = id is { } existing
+            ? await Api.PutAsync<List<MicChannelView>>($"api/spectrum/channels/{existing}", request)
+            : await Api.PostAsync<List<MicChannelView>>("api/spectrum/channels", request);
+        _busy = false;
+        if (r.Value is { } channels)
+        {
+            _channels = channels;
+            Cancel();
+        }
+        else
+            _micProblem = r.Problem;
+    }
+
+    async Task RemoveAsync(Guid id)
+    {
+        _busy = true;
+        Result<List<MicChannelView>> r = await Api.DeleteAsync<List<MicChannelView>>($"api/spectrum/channels/{id}");
+        _busy = false;
+        if (r.Value is { } channels) _channels = channels;
+        _micProblem = r.Problem;
+        _removing = null;
+    }
+
+    /// <summary>"606.5" or "606,500" (MHz) to kHz, or null.</summary>
+    static long? Khz(string mhz) =>
+        decimal.TryParse(mhz.Trim().Replace(',', '.'), System.Globalization.NumberStyles.AllowDecimalPoint, System.Globalization.CultureInfo.InvariantCulture, out decimal v)
+            ? (long)Math.Round(v * 1000) : null;
+
+    /// <summary>kHz as MHz without trailing zeros: "240", "606.5".</summary>
+    static string Short(long kHz) => (kHz / 1000m).ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+
+    static string Mhz(long hz) => (hz / 1_000_000m).ToString("0.000", System.Globalization.CultureInfo.InvariantCulture);
+
+    public async ValueTask DisposeAsync()
+    {
+        try
+        {
+            if (_plot is not null) { await _plot.InvokeVoidAsync("close"); await _plot.DisposeAsync(); }
+            if (_module is not null) await _module.DisposeAsync();
+        }
+        catch (JSDisconnectedException) { }
+        _self?.Dispose();
+    }
+}

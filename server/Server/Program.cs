@@ -39,13 +39,15 @@
 //   /api/roster      the desk roster: Elvanto's, and the plan for what it doesn't have yet (Rosters/)
 //   /api/checklists  the checklists: templates, a service's changes, ticks (Checklists/)
 //   /api/songs       the song library, copied from ProPresenter's network API (read only) every 30 minutes (Songs/)
+//   /api/spectrum    the RF Explorer's live spectrum, through its bridge on the Mac mini (Spectrum/, docs/spectrum.md)
 //   /mcp             the MCP endpoint, for an app such as Claude Code acting as a signed-in person, with its OAuth
 //                    sign-in (/.well-known/oauth-*, /oauth/register, /oauth/authorize, /oauth/token; Mcp/OAuth.cs)
 //   /api/...         the web UI's API (Accounts/Accounts.cs, Devices/DeviceFlow.cs); everything else is the web UI
 //
 // Configuration (environment): PUBLIC_URL, ConnectionStrings__desk (Postgres), REQUIRE_DEVICE_AUTH, RESET_ACCESS
 // (Accounts/DeskOptions.cs), ELVANTO_KEY, PRINT_PIN (4-6 digits), DEV_PIN (4-8 digits), PRINTER_URI (default
-// ipps://192.168.2.254:443/ipp/print), PRINT_SIDES (default two-sided-short-edge), FAST_REFRESH_SECONDS.
+// ipps://192.168.2.254:443/ipp/print), PRINT_SIDES (default two-sided-short-edge), FAST_REFRESH_SECONDS, RF_EXPLORER (the
+// RF Explorer bridge's host:port, Spectrum/RfExplorer.cs).
 
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -69,6 +71,7 @@ builder.AddFirmware();
 builder.AddMcpEndpoint();
 GSBC.ElvantoDisplay.Server.Rosters.RosterEndpoints.AddRoster(builder);
 GSBC.ElvantoDisplay.Server.Songs.SongEndpoints.AddSongs(builder);
+GSBC.ElvantoDisplay.Server.Spectrum.SpectrumEndpoints.AddSpectrum(builder);
 builder.Services.AddHttpClient<ElvantoClient>(c => c.Timeout = TimeSpan.FromSeconds(30));
 builder.Services.AddHttpClient<IppPrinter>(c => c.Timeout = TimeSpan.FromSeconds(60))
     // The printer's certificate is self-signed; this client only ever talks to it, on the LAN.
@@ -121,6 +124,7 @@ GSBC.ElvantoDisplay.Server.Wiki.WikiEndpoints.MapWiki(app);
 app.MapScreenChecklists();
 GSBC.ElvantoDisplay.Server.Rosters.RosterEndpoints.MapRoster(app);
 GSBC.ElvantoDisplay.Server.Songs.SongEndpoints.MapSongs(app);
+GSBC.ElvantoDisplay.Server.Spectrum.SpectrumEndpoints.MapSpectrum(app);
 
 // A screen asking who it is: 401 once its token is revoked (or never was), which sends it back to its approval QR code.
 app.MapGet("/device/me", async (HttpContext http, GSBC.ElvantoDisplay.Server.Data.DeskDbContext db) =>

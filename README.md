@@ -131,6 +131,13 @@ name or by any line, each readable by arrangement on a phone. The server copies 
 through ProPresenter's network API, which it only ever reads. See docs/songs.md. To let someone read songs without being an admin, make a role
 on the People page (Roles, New role) granting "Read the songs copied from ProPresenter" and give it to them.
 
+## RF spectrum
+
+The web UI's **Spectrum** page shows the RF Explorer's live spectrum (trace, peak hold, waterfall) with each wireless
+mic's channel marked and its live level listed, for checking the mics before a service and watching them during one. The
+RF Explorer plugs into the Mac mini, where a small bridge (`server/RfBridge`) passes its serial port to the server over
+TCP: the server runs in a VM that can't reach USB. See docs/spectrum.md.
+
 ## Fleet page
 
 Every approved screen reports its state (`POST /device/state`) 15 s after its event stream connects and

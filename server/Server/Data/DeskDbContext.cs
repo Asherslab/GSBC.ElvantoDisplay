@@ -222,6 +222,19 @@ public sealed class FleetSettings
 }
 
 /// <summary>
+/// A wireless mic's channel, named and marked on the RF Explorer's spectrum (docs/spectrum.md), so the page can show each
+/// mic's level at its own frequency.
+/// </summary>
+public sealed class MicChannel
+{
+    public Guid Id { get; set; }
+
+    public string Name { get; set; } = "";
+
+    public long FrequencyKHz { get; set; }
+}
+
+/// <summary>
 /// Where the church's ProPresenter is and which of its libraries the song library copies (Songs/SongCopy.cs): one row. No
 /// library is copied until someone chooses it; scripture and sermon notes are libraries too.
 /// </summary>
@@ -797,6 +810,7 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
     public DbSet<FleetSettings> FleetSettings => Set<FleetSettings>();
     public DbSet<SongSettings> SongSettings => Set<SongSettings>();
     public DbSet<Song> Songs => Set<Song>();
+    public DbSet<MicChannel> MicChannels => Set<MicChannel>();
     public DbSet<OAuthClient> OAuthClients => Set<OAuthClient>();
     public DbSet<OAuthGrant> OAuthGrants => Set<OAuthGrant>();
     public DbSet<KnownServiceType> ServiceTypes => Set<KnownServiceType>();
@@ -890,6 +904,11 @@ public sealed class DeskDbContext(DbContextOptions<DeskDbContext> options)
         {
             e.ToTable("Songs");
             e.HasIndex(x => new { x.Library, x.Uuid }).IsUnique();   // a .pro copied in Finder keeps its uuid
+        });
+        builder.Entity<MicChannel>(e =>
+        {
+            e.ToTable("MicChannels");
+            e.Property(x => x.Name).HasMaxLength(60);
         });
         builder.Entity<OAuthClient>(e => e.ToTable("OAuthClients"));
         builder.Entity<KnownServiceType>(e => e.ToTable("ServiceTypes"));
