@@ -1,9 +1,13 @@
 #!/bin/sh
 # Installs the RF Explorer's bridge (Program.cs, docs/spectrum.md) on the Mac mini, as a LaunchAgent in the same login as
-# Lima's VM (au.adp.lima-k3s in gsbc.argo): it starts at login and launchd starts it again if it ever stops.
+# Lima's VM (au.adp.lima-k3s in gsbc.argo): it starts at login (the Mac mini logs in by itself after a reboot, which the VM
+# needs too) and launchd starts it again if it ever stops.
 #
-#   ./install.sh               build it here and install it for this user (needs the .NET SDK; the Mac mini then needs no runtime)
+#   ./install.sh               build it and install it for this user
 #   ./install.sh --uninstall   stop it and remove it
+#
+# Runs on Homebrew's .NET 10 (brew install dotnet@10, keg-only at /opt/homebrew/opt/dotnet@10), framework-dependent: a
+# self-contained or AOT build from Homebrew's SDK links Homebrew's OpenSSL and brotli, so it only runs where those are anyway.
 #
 # It listens on 127.0.0.1:7352 only: the server's pod reaches that as 192.168.5.2:7352 (RF_EXPLORER), through Lima's user network.
 # Its log is ~/Library/Logs/rfbridge.log.
@@ -11,6 +15,8 @@ set -e
 cd "$(dirname "$0")"
 LABEL=au.adp.rfbridge
 DEST="$HOME/Library/Application Support/rfbridge"
+DOTNET=/opt/homebrew/opt/dotnet@10/bin/dotnet
+[ -x "$DOTNET" ] || { echo "Needs .NET 10: brew install dotnet@10" >&2; exit 1; }
 PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
@@ -21,7 +27,8 @@ if [ "$1" = "--uninstall" ]; then
   exit 0
 fi
 
-dotnet publish -c Release -r osx-arm64 --self-contained -p:PublishSingleFile=true -p:DebugType=none -o "$DEST"
+rm -rf "$DEST"
+"$DOTNET" publish -c Release -p:DebugType=none -o "$DEST"
 
 mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
 cat > "$PLIST" <<EOF
@@ -33,7 +40,8 @@ cat > "$PLIST" <<EOF
     <string>$LABEL</string>
     <key>ProgramArguments</key>
     <array>
-        <string>$DEST/rfbridge</string>
+        <string>$DOTNET</string>
+        <string>$DEST/rfbridge.dll</string>
         <string>--listen</string>
         <string>127.0.0.1:7352</string>
     </array>

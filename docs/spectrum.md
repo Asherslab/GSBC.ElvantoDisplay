@@ -62,13 +62,30 @@ floor (about −100 dBm). With a mic on, it stands well above it.
 
 ## Setting it up on the Mac mini
 
+Done on gsbc-mac-mini-server-01 (192.168.3.149) on 2026-12-21. To do it again:
+
 1. Plug the RF Explorer into the Mac mini.
-2. In the same login as Lima's VM, from a checkout: `server/RfBridge/install.sh`. It needs the .NET SDK to build, and
-   it builds a self-contained binary, so the Mac mini needs no .NET runtime. It installs a LaunchAgent
-   (`au.adp.rfbridge`, like `au.adp.lima-k3s`), logging to `~/Library/Logs/rfbridge.log`. `--uninstall` removes it.
-3. Check the bridge: `tail ~/Library/Logs/rfbridge.log` should say "RF Explorer on /dev/cu.usbserial-…".
-4. In gsbc.argo, give the elvanto-display deployment `RF_EXPLORER=192.168.5.2:7352` (env, next to `PRINTER_URI`).
-5. Check from inside the pod that the bridge is reachable, then open `/spectrum` on `production.baptist.com.au`.
+2. Install .NET 10: `brew install dotnet@10` (keg-only, at `/opt/homebrew/opt/dotnet@10`). The bridge runs on it,
+   framework-dependent. A self-contained or AOT build from Homebrew's .NET SDK links Homebrew's OpenSSL and brotli, so
+   it won't run on a Mac without them.
+3. In the same login as Lima's VM (`admin`), from a copy of `server/RfBridge`: `./install.sh`. It builds the bridge into
+   `~/Library/Application Support/rfbridge` and installs a LaunchAgent, `au.adp.rfbridge` (like `au.adp.lima-k3s`), with
+   RunAtLoad and KeepAlive. `--uninstall` removes it.
+4. Check the bridge: `tail ~/Library/Logs/rfbridge.log` should say "RF Explorer on /dev/cu.usbserial-…".
+5. gsbc.argo gives the elvanto-display deployment `RF_EXPLORER=192.168.5.2:7352`.
+
+It comes back by itself after a reboot or power cut. The Mac mini restarts after a power failure (`pmset autorestart`),
+logs `admin` in automatically (FileVault is off, which auto-login needs), and then launchd starts both Lima's VM and the
+bridge. Without that login neither runs: the bridge is a LaunchAgent because the VM it serves is one.
+
+To check the path from inside the cluster, connect from the server's pod. It should print a few thousand bytes:
+
+```sh
+limactl shell k3s sudo k3s kubectl -n elvanto-display exec deploy/elvanto-display -- \
+  bash -c 'exec 3<>/dev/tcp/192.168.5.2/7352 && printf "#\x04C0" >&3 && timeout 2 cat <&3 | wc -c'
+```
+
+That connection briefly replaces the server's own, which reconnects within seconds.
 
 If another USB serial device shares the Mac mini (an ESP32 screen being flashed, say), give the bridge `--port` in the
 LaunchAgent: probing a port opens it, and opening an ESP32's port resets the board.
