@@ -1,0 +1,7 @@
+<Project>
+  <!-- Two people build on this Mac (asherp and admin). macOS lets only a file's owner set its timestamps, which
+       MSBuild does on every build, so each person's build output is their own: server/.artifacts/<user>/. -->
+  <PropertyGroup>
+    <ArtifactsPath>$(MSBuildThisFileDirectory).artifacts/$(USER)</ArtifactsPath>
+  </PropertyGroup>
+</Project>

@@ -2,6 +2,9 @@
   <Folder Name="/Contracts/">
     <Project Path="Contracts/GSBC.ElvantoDisplay.Contracts.csproj" />
   </Folder>
+  <Folder Name="/RfBridge/">
+    <Project Path="RfBridge/GSBC.ElvantoDisplay.RfBridge.csproj" />
+  </Folder>
   <Folder Name="/Server/">
     <Project Path="Server/GSBC.ElvantoDisplay.Server.csproj" />
   </Folder>

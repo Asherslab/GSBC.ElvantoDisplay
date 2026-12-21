@@ -27,6 +27,10 @@
             {
                 <NavLink href="songs">Songs</NavLink>
             }
+            @if (Session.Can(Permissions.SpectrumView))
+            {
+                <NavLink href="spectrum">Spectrum</NavLink>
+            }
             @if (Session.Can(Permissions.WikiRead))
             {
                 <NavLink href="wiki">Wiki</NavLink>

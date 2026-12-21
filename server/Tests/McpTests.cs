@@ -48,7 +48,7 @@ public sealed class McpTests(DeskFactory desk) : IClassFixture<DeskFactory>
         JsonElement version = await CallAsync(token, "server_version", new { });
         Assert.False(version.TryGetProperty("isError", out e) && e.GetBoolean());
         Assert.Contains("migration", version.GetRawText());
-        Assert.Contains("ScreenReportAccessPoint", version.GetRawText());
+        Assert.Contains("MicChannels", version.GetRawText());
         JsonElement unknown = await CallAsync(token, "restart_screens", new { screens = new[] { "No such screen" } });
         Assert.True(unknown.GetProperty("isError").GetBoolean());
         Assert.Contains("No screen in the fleet is called No such screen", unknown.GetRawText());

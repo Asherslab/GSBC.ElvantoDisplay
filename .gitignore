@@ -9,6 +9,7 @@ config.json
 .idea/
 server/**/bin/
 server/**/obj/
+server/.artifacts/
 
 # tools/screen: its pictures, and uvc-util built from source
 .screen/

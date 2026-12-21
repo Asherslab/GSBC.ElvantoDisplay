@@ -26,6 +26,10 @@ public sealed class Api(HttpClient http)
 
     public Task<Result<T>> PostAsync<T>(string path, object body) => Send<T>(() => http.PostAsJsonAsync(path, body));
 
+    public Task<Result<T>> PutAsync<T>(string path, object body) => Send<T>(() => http.PutAsJsonAsync(path, body));
+
+    public Task<Result<T>> DeleteAsync<T>(string path) => Send<T>(() => http.DeleteAsync(path));
+
     public async Task<Result<bool>> PostAsync(string path, object body)
     {
         Result<JsonElement?> r = await Send<JsonElement?>(() => http.PostAsJsonAsync(path, body), allowEmpty: true);

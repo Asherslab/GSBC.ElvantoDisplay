@@ -597,3 +597,31 @@ public sealed record SongSettingsRequest(string Host, int Port, IReadOnlyList<st
 
 /// <summary>Copy the songs again now. <see cref="Force"/>: save the copy even if it removes most of a library's songs.</summary>
 public sealed record SongCopyRequest(bool Force = false);
+
+// --- Spectrum --------------------------------------------------------------------------------------------------------------
+
+/// <summary>
+/// The RF Explorer (docs/spectrum.md). <see cref="SetUp"/>: the server knows where its bridge is (RF_EXPLORER). <see cref="Connected"/>:
+/// it is sending sweeps now; otherwise <see cref="Problem"/> says why not. <see cref="Range"/>: what it sweeps, once it has said.
+/// </summary>
+public sealed record SpectrumStatus(bool SetUp, bool Connected, string? Problem, string? Model, string? Firmware, SpectrumRange? Range);
+
+/// <summary>
+/// What the RF Explorer sweeps: <see cref="Points"/> readings from <see cref="StartHz"/>, <see cref="StepHz"/> apart, and the
+/// limits of the range it can be given (<see cref="MinKHz"/> to <see cref="MaxKHz"/>, at most <see cref="MaxSpanKHz"/> wide).
+/// <see cref="RbwKHz"/>: its resolution bandwidth. <see cref="TopDbm"/> and <see cref="BottomDbm"/>: the amplitude scale on its own screen.
+/// </summary>
+public sealed record SpectrumRange(long StartHz, long StepHz, int Points, long MinKHz, long MaxKHz, long MaxSpanKHz, int RbwKHz,
+    int TopDbm, int BottomDbm)
+{
+    public long StopHz => StartHz + StepHz * Math.Max(0, Points - 1);
+}
+
+/// <summary>Sweep from <see cref="StartKHz"/> to <see cref="StopKHz"/>.</summary>
+public sealed record SpectrumTuneRequest(long StartKHz, long StopKHz);
+
+/// <summary>A wireless mic's channel, marked on the spectrum by its name at its frequency.</summary>
+public sealed record MicChannelView(Guid Id, string Name, long FrequencyKHz);
+
+/// <summary>Adds a mic's channel, or changes one.</summary>
+public sealed record MicChannelRequest(string Name, long FrequencyKHz);

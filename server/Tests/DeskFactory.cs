@@ -30,6 +30,9 @@ public sealed class DeskFactory : WebApplicationFactory<Program>, IAsyncLifetime
     /// <summary>ProPresenter's libraries and presentations, as a test sets them: the real one is never asked.</summary>
     public FakeProPresenter ProPresenter { get; } = new();
 
+    /// <summary>The RF Explorer's bridge, as a test drives it: the real one is never reached.</summary>
+    public FakeRfExplorer RfExplorer { get; } = new();
+
     readonly PostgreSqlContainer _db = new PostgreSqlBuilder().WithImage("postgres:17-alpine").Build();
 
     public async ValueTask InitializeAsync()
@@ -42,6 +45,7 @@ public sealed class DeskFactory : WebApplicationFactory<Program>, IAsyncLifetime
     {
         await base.DisposeAsync();
         await _db.DisposeAsync();
+        RfExplorer.Dispose();
     }
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -52,6 +56,7 @@ public sealed class DeskFactory : WebApplicationFactory<Program>, IAsyncLifetime
         builder.UseSetting("ELVANTO_KEY", "test");
         builder.UseSetting("PRINT_PIN", PrintPin);
         builder.UseSetting("GITHUB_WEBHOOK_SECRET", WebhookSecret);
+        builder.UseSetting("RF_EXPLORER", RfExplorer.Address);
         builder.UseSetting("ConnectionStrings:desk", _db.GetConnectionString());
         builder.ConfigureServices(s =>
         {

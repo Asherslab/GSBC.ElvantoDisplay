@@ -40,6 +40,12 @@ public static class Permissions
     /// <summary>Choose where ProPresenter is and which of its libraries are copied, and copy them again now.</summary>
     public const string SongsManage = "songs.manage";
 
+    /// <summary>Watch the RF Explorer's live spectrum (docs/spectrum.md).</summary>
+    public const string SpectrumView = "spectrum.view";
+
+    /// <summary>Change the frequency range the RF Explorer sweeps: everyone watching sees the new range.</summary>
+    public const string SpectrumTune = "spectrum.tune";
+
     /// <summary>Every permission, with what it allows, for the people page and the built-in Admin role.</summary>
     public static readonly IReadOnlyList<(string Name, string Description)> All =
     [
@@ -53,6 +59,8 @@ public static class Permissions
         (Roster, "Plan the desk roster and record who is away"),
         (SongsRead, "Read the songs copied from ProPresenter"),
         (SongsManage, "Choose which ProPresenter libraries are copied"),
+        (SpectrumView, "Watch the RF Explorer's live spectrum"),
+        (SpectrumTune, "Change the frequency range the RF Explorer sweeps"),
     ];
 
     /// <summary>The claim a signed-in person carries once for each permission they hold.</summary>
